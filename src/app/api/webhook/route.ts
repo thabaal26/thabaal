@@ -914,10 +914,16 @@ export async function POST(req: NextRequest) {
         for (const c of v.calls ?? []) await applyCall(c, v);
         for (const st of v.statuses ?? []) await applyCallStatus(st);
       } else if (change.field === "phone_number_quality_update") {
-        // Meta changed a number's quality or limit; it sends the display number, so match on digits.
+        // Meta changed a number's quality or limit; scope to this WABA and match on digits.
         const digits = String(v.display_phone_number ?? "").replace(/\D/g, "");
-        const numbers = await db.whatsAppNumber.findMany({ include: { client: { select: { waToken: true } } } });
-        for (const n of numbers.filter((x) => digits && x.displayPhone?.replace(/\D/g, "") === digits)) {
+        const wabaId = String(entry.id ?? "").trim();
+        const numbers = digits
+          ? await db.whatsAppNumber.findMany({
+              where: wabaId ? { businessAccountId: wabaId } : undefined,
+              include: { client: { select: { waToken: true } } },
+            })
+          : [];
+        for (const n of numbers.filter((x) => x.displayPhone?.replace(/\D/g, "") === digits)) {
           if (v.current_limit) await db.whatsAppNumber.update({ where: { id: n.id }, data: { messagingTier: v.current_limit } });
           await refreshNumberStatus(n, n.client.waToken);
         }

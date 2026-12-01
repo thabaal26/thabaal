@@ -1,5 +1,5 @@
 import { db } from "./db";
-import { tierFromMeta } from "./limits";
+import { isDeprecatedLimitFieldError, tierFromMeta } from "./limits";
 
 const VERSION = process.env.META_GRAPH_VERSION ?? "v23.0";
 export const SYNC_NOTE_PREFIX = "[META_SYNC]";
@@ -419,11 +419,10 @@ export async function fetchMetaLiveStatus(clientId: string) {
       })
         .then((r) => r.json())
         .catch(() => null),
-      // One limit field per try (a removed field fails the request): the portfolio limit first; the deprecated one can keep
-      // saying TIER_250 after Meta raises the limit.
+      // One limit field per try ONLY when Meta rejects a deprecated field; never multiply auth, missing-object, or rate-limit errors.
       fetchPhones(wabaId, token, ",whatsapp_business_manager_messaging_limit")
-        .then((j) => (!j || j.error ? fetchPhones(wabaId, token, ",messaging_limit_tier") : j))
-        .then((j) => (!j || j.error ? fetchPhones(wabaId, token, "") : j)),
+        .then((j) => (j?.error && isDeprecatedLimitFieldError(j.error) ? fetchPhones(wabaId, token, ",messaging_limit_tier") : j))
+        .then((j) => (j?.error && isDeprecatedLimitFieldError(j.error) ? fetchPhones(wabaId, token, "") : j)),
       fetchMetaLivePricing(clientId, monthStartSec, nowSec, true),
     ]);
 

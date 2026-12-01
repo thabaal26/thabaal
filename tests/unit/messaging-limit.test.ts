@@ -4,7 +4,22 @@
 import assert from "node:assert/strict";
 import { after, afterEach, before, describe, test } from "node:test";
 import { db } from "../../src/lib/db";
-import { allowance, estimateTier, freshenNumbers, numberHealth, refreshNumberStatus, tierFromMeta, tierLimit } from "../../src/lib/limits";
+import {
+  allowance,
+  checkNumberStatus,
+  classifyRefreshFailure,
+  clearNumberRefusalCache,
+  estimateTier,
+  freshenNumbers,
+  isDeprecatedLimitFieldError,
+  isRefreshBlocked,
+  numberHealth,
+  PERMANENT_REFUSAL_COOLDOWN_MS,
+  refreshNumberStatus,
+  refreshStaleNumbers,
+  tierFromMeta,
+  tierLimit,
+} from "../../src/lib/limits";
 import { fetchMetaLiveStatus } from "../../src/lib/meta-balance";
 
 const realFetch = globalThis.fetch;
@@ -30,7 +45,10 @@ describe("Meta messaging limit", () => {
     const n = await db.whatsAppNumber.create({ data: { clientId, label: "Main", phoneNumberId: PHONE, businessAccountId: "limit-test-waba", isDefault: true } });
     numberId = n.id;
   });
-  afterEach(() => { globalThis.fetch = realFetch; });
+  afterEach(() => {
+    globalThis.fetch = realFetch;
+    clearNumberRefusalCache();
+  });
   after(async () => { await db.client.delete({ where: { id: clientId } }).catch(() => {}); });
 
   test("every tier on Meta's ladder has its limit", () => {
@@ -153,6 +171,123 @@ describe("Meta messaging limit", () => {
     assert.equal((await estimateTier(clientId))?.tier, "TIER_2K");
     await db.message.deleteMany({ where: { senderId: numberId } });
     await db.whatsAppNumber.update({ where: { id: numberId }, data: { qualityRating: "GREEN" } });
+  });
+
+  test("InvalidID / missing-object (code 100) stops after 1 call and triggers 24h refusal cooldown", async () => {
+    const staleDate = new Date(Date.now() - 5 * 60 * 60_000);
+    await db.whatsAppNumber.update({ where: { id: numberId }, data: { statusCheckedAt: staleDate } });
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return Response.json({
+        error: {
+          message: "Unsupported get request. Object with ID '1336228456246270' does not exist, cannot be loaded due to missing permissions, or does not support this operation.",
+          code: 100,
+          error_subcode: 33,
+        },
+      });
+    }) as typeof fetch;
+
+    const first = await checkNumberStatus({ id: numberId, phoneNumberId: PHONE, token: "t" }, null);
+    assert.equal(first.row, null);
+    assert.ok(first.error?.includes("code 100"));
+    assert.equal(calls, 1, "InvalidID must stop immediately on attempt #1 instead of sending 3 failing requests");
+    assert.equal(isRefreshBlocked(numberId), true, "Permanent failure must enter refusal cooldown immediately");
+
+    // Repeated background cron ticks (refreshStaleNumbers), campaign checks (freshenNumbers), and dashboard polling (numberHealth) must skip blocked number
+    const refreshed = await refreshStaleNumbers();
+    assert.equal(refreshed, 0);
+    assert.equal(await freshenNumbers({ ids: [numberId] }), 0);
+    await numberHealth(clientId);
+    assert.equal(calls, 1, "Background cron and UI polling must send zero additional calls during 24h refusal cooldown");
+  });
+
+  test("refreshStaleNumbers skips blocked broken numbers without starving healthy stale numbers", async () => {
+    const healthyPhone = `limit-healthy-${Date.now()}`;
+    const healthy = await db.whatsAppNumber.create({
+      data: { clientId, label: "Healthy", phoneNumberId: healthyPhone, businessAccountId: "limit-test-waba", statusCheckedAt: null },
+    });
+    try {
+      await db.whatsAppNumber.update({ where: { id: numberId }, data: { statusCheckedAt: null } });
+      const fetchedUrls: string[] = [];
+      globalThis.fetch = (async (url: string | URL) => {
+        const u = String(url);
+        fetchedUrls.push(u);
+        if (u.includes(`/${PHONE}?`)) {
+          return Response.json({
+            error: { message: "Unsupported get request. Object with ID 'bad' does not exist", code: 100, error_subcode: 33 },
+          });
+        }
+        return Response.json({
+          id: healthyPhone,
+          quality_rating: "GREEN",
+          display_phone_number: "+91 90000 00001",
+          verified_name: "Healthy Shop",
+          whatsapp_business_manager_messaging_limit: "TIER_2K",
+        });
+      }) as typeof fetch;
+
+      await refreshStaleNumbers();
+      const firstTickCalls = fetchedUrls.length;
+      assert.equal(fetchedUrls.filter((u) => u.includes(`/${PHONE}?`)).length, 1);
+      assert.equal(fetchedUrls.filter((u) => u.includes(`/${healthyPhone}?`)).length, 1);
+
+      // Next 1-minute cron tick makes zero calls to either (broken is blocked 24h; healthy updated statusCheckedAt)
+      await refreshStaleNumbers();
+      assert.equal(fetchedUrls.length, firstTickCalls);
+    } finally {
+      await db.whatsAppNumber.delete({ where: { id: healthy.id } }).catch(() => {});
+    }
+  });
+
+  test("concurrent checkNumberStatus calls share one in-flight Meta request and fetchMetaLiveStatus avoids 3x cascade on auth error", async () => {
+    clearNumberRefusalCache();
+    let phoneCalls = 0;
+    globalThis.fetch = (async (url: string | URL) => {
+      const u = String(url);
+      if (u.includes(`/${PHONE}?`)) {
+        phoneCalls++;
+        await new Promise((r) => setTimeout(r, 20));
+        return Response.json({ id: PHONE, quality_rating: "GREEN", whatsapp_business_manager_messaging_limit: "TIER_2K" });
+      }
+      if (u.includes("/phone_numbers")) {
+        phoneCalls++;
+        return Response.json({ error: { message: "Error validating access token", code: 190 } });
+      }
+      return Response.json({ error: { message: "Error validating access token", code: 190 } });
+    }) as typeof fetch;
+
+    const [a, b] = await Promise.all([
+      checkNumberStatus({ id: numberId, phoneNumberId: PHONE, token: "t" }, null),
+      checkNumberStatus({ id: numberId, phoneNumberId: PHONE, token: "t" }, null),
+    ]);
+    assert.equal(phoneCalls, 1, "Concurrent checks for same number must share 1 Meta request");
+    assert.ok(a.row && b.row);
+
+    phoneCalls = 0;
+    const liveStatus = await fetchMetaLiveStatus(clientId);
+    assert.equal(liveStatus.liveConnected, false);
+    assert.equal(phoneCalls, 1, "fetchMetaLiveStatus phone_numbers must stop after 1 request on OAuth code 190");
+  });
+
+  test("error classification distinguishes deprecated limit fields, permanent failures, rate limits, and transient backoff", () => {
+    assert.equal(isDeprecatedLimitFieldError({ code: 100, message: "Tried accessing nonexisting field (whatsapp_business_manager_messaging_limit)" }), true);
+    assert.equal(isDeprecatedLimitFieldError({ code: 100, message: "Tried accessing nonexisting field (messaging_limit_tier)" }), true);
+    assert.equal(isDeprecatedLimitFieldError({ code: 100, error_subcode: 33, message: "Unsupported get request. Object with ID '123' does not exist" }), false);
+    assert.equal(isDeprecatedLimitFieldError({ code: 190, message: "Invalid OAuth access token" }), false);
+
+    assert.deepEqual(classifyRefreshFailure({ code: 100, error_subcode: 33, message: "Object does not exist" }, 1), {
+      cooldownMs: PERMANENT_REFUSAL_COOLDOWN_MS,
+      permanent: true,
+    });
+    assert.equal(classifyRefreshFailure({ code: 190, message: "Invalid OAuth token" }, 1).permanent, true);
+    const rate = classifyRefreshFailure({ code: 80007, message: "Rate limit" }, 1);
+    assert.equal(rate.cooldownMs, 60 * 60_000);
+    assert.equal(rate.permanent, false);
+    const transient1 = classifyRefreshFailure(null, 1);
+    const transient2 = classifyRefreshFailure(null, 2);
+    assert.equal(transient1.cooldownMs, 10 * 60_000);
+    assert.equal(transient2.cooldownMs, 20 * 60_000);
   });
 
 });

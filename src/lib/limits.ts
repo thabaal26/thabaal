@@ -153,82 +153,204 @@ export async function refreshNumberStatus(n: Pick<WhatsAppNumber, "id" | "phoneN
   return (await checkNumberStatus(n, clientToken)).row;
 }
 
-// When Meta last refused a number, per server instance: a page that polls doesn't ask Meta again for 10 minutes.
-const lastRefused = new Map<string, number>();
+export type MetaGraphErrorShape = {
+  message?: unknown;
+  code?: unknown;
+  error_subcode?: unknown;
+};
+
+export const PERMANENT_REFUSAL_COOLDOWN_MS = 24 * 60 * 60_000;
+const RATE_LIMIT_COOLDOWN_MS = 60 * 60_000;
+const MAX_TRANSIENT_COOLDOWN_MS = 3 * 60 * 60_000;
+
+type RefusalEntry = {
+  blockedUntil: number;
+  consecutiveFails: number;
+  permanent: boolean;
+};
+
+// When Meta last refused a number, per server instance: stops cron and UI polling from hammering failing IDs.
+const refusalState = new Map<string, RefusalEntry>();
+const inFlightChecks = new Map<string, Promise<{ row: WhatsAppNumber | null; error: string | null }>>();
+
+/** Clears cached refusal backoff state (intended for tests or manual resets). */
+export function clearNumberRefusalCache(numberId?: string) {
+  if (numberId) refusalState.delete(numberId);
+  else refusalState.clear();
+}
+
+/** True only when Meta rejected a deprecated/unknown messaging-limit field rather than the object/token/rate limit itself. */
+export function isDeprecatedLimitFieldError(error: MetaGraphErrorShape | null | undefined): boolean {
+  if (!error) return false;
+  const code = Number(error.code);
+  const subcode = Number(error.error_subcode);
+  const msg = String(error.message ?? "").toLowerCase();
+  if (code !== 100) return false;
+  if (subcode === 33 || msg.includes("does not exist") || msg.includes("unsupported get request") || msg.includes("missing permissions")) {
+    return false;
+  }
+  return (
+    msg.includes("nonexisting field") ||
+    msg.includes("unknown field") ||
+    msg.includes("cannot query field") ||
+    msg.includes("whatsapp_business_manager_messaging_limit") ||
+    msg.includes("messaging_limit_tier")
+  );
+}
+
+/** Classifies Meta Graph refusal errors into cooldown windows so broken/deleted numbers never spin in cron. */
+export function classifyRefreshFailure(error: MetaGraphErrorShape | null | undefined, consecutiveFails = 1): { cooldownMs: number; permanent: boolean } {
+  const code = error && error.code != null ? Number(error.code) : NaN;
+  const subcode = error && error.error_subcode != null ? Number(error.error_subcode) : NaN;
+  const msg = String(error?.message ?? "").toLowerCase();
+
+  const isPermanent =
+    code === 33 ||
+    code === 190 ||
+    code === 0 ||
+    code === 10 ||
+    code === 200 ||
+    code === 3 ||
+    code === 131005 ||
+    (code === 100 && (subcode === 33 || msg.includes("does not exist") || msg.includes("unsupported get request") || msg.includes("missing permissions")));
+
+  if (isPermanent) {
+    return { cooldownMs: PERMANENT_REFUSAL_COOLDOWN_MS, permanent: true };
+  }
+
+  if (code === 4 || code === 17 || code === 613 || code === 80007 || msg.includes("rate limit") || msg.includes("too many calls")) {
+    const mult = Math.min(6, Math.max(1, consecutiveFails));
+    return { cooldownMs: RATE_LIMIT_COOLDOWN_MS * mult, permanent: false };
+  }
+
+  const exp = Math.min(MAX_TRANSIENT_COOLDOWN_MS, LIMIT_FRESH_MS * Math.pow(2, Math.max(0, consecutiveFails - 1)));
+  return { cooldownMs: exp, permanent: false };
+}
+
+function recordRefusal(numberId: string, error: MetaGraphErrorShape | null | undefined) {
+  const prev = refusalState.get(numberId);
+  const consecutiveFails = (prev?.consecutiveFails ?? 0) + 1;
+  const { cooldownMs, permanent } = classifyRefreshFailure(error, consecutiveFails);
+  refusalState.set(numberId, {
+    blockedUntil: Date.now() + cooldownMs,
+    consecutiveFails,
+    permanent,
+  });
+  return { cooldownMs, permanent, consecutiveFails };
+}
+
+export function isRefreshBlocked(numberId: string, now = Date.now()): boolean {
+  const entry = refusalState.get(numberId);
+  return Boolean(entry && now < entry.blockedUntil);
+}
+
+function blockedNumberIds(now = Date.now()): string[] {
+  const ids: string[] = [];
+  for (const [id, entry] of refusalState.entries()) {
+    if (now < entry.blockedUntil) ids.push(id);
+  }
+  return ids;
+}
 
 /** Same as refreshNumberStatus, and says why Meta refused (for the admin's Refresh button). */
-export async function checkNumberStatus(n: Pick<WhatsAppNumber, "id" | "phoneNumberId" | "token">, clientToken: string | null) {
-  const token = n.token ?? clientToken;
-  if (!token) return { row: null, error: "No access token saved for this number." };
-  const get = (fields: string) =>
-    fetch(`https://graph.facebook.com/${process.env.META_GRAPH_VERSION ?? "v23.0"}/${n.phoneNumberId}?fields=${fields}`, {
-      headers: { Authorization: `Bearer ${token}` },
-      cache: "no-store",
-      signal: AbortSignal.timeout(6_000),
-    })
-      .then((r) => r.json())
-      .catch(() => null);
-  const base = "quality_rating,display_phone_number,verified_name";
-  // One field per try: asking for a field Meta has removed fails the whole request. The portfolio limit first, then
-  // the deprecated per-number one, then quality alone.
-  let j = await get(`${base},whatsapp_business_manager_messaging_limit`);
-  if (!j || j.error) j = await get(`${base},messaging_limit_tier`);
-  if (!j || j.error) j = await get(base);
-  if (!j || j.error) {
-    lastRefused.set(n.id, Date.now());
-    const why = j?.error ? `Meta: ${String(j.error.message ?? "refused").slice(0, 160)}${j.error.code ? ` (code ${j.error.code})` : ""}` : "Meta didn't answer.";
-    console.warn(`[limits] couldn't refresh number ${n.id}: ${why}`);
-    return { row: null, error: why };
-  }
-  lastRefused.delete(n.id);
-  const row = await db.whatsAppNumber.update({
-    where: { id: n.id },
-    data: {
-      qualityRating: j.quality_rating ?? null,
-      // Meta didn't say: keep what we know, or the limit would fall back to 250.
-      messagingTier: tierFromMeta(j) ?? undefined,
-      ...(j.display_phone_number && { displayPhone: j.display_phone_number }),
-      ...(j.verified_name && { verifiedName: j.verified_name }),
-      statusCheckedAt: new Date(),
-    },
+export function checkNumberStatus(n: Pick<WhatsAppNumber, "id" | "phoneNumberId" | "token">, clientToken: string | null) {
+  const running = inFlightChecks.get(n.id);
+  if (running) return running;
+
+  const task = (async () => {
+    const token = (n.token ?? clientToken)?.trim() || null;
+    if (!token) {
+      recordRefusal(n.id, { code: 200, message: "No access token saved for this number." });
+      return { row: null, error: "No access token saved for this number." };
+    }
+    const get = (fields: string) =>
+      fetch(`https://graph.facebook.com/${process.env.META_GRAPH_VERSION ?? "v23.0"}/${n.phoneNumberId}?fields=${fields}`, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: "no-store",
+        signal: AbortSignal.timeout(6_000),
+      })
+        .then((r) => r.json())
+        .catch(() => null);
+    const base = "quality_rating,display_phone_number,verified_name";
+    // Fall back ONLY when Meta rejects a removed/deprecated limit field; never multiply InvalidID, auth, or rate-limit errors.
+    let j = await get(`${base},whatsapp_business_manager_messaging_limit`);
+    if (j?.error && isDeprecatedLimitFieldError(j.error)) j = await get(`${base},messaging_limit_tier`);
+    if (j?.error && isDeprecatedLimitFieldError(j.error)) j = await get(base);
+    if (!j || j.error) {
+      const { cooldownMs, permanent } = recordRefusal(n.id, j?.error);
+      const why = j?.error ? `Meta: ${String(j.error.message ?? "refused").slice(0, 160)}${j.error.code ? ` (code ${j.error.code})` : ""}` : "Meta didn't answer.";
+      const pauseLabel = cooldownMs >= 3_600_000 ? `${Math.round(cooldownMs / 3_600_000)}h` : `${Math.round(cooldownMs / 60_000)}m`;
+      console.warn(`[limits] couldn't refresh number ${n.id}: ${why} [paused ${pauseLabel}${permanent ? ", permanent" : ""}]`);
+      return { row: null, error: why };
+    }
+    refusalState.delete(n.id);
+    const row = await db.whatsAppNumber.update({
+      where: { id: n.id },
+      data: {
+        qualityRating: j.quality_rating ?? null,
+        // Meta didn't say: keep what we know, or the limit would fall back to 250.
+        messagingTier: tierFromMeta(j) ?? undefined,
+        ...(j.display_phone_number && { displayPhone: j.display_phone_number }),
+        ...(j.verified_name && { verifiedName: j.verified_name }),
+        statusCheckedAt: new Date(),
+      },
+    });
+    return { row, error: null };
+  })().finally(() => {
+    inFlightChecks.delete(n.id);
   });
-  return { row, error: null };
+
+  inFlightChecks.set(n.id, task);
+  return task;
 }
 
 /** How old a number's limit may be before a campaign form, the Home card or a send asks Meta again. */
 export const LIMIT_FRESH_MS = 10 * 60_000;
 
-/** Numbers whose limit was checked longer ago than maxAgeMs and that Meta didn't just refuse (as freshenNumbers picks). */
-const dueForRefresh = <T extends Pick<WhatsAppNumber, "id" | "statusCheckedAt">>(rows: T[], maxAgeMs: number) =>
-  rows.filter((n) => (!n.statusCheckedAt || n.statusCheckedAt.getTime() < Date.now() - maxAgeMs) && Date.now() - (lastRefused.get(n.id) ?? 0) > maxAgeMs);
+/** Numbers whose limit was checked longer ago than maxAgeMs and not currently under refusal cooldown. */
+const dueForRefresh = <T extends Pick<WhatsAppNumber, "id" | "statusCheckedAt">>(rows: T[], maxAgeMs: number, now = Date.now()) =>
+  rows.filter((n) => (!n.statusCheckedAt || n.statusCheckedAt.getTime() < now - maxAgeMs) && !isRefreshBlocked(n.id, now));
 
 /**
  * Asks Meta again for numbers whose limit was checked longer ago than maxAgeMs, so a raised limit (250, 2K, 10K, 100K,
  * unlimited) shows and is used within minutes. Never throws; on a failure the stored values stay.
  */
 export async function freshenNumbers(where: { clientId: string } | { ids: string[] }, maxAgeMs = LIMIT_FRESH_MS) {
+  const now = Date.now();
+  const blockedIds = blockedNumberIds(now);
   const old = await db.whatsAppNumber.findMany({
     where: {
       ...("clientId" in where ? { clientId: where.clientId } : { id: { in: where.ids } }),
-      OR: [{ statusCheckedAt: null }, { statusCheckedAt: { lt: new Date(Date.now() - maxAgeMs) } }],
+      ...(blockedIds.length > 0 && { id: { notIn: blockedIds } }),
+      OR: [{ statusCheckedAt: null }, { statusCheckedAt: { lt: new Date(now - maxAgeMs) } }],
     },
     include: { client: { select: { waToken: true } } },
   });
-  const due = old.filter((n) => Date.now() - (lastRefused.get(n.id) ?? 0) > maxAgeMs);
+  const due = old.filter((n) => !isRefreshBlocked(n.id, now) && Boolean((n.token ?? n.client.waToken)?.trim()));
   await Promise.all(due.map((n) => refreshNumberStatus(n, n.client.waToken).catch(() => null)));
   return due.length;
 }
 
-/** Refreshes numbers not checked in the last few hours; called by the scheduler. */
+/** Refreshes numbers not checked in the last few hours; skips numbers in error/permanent refusal cooldown so cron cannot spam Meta. */
 export async function refreshStaleNumbers(maxAgeMs = 3 * 60 * 60_000) {
+  const now = Date.now();
+  const blockedIds = blockedNumberIds(now);
   const stale = await db.whatsAppNumber.findMany({
-    where: { OR: [{ statusCheckedAt: null }, { statusCheckedAt: { lt: new Date(Date.now() - maxAgeMs) } }] },
+    where: {
+      ...(blockedIds.length > 0 && { id: { notIn: blockedIds } }),
+      AND: [
+        { OR: [{ token: { not: null } }, { client: { waToken: { not: null } } }] },
+        { OR: [{ statusCheckedAt: null }, { statusCheckedAt: { lt: new Date(now - maxAgeMs) } }] },
+      ],
+    },
+    orderBy: [{ statusCheckedAt: { sort: "asc", nulls: "first" } }, { createdAt: "asc" }],
     include: { client: { select: { waToken: true } } },
     take: 20,
   });
+  const due = stale.filter((n) => !isRefreshBlocked(n.id, now) && Boolean((n.token ?? n.client.waToken)?.trim()));
   // All at once (each is one request to Meta); one number's failure doesn't stop the others.
-  await Promise.all(stale.map((n) => refreshNumberStatus(n, n.client.waToken).catch((e) => console.error("Could not refresh number status", n.id, e))));
-  return stale.length;
+  await Promise.all(due.map((n) => refreshNumberStatus(n, n.client.waToken).catch((e) => console.error("Could not refresh number status", n.id, e))));
+  return due.length;
 }
 
 /**
@@ -240,7 +362,7 @@ async function healthRound(clientId: string) {
     db.whatsAppNumber.findMany({ where: { clientId }, orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }], include: { client: { select: { waToken: true } } } }),
     usage(clientId),
   ]);
-  const due = dueForRefresh(read, LIMIT_FRESH_MS);
+  const due = dueForRefresh(read, LIMIT_FRESH_MS).filter((n) => Boolean((n.token ?? n.client.waToken)?.trim()));
   const refreshed = await Promise.all(due.map((n) => refreshNumberStatus(n, n.client.waToken).catch(() => null)));
   const fresh = new Map(refreshed.flatMap((r) => (r ? [[r.id, r] as const] : [])));
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the token stays out of the result
