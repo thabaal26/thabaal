@@ -114,9 +114,9 @@ export async function createSentTemplateSnapshot(
   const requestSha256 = sha256Json(input.requestPayload);
   const renderSha256 = sha256Json(input.renderSnapshot as unknown as JsonValue);
 
-  return (tx as any).sentTemplateSnapshot.create({
+  return tx.sentTemplateSnapshot.create({
     data: {
-      tenantId: input.tenantId,
+      clientId: input.tenantId,
       messageId: input.messageId,
       provider: "META_CLOUD_API",
       wabaId: input.wabaId,

@@ -259,7 +259,7 @@ export async function sendTextMessage(
   cfg: WaConfig,
   to: string,
   body: string,
-  options?: { bizOpaqueCallbackData?: string | null },
+  options?: { bizOpaqueCallbackData?: string | null; replyToMessageId?: string | null },
 ): Promise<{ id: string; simulated: boolean }> {
   if (!(await isOutboundLiveAllowed(cfg, "text message"))) return offline(cfg);
   const payload: Record<string, unknown> = {
@@ -269,6 +269,9 @@ export async function sendTextMessage(
     type: "text",
     text: { body, preview_url: false },
   };
+  if (options?.replyToMessageId) {
+    payload.context = { message_id: options.replyToMessageId };
+  }
   if (options?.bizOpaqueCallbackData) {
     payload.biz_opaque_callback_data = options.bizOpaqueCallbackData;
   }
@@ -285,7 +288,7 @@ export async function sendMediaMessage(
   to: string,
   mediaUrl: string,
   caption?: string,
-  options?: { bizOpaqueCallbackData?: string | null },
+  options?: { bizOpaqueCallbackData?: string | null; replyToMessageId?: string | null },
 ): Promise<{ id: string; simulated: boolean }> {
   if (!(await isOutboundLiveAllowed(cfg, "media message"))) return offline(cfg);
   const isPdf = /\.pdf(\?|$)/i.test(mediaUrl);
@@ -307,6 +310,9 @@ export async function sendMediaMessage(
     type,
     [type]: payload,
   };
+  if (options?.replyToMessageId) {
+    bodyPayload.context = { message_id: options.replyToMessageId };
+  }
   if (options?.bizOpaqueCallbackData) {
     bodyPayload.biz_opaque_callback_data = options.bizOpaqueCallbackData;
   }

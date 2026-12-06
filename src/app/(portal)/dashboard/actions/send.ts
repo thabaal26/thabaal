@@ -14,6 +14,7 @@ import { sendImage, sendText, WahaError } from "@/lib/waha";
 import { sendMediaMessage, sendTextMessage } from "@/lib/whatsapp";
 import { normalizePhone } from "@/lib/phone";
 import { explainSendError, type SendResult } from "./send-helpers";
+import { createSentTemplateMessage } from "@/lib/whatsapp/template-dispatch";
 import { trackPress } from "@/lib/usage";
 
 const WINDOW_MS = 24 * 3_600_000;
@@ -69,14 +70,20 @@ export async function sendToCustomer(
 
   try {
     const res = await deliver(settings, t, customer, cfg, otpCode);
-    await db.message.create({
-      data: {
+    await createSentTemplateMessage({
+      clientId: customer.clientId,
+      messageData: {
         customerId: customer.id, templateId: t.id, templateName: t.name, body: res.text, status: "SENT",
         waMessageId: res.id, simulated: res.simulated, provider: res.provider, sentAt: new Date(),
         senderId: res.provider === "META" ? (number?.id ?? null) : null,
         pricingCategory: t.category.toLowerCase(),
         billable: true,
       },
+      template: t,
+      customer,
+      cfg,
+      renderedText: res.text,
+      otpCode: otpCode ?? null,
     });
     pushToGoogleSheet(customer.clientId, "CAMPAIGN_STATUS", {
       campaign: t.name,
@@ -114,6 +121,7 @@ export async function replyToCustomer(
   customerId: string,
   text: string,
   mediaUrl?: string | null,
+  replyToWaMessageId?: string | null,
 ): Promise<SendResult> {
   trackPress("chat.reply");
   const scope = await getScope();
@@ -138,6 +146,7 @@ export async function replyToCustomer(
 
   // Answer from the number they wrote to, so the chat stays in one thread for them.
   const { number, cfg } = await senderFor(customer.clientId, last?.senderId);
+  const cleanReplyTo = replyToWaMessageId?.trim() || null;
   const loggedBody = cleanMedia ? (body ? `${body}\n[Media: ${cleanMedia}]` : `[Media: ${cleanMedia}]`) : body;
   try {
     let id: string;
@@ -151,9 +160,13 @@ export async function replyToCustomer(
         simulated = true;
       }
     } else if (cleanMedia) {
-      ({ id, simulated } = await sendMediaMessage(cfg, customer.phone, cleanMedia, body || undefined));
+      ({ id, simulated } = await sendMediaMessage(cfg, customer.phone, cleanMedia, body || undefined, {
+        replyToMessageId: cleanReplyTo,
+      }));
     } else {
-      ({ id, simulated } = await sendTextMessage(cfg, customer.phone, body));
+      ({ id, simulated } = await sendTextMessage(cfg, customer.phone, body, {
+        replyToMessageId: cleanReplyTo,
+      }));
     }
     await db.message.create({
       data: {

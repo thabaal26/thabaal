@@ -68,6 +68,7 @@ describe("a campaign run, end to end", () => {
 
   after(async () => {
     globalThis.fetch = realFetch;
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } });
     await db.message.deleteMany({ where: { customer: { clientId } } });
     await db.campaignRun.deleteMany({ where: { campaign: { clientId } } });
     await db.campaign.deleteMany({ where: { clientId } });

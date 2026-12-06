@@ -6,6 +6,7 @@ import { applyFailure, quietUntil } from "./rules";
 import { senderFor } from "./senders";
 import { explainError, metaError, TRY_LATER_KINDS } from "./meta-errors";
 import { MetaError } from "./whatsapp";
+import { createSentTemplateMessage } from "./whatsapp/template-dispatch";
 
 const PER_TICK = 30; // keep each scheduler call short
 const DAY = 86_400_000;
@@ -56,12 +57,17 @@ export async function sendRefillReminders(now = new Date(), paused: ReadonlySet<
 
       try {
         const res = await deliver(settings, template, o.customer, cfg);
-        await db.message.create({
-          data: {
+        await createSentTemplateMessage({
+          clientId: client.id,
+          messageData: {
             customerId: o.customerId, templateId: template.id, templateName: template.name, body: res.text, status: "SENT",
             waMessageId: res.id, simulated: res.simulated, provider: res.provider, sentAt: new Date(),
             senderId: res.provider === "META" ? (number?.id ?? null) : null,
           },
+          template,
+          customer: o.customer,
+          cfg,
+          renderedText: res.text,
         });
         sent++;
       } catch (e) {

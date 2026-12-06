@@ -61,6 +61,7 @@ describe("linked numbers: saving and campaigns", () => {
 
   after(async () => {
     globalThis.fetch = realFetch;
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } });
     await db.message.deleteMany({ where: { customer: { clientId } } });
     await db.order.deleteMany({ where: { clientId } });
     await db.campaignRun.deleteMany({ where: { campaign: { clientId } } });

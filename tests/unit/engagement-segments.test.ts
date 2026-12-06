@@ -125,6 +125,7 @@ describe("engagement: two businesses, real records", () => {
   after(async () => {
     globalThis.fetch = realFetch;
     for (const c of [A, B]) {
+      await db.sentTemplateSnapshot.deleteMany({ where: { clientId: c } });
       await db.message.deleteMany({ where: { customer: { clientId: c } } });
       await db.reply.deleteMany({ where: { customer: { clientId: c } } });
       await db.campaignRun.deleteMany({ where: { campaign: { clientId: c } } });

@@ -6,6 +6,7 @@ import { applyFailure, quietUntil } from "./rules";
 import { senderFor } from "./senders";
 import { explainError, metaError, TRY_LATER_KINDS } from "./meta-errors";
 import { MetaError } from "./whatsapp";
+import { createSentTemplateMessage } from "./whatsapp/template-dispatch";
 
 // Automatic tags from what customers do, kept up to date by the scheduler:
 //   customer   – has at least one order
@@ -77,11 +78,16 @@ export async function sendWinbacks(now = new Date(), paused: ReadonlySet<string>
       if (!claimed.count) continue;
       try {
         const res = await deliver(settings, template, c, cfg);
-        await db.message.create({
-          data: {
+        await createSentTemplateMessage({
+          clientId: client.id,
+          messageData: {
             customerId: c.id, templateId: template.id, templateName: template.name, body: res.text, status: "SENT", waMessageId: res.id,
             simulated: res.simulated, provider: res.provider, sentAt: new Date(), senderId: res.provider === "META" ? (number?.id ?? null) : null,
           },
+          template,
+          customer: c,
+          cfg,
+          renderedText: res.text,
         });
         sent++;
       } catch (e) {

@@ -3,22 +3,37 @@ import { notFound } from "next/navigation";
 import type { ConversationEntry } from "@/components/conversation";
 import { db } from "@/lib/db";
 import { daysAgo } from "@/lib/format";
+import { readFields, readValues } from "@/lib/custom-fields";
+import { homeCityOf, regionsFor } from "@/lib/regions";
+import { formatPhone } from "@/lib/phone";
+import { otherNumbers } from "@/lib/linked-numbers";
+import { sendableTemplates } from "@/lib/senders";
+import { META_SAMPLES } from "@/lib/template";
 import { getScope, ownedMessages } from "@/lib/session";
 import { CHATS_SUB, CHATS_SUB_TA, InboxTabs } from "./inbox-tabs";
 import { PortalPage } from "../portal-ui";
 import { ReplyInbox, type ChatProfile } from "./reply-inbox";
+import type { ChatNumberOption, ChatTemplateOption } from "./template-picker-modal";
 import "./chats.css";
 import { templateLabel } from "@/lib/plain-error";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { chatAutomation } from "@/lib/engine/conversation";
 import { ENGAGEMENT_GROUPS, engagementRows, groupKey, hasCampaignHistory, SEGMENT_LABEL } from "@/lib/engagement-segments";
 import { resolveHistoricalTemplate, type TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
+import {
+  buildQuotedPreviewMap,
+  classifyOutboundMessage,
+  isTemplateMessageRecord,
+  mediaFilenameFromUrl,
+  parseLocationReply,
+  parseSharedContactsReply,
+  resolveLinkedOrder,
+  stripInboundMediaPrefix,
+  type PaymentCardData,
+} from "@/lib/conversation/normalize";
 
 export const metadata: Metadata = { title: "Chats" };
 export const dynamic = "force-dynamic";
-
-// Every chat by default; the only filter is the campaign group (Engaged / Seen / Reached / Dormant, the same groups
-// and the same rule as the campaign form: lib/engagement-segments.ts). "Not reached yet" customers sit under All.
 
 function isMissingSentTemplateSnapshotsTable(error: unknown): boolean {
   if (typeof error !== "object" || error === null) return false;
@@ -36,14 +51,11 @@ const SENT_DAYS = 7;
 export default async function RepliesPage({ searchParams }: PageProps<"/dashboard/replies">) {
   const locked = await planGate();
   if (locked) return locked;
-  // Older links may still carry ?show=open|handled|sent: those open every chat now.
   const { r: picked, group: rawGroup = "" } = await searchParams;
-  // By how they respond to campaigns, the same groups the campaign form shows; old links (?group=super) still work.
   const group = groupKey(rawGroup);
   const scope = await getScope();
   const mine = ownedMessages(scope);
 
-  // Whether this business has sent a campaign yet (chat groups show only after one) is read alongside the chats.
   const historyRead = scope.clientId ? hasCampaignHistory(scope.clientId) : Promise.resolve(false);
   historyRead.catch(() => {});
   const rawReplies = await db.reply.findMany({
@@ -74,7 +86,6 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
 
   const ORDER_RE = /(order|buy|need|want|send|price|rate|available|venum|vendum)|வேண்டும்|ஆர்டர்/i;
 
-  // Group into 1 thread per customer (phone number), ordered by newest reply first.
   const threadMap = new Map<
     string,
     (typeof rawReplies)[number] & {
@@ -105,14 +116,11 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     }
   }
 
-  // A customer thread is open if ANY reply from that customer is still unhandled.
   const replyThreads = [...threadMap.values()].map((t) => ({
     ...t,
     handled: t.openCount === 0,
   }));
 
-  // Customers we messaged lately who haven't written back: a chat too, so every campaign message shows here. One
-  // row per customer, our newest message as its preview; the customer comes in the same query.
   const sentMessages = await db.message.findMany({
     where: {
       ...mine,
@@ -172,10 +180,9 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     ];
   });
 
-  // Newest activity first: their last message to us, or ours to them when they haven't written.
   const allThreads = [...replyThreads, ...sentThreads].sort((a, b) => b.receivedAt.getTime() - a.receivedAt.getTime());
   const openThreadsCount = replyThreads.filter((t) => !t.handled).length;
-  // Each chat's group, read live for this business's own customers (none before its first campaign).
+
   const groupOf = new Map<string, string>();
   const readGroups = async () => {
     if (scope.clientId && (await historyRead)) {
@@ -183,7 +190,6 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
       for (const e of await engagementRows(scope.clientId, { customerIds: ids })) groupOf.set(e.id, e.segment);
     }
   };
-  // Without a group picked, the open chat doesn't depend on the groups: both are read at once.
   const groupsRead = group ? null : readGroups();
   groupsRead?.catch(() => {});
   if (group) await readGroups();
@@ -193,7 +199,6 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
       : null;
     const replies = group && groups ? allThreads.filter((t) => groupOf.get(t.customer.id) === group) : [...allThreads];
 
-    // Computers show the picked customer's conversation beside the list (the newest customer thread by default).
     let selected = replies.find((x) => x.id === picked || x.customer.id === picked);
     if (!selected && picked) {
       selected = allThreads.find((x) => x.id === picked || x.customer.id === picked);
@@ -206,10 +211,15 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     }
     return { groups, replies, selected };
   };
-  // With no group picked the list and the open chat are the same whatever the groups are; only the counts wait.
   const { selected } = pick();
   const thread: ConversationEntry[] = [];
   let profile: ChatProfile | null = null;
+  let templates: ChatTemplateOption[] = [];
+  let numbers: ChatNumberOption[] = [];
+  let regions: string[] = [];
+  let customFields = readFields(null, "customer");
+  let defaultImageUrl: string | null = null;
+
   if (selected) {
     if (scope.clientId) {
       const authorizedCustomer = await db.customer.findFirst({
@@ -217,11 +227,8 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           id: selected.customer.id,
           clientId: scope.clientId,
         },
-        select: {
-          id: true,
-        },
+        select: { id: true },
       });
-
       if (!authorizedCustomer) {
         notFound();
       }
@@ -254,7 +261,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
             },
           },
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-          take: 40,
+          take: 50,
         });
       } catch (error) {
         if (!isMissingSentTemplateSnapshotsTable(error)) {
@@ -265,7 +272,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           where: messageWhere,
           include: commonMessageInclude,
           orderBy: [{ createdAt: "desc" }, { id: "desc" }],
-          take: 40,
+          take: 50,
         });
         return fallbackRows.map((message) => ({
           ...message,
@@ -274,35 +281,101 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
       }
     };
 
-    const [msgs, reps, info, automation] = await Promise.all([
+    const [msgs, reps, info, automation, clientOrders] = await Promise.all([
       fetchMsgs(),
       db.reply.findMany({
         where: { customerId: selected.customer.id },
         include: { sender: { select: { label: true } } },
         orderBy: { receivedAt: "desc" },
-        take: 40,
+        take: 50,
       }),
-      // The contact info panel: tags, area, and the latest orders.
       db.customer.findUnique({
         where: { id: selected.customer.id },
         select: {
+          id: true,
+          clientId: true,
+          name: true,
+          phone: true,
+          personId: true,
           tags: true,
+          purchases: true,
           location: true,
+          region: true,
+          extra: true,
+          optInSource: true,
           createdAt: true,
+          updatedAt: true,
           optedOut: true,
           unreachable: true,
           deletedAt: true,
+          client: { select: { name: true, homeCity: true, customFields: true, defaultImageUrl: true } },
           _count: { select: { orders: true } },
-          orders: { orderBy: { createdAt: "desc" }, take: 3, select: { id: true, number: true, ref: true, total: true, currency: true, status: true, createdAt: true } },
+          orders: { orderBy: { createdAt: "desc" }, take: 5, select: { id: true, number: true, ref: true, total: true, currency: true, status: true, createdAt: true } },
         },
       }),
       chatAutomation(selected.customer.id),
+      db.order.findMany({
+        where: { customerId: selected.customer.id, ...(scope.clientId ? { clientId: scope.clientId } : {}) },
+        orderBy: { createdAt: "desc" },
+        take: 25,
+        select: { id: true, number: true, ref: true, waMessageId: true, total: true, currency: true, status: true, items: true, paidAt: true, paymentClaimedAt: true, paymentMethod: true },
+      }),
     ]);
+
     if (info) {
+      const [others, sendableFilter, clientNumbers] = await Promise.all([
+        otherNumbers(info.clientId, info),
+        sendableTemplates(info.clientId),
+        db.whatsAppNumber.findMany({
+          where: { clientId: info.clientId },
+          orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+          select: { id: true, label: true, displayPhone: true, businessAccountId: true },
+        }),
+      ]);
+      numbers = clientNumbers;
+      const approved = await db.template.findMany({
+        where: {
+          clientId: info.clientId,
+          status: "APPROVED",
+          name: { notIn: META_SAMPLES },
+          ...sendableFilter,
+        },
+        orderBy: { name: "asc" },
+        select: {
+          id: true,
+          name: true,
+          language: true,
+          category: true,
+          headerType: true,
+          headerText: true,
+          headerMediaUrl: true,
+          body: true,
+          footer: true,
+          variables: true,
+          buttons: true,
+          codeExpiryMins: true,
+          securityNote: true,
+          businessAccountId: true,
+        },
+      });
+      templates = approved;
+      regions = regionsFor(homeCityOf(info.client));
+      customFields = readFields(info.client.customFields, "customer");
+      defaultImageUrl = info.client.defaultImageUrl ?? null;
+
       profile = {
+        id: info.id,
+        name: info.name,
+        phone: info.phone,
+        otherPhones: others.map((o) => formatPhone(o.phone)).join(", "),
+        location: info.location ?? "",
+        region: info.region ?? "",
+        purchases: info.purchases ?? "",
         tags: info.tags,
-        location: info.location,
+        extra: readValues(info.extra),
+        optInSource: info.optInSource ?? null,
         since: info.createdAt,
+        updatedAt: info.updatedAt.toISOString(),
         optedOut: info.optedOut,
         unreachable: info.unreachable,
         isArchived: info.deletedAt != null,
@@ -316,37 +389,53 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
       templateName: string;
       body: string | null;
     }): TemplateRenderSnapshotV1 | null {
-      if (m.body === null) {
-        return null;
-      }
+      if (m.body === null) return null;
       return {
         schemaVersion: 1,
-        template: {
-          name: m.templateName,
-          language: "und",
-          category: null,
-        },
+        template: { name: m.templateName, language: "und", category: null },
         header: undefined,
-        body: {
-          text: m.body,
-          parameters: [],
-        },
+        body: { text: m.body, parameters: [] },
         footer: undefined,
         buttons: [],
       };
     }
 
+    const quoteMap = buildQuotedPreviewMap([
+      ...msgs.map((m) => ({
+        id: m.id,
+        direction: "OUTBOUND" as const,
+        waMessageId: m.waMessageId,
+        kind: isTemplateMessageRecord(m) ? "TEMPLATE" : "TEXT",
+        text: m.body ?? templateLabel(m.templateName),
+      })),
+      ...reps.map((r) => ({
+        id: r.id,
+        direction: "INBOUND" as const,
+        waMessageId: r.waMessageId,
+        kind: r.kind,
+        text: r.text,
+        mediaType: r.mediaType,
+      })),
+    ]);
+
     thread.push(
       ...msgs.map((m) => {
-        const stored = m.sentTemplateSnapshot
+        const isTemplate = isTemplateMessageRecord(m);
+        const stored = isTemplate && m.sentTemplateSnapshot && (!scope.clientId || m.sentTemplateSnapshot.clientId === scope.clientId)
           ? {
               schemaVersion: m.sentTemplateSnapshot.schemaVersion,
               renderSnapshot: m.sentTemplateSnapshot.renderSnapshot as any,
               renderSha256: m.sentTemplateSnapshot.renderSha256,
             }
           : null;
-        const legacyCapture = buildLegacyTemplateCapture({ templateName: m.templateName, body: m.body });
-        const historicalTemplate = resolveHistoricalTemplate(stored, legacyCapture);
+        const legacyCapture = isTemplate ? buildLegacyTemplateCapture({ templateName: m.templateName, body: m.body }) : null;
+        const historicalTemplate = isTemplate ? resolveHistoricalTemplate(stored, legacyCapture) : undefined;
+        const classified = classifyOutboundMessage({
+          templateId: m.templateId,
+          templateName: m.templateName,
+          body: m.body,
+          historicalTemplate,
+        });
 
         return {
           at: m.sentAt ?? m.createdAt,
@@ -354,6 +443,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           id: m.id,
           conversationId: selected.customer.id,
           actorKey: m.senderId ? `biz:${m.senderId}` : `biz:unknown:${m.id}`,
+          waMessageId: m.waMessageId,
           template: m.templateName,
           campaign: m.run?.campaign.name ?? null,
           status: m.status,
@@ -361,21 +451,77 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           readAt: m.readAt,
           error: m.error,
           via: m.sender?.label ?? null,
-          historicalTemplate,
+          displayKind: classified.displayKind,
+          documentName: classified.documentName,
+          historicalTemplate: classified.historicalTemplate,
         };
       }),
-      ...reps.map((r) => ({
-        at: r.receivedAt,
-        type: "in" as const,
-        id: r.id,
-        conversationId: selected.customer.id,
-        actorKey: `cust:${selected.customer.phone}`,
-        text: r.text,
-        kind: r.kind,
-        mediaId: r.mediaId,
-        mediaType: r.mediaType,
-        via: r.sender?.label ?? null,
-      })),
+      ...reps.map((r) => {
+        const quotedMessage = r.contextId ? (quoteMap.get(r.contextId) ?? null) : null;
+        const referral =
+          r.referralSourceType || r.referralHeadline || r.ctwaClid
+            ? {
+                sourceType: r.referralSourceType,
+                sourceId: r.referralSourceId,
+                headline: r.referralHeadline,
+                ctwaClid: r.ctwaClid,
+              }
+            : null;
+        const locationDetails = !r.mediaId ? parseLocationReply(r.text) : null;
+        const contactDetails = !r.mediaId ? parseSharedContactsReply(r.text) : null;
+        const linkedOrder = r.kind === "order" ? resolveLinkedOrder({ waMessageId: r.waMessageId, text: r.text }, clientOrders) : null;
+        const isGenericUnsupported = /^\[UPI payment \/ WhatsApp card\]$/i.test(r.text.trim()) && !linkedOrder;
+        const paymentDetails: PaymentCardData | null =
+          r.kind === "order" && /upi payment|payment completed/i.test(r.text)
+            ? {
+                status: "PAID",
+                label: "WhatsApp UPI Payment Completed",
+                amount: linkedOrder?.total,
+                currency: linkedOrder?.currency,
+                orderRef: linkedOrder?.ref,
+                method: "WhatsApp Pay / UPI",
+              }
+            : null;
+        const caption = r.mediaId ? stripInboundMediaPrefix(r.text, r.mediaType) : null;
+        const docName =
+          r.mediaType === "document"
+            ? (r.text.replace(/^Document:\s*/i, "").replace(/^\[Document\]$/i, "").trim() || mediaFilenameFromUrl(r.text, "Document"))
+            : null;
+
+        return {
+          at: r.receivedAt,
+          type: "in" as const,
+          id: r.id,
+          conversationId: selected.customer.id,
+          actorKey: `cust:${selected.customer.phone}`,
+          waMessageId: r.waMessageId,
+          text: r.text,
+          kind: r.kind,
+          mediaId: r.mediaId,
+          mediaType: r.mediaType,
+          via: r.sender?.label ?? null,
+          displayKind: isGenericUnsupported
+            ? ("UNSUPPORTED" as const)
+            : locationDetails
+              ? ("LOCATION" as const)
+              : contactDetails
+                ? ("CONTACT" as const)
+                : paymentDetails
+                  ? ("PAYMENT" as const)
+                  : linkedOrder
+                    ? ("ORDER" as const)
+                    : undefined,
+          unsupportedReason: isGenericUnsupported ? "WhatsApp interactive card / payment notice" : null,
+          caption,
+          documentName: docName,
+          quotedMessage,
+          referral,
+          locationDetails,
+          contactDetails,
+          orderDetails: paymentDetails ? null : linkedOrder,
+          paymentDetails,
+        };
+      }),
     );
     thread.sort((a, b) => b.at.getTime() - a.at.getTime() || b.id.localeCompare(a.id));
   }
@@ -396,7 +542,13 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         openCount={openThreadsCount}
         opened={Boolean(picked)}
         canOperate={scope.canOperate}
+        canManage={scope.canManage}
         showClient={!scope.clientId}
+        templates={templates}
+        numbers={numbers}
+        regions={regions}
+        customFields={customFields}
+        defaultImageUrl={defaultImageUrl}
       />
     </PortalPage>
   );

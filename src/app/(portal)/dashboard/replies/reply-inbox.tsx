@@ -17,18 +17,20 @@ import {
   RotateCw,
   ShoppingBag,
   User,
-  X,
 } from "@/components/icons";
 import Link from "@/components/intent-link";
 import { Conversation, type ConversationEntry } from "@/components/conversation";
 import { cn } from "@/lib/cn";
+import type { CustomField } from "@/lib/custom-fields";
 import { fmtDate, fmtNumber } from "@/lib/format";
 import { formatPhone } from "@/lib/phone";
 import { sendCatalogue } from "../actions/catalog";
 import { handleAllReplies, setReplyHandled } from "../actions/replies";
 import { pauseChatReplies, resumeChatReplies } from "../actions/automation";
-import { InlineReplyBox } from "./inline-reply-box";
+import { InlineReplyBox, type QuoteReplyTarget } from "./inline-reply-box";
 import { Avatar, ChatList, type ChatListItem } from "./chat-list";
+import { ChatDetailsPanel, type EditableCustomerProfile } from "./chat-details-panel";
+import { TemplatePickerModal, type ChatNumberOption, type ChatTemplateOption } from "./template-picker-modal";
 import { PAction } from "../portal-ui";
 import { RecordPaymentSheet } from "../orders/payment-ui";
 import { paymentRef } from "@/lib/plain-error";
@@ -70,19 +72,8 @@ export type InboxReply = {
   sender: { label: string } | null;
 };
 
-/** What the contact info panel shows about the open chat's customer. */
-export type ChatProfile = {
-  tags: string[];
-  location: string | null;
-  since: Date;
-  optedOut: boolean;
-  unreachable: boolean;
-  isArchived?: boolean;
-  orderCount: number;
-  orders: { id: string; number: number; ref: string | null; total: number; currency: string; status: string; createdAt: Date }[];
-  /** Automatic replies off for this chat (lib/engine/conversation.ts): paused by staff, or quiet after a staff reply. */
-  automation: { paused: boolean; until: Date | null; reason: "paused" | "staff-typing" | null };
-};
+/** What the contact info panel shows and allows editing for the open chat's customer. */
+export type ChatProfile = EditableCustomerProfile;
 
 export type ChatFilter = { key: string; label: string; labelTa: string; count: number };
 
@@ -91,35 +82,39 @@ const money = (n: number, currency = "INR") =>
 
 const orderRef = (o: { number: number; ref?: string | null }) => o.ref ?? `RG-${o.number}`;
 
-const ORDER_STATUS: Record<string, [string, string]> = {
-  NEW: ["New", "புதியது"],
-  CONFIRMED: ["Confirmed", "உறுதி"],
-  PAID: ["Paid", "செலுத்தப்பட்டது"],
-  DISPATCHED: ["Sent out", "அனுப்பப்பட்டது"],
-  DELIVERED: ["Delivered", "டெலிவரி ஆனது"],
-  CANCELLED: ["Cancelled", "ரத்து"],
-};
-
 function replyWindowEnd(lastReplyAt: Date | undefined) {
   if (!lastReplyAt) return null;
   const end = new Date(new Date(lastReplyAt).getTime() + 24 * 3_600_000);
   return end.getTime() > Date.now() ? end : null;
 }
 
-/** Formats preview text for message snippets in chat list. */
-const preview = (r: InboxReply, isTamil = false) =>
-  r.text ||
-  (r.mediaType === "image"
-    ? (isTamil ? "📷 புகைப்படம்" : "📷 Photo")
-    : r.mediaType === "audio"
-    ? (isTamil ? "🎤 குரல் பதிவு" : "🎤 Voice note")
-    : r.mediaType === "video"
-    ? (isTamil ? "📹 வீடியோ" : "📹 Video")
-    : r.mediaType === "sticker"
-    ? (isTamil ? "ஸ்டிக்கர்" : "Sticker")
-    : r.mediaType
-    ? (isTamil ? "📄 கோப்பு" : "📄 File")
-    : (isTamil ? "செய்தி" : "Message"));
+/** Formats preview text cleanly for message snippets in the chat list. */
+const preview = (r: InboxReply, isTamil = false) => {
+  const t = r.text.trim();
+  if (/^\[UPI payment \/ WhatsApp card\]$/i.test(t)) {
+    return isTamil ? "💬 WhatsApp அட்டை" : "WhatsApp interactive card";
+  }
+  if (/^Location:\s*/i.test(t)) {
+    return isTamil ? "📍 இருப்பிடம்" : "📍 Shared location";
+  }
+  if (/^Shared contact:\s*/i.test(t)) {
+    return isTamil ? "👤 தொடர்பு பகிர்வு" : "👤 Shared contact";
+  }
+  return (
+    t ||
+    (r.mediaType === "image"
+      ? isTamil ? "📷 புகைப்படம்" : "📷 Photo"
+      : r.mediaType === "audio"
+        ? isTamil ? "🎤 குரல் பதிவு" : "🎤 Voice note"
+        : r.mediaType === "video"
+          ? isTamil ? "📹 வீடியோ" : "📹 Video"
+          : r.mediaType === "sticker"
+            ? isTamil ? "ஸ்டிக்கர்" : "Sticker"
+            : r.mediaType
+              ? isTamil ? "📄 கோப்பு" : "📄 File"
+              : isTamil ? "செய்தி" : "Message")
+  );
+};
 
 /** Formats window remaining hours and minutes for WhatsApp 24h pill. */
 function formatWindowPill(lastReplyAt: Date | undefined, isTamil = false) {
@@ -136,8 +131,6 @@ function formatWindowPill(lastReplyAt: Date | undefined, isTamil = false) {
 }
 
 /** Live countdown hook that ticks every 30 seconds for accurate WhatsApp window display. */
-// The minutes left are only worked out in the browser: computed during the server render too, they could differ
-// by a minute from the browser's first render and break hydration (React error 418).
 function useWindowCountdown(lastInboundAt: Date | undefined, isTamil = false) {
   const [pill, setPill] = useState<string | null>(null);
   useEffect(() => {
@@ -180,8 +173,7 @@ const ic = { width: 17, height: 17 };
 
 /**
  * Chats in WhatsApp's own layout: the chat list on the left, the open chat beside it (header, bubbles on the
- * wallpaper, composer at the bottom), and the contact info panel on the right. On phones the list comes first
- * and a chat opens full screen with a back arrow.
+ * wallpaper, composer at the bottom), and the editable contact info panel on the right.
  */
 export function ReplyInbox({
   replies,
@@ -194,22 +186,30 @@ export function ReplyInbox({
   openCount,
   opened,
   canOperate,
+  canManage = false,
+  templates = [],
+  numbers = [],
+  regions = [],
+  customFields = [],
+  defaultImageUrl = null,
 }: {
   replies: InboxReply[];
   selectedId?: string;
   thread: ConversationEntry[];
   profile?: ChatProfile | null;
-  /** Every chat, for the "All" chip. */
   total: number;
-  /** The picked engagement group (engaged | seen | reached | dormant), and each group's chats; null before any campaign. */
   group?: string;
   groups?: ChatFilter[] | null;
-  /** Customers still waiting for an answer (for "Mark all handled"). */
   openCount: number;
-  /** The address names a chat (?r=…): phones open it straight away instead of the list. */
   opened?: boolean;
   canOperate: boolean;
+  canManage?: boolean;
   showClient?: boolean;
+  templates?: ChatTemplateOption[];
+  numbers?: ChatNumberOption[];
+  regions?: string[];
+  customFields?: CustomField[];
+  defaultImageUrl?: string | null;
 }) {
   const router = useRouter();
   const { isTamil } = useLanguage();
@@ -218,6 +218,8 @@ export function ReplyInbox({
   const [mobileView, setMobileView] = useState<"list" | "chat">(opened ? "chat" : "list");
   const [paying, setPaying] = useState(false);
   const [infoOpen, setInfoOpen] = useState(false);
+  const [templatePickerOpen, setTemplatePickerOpen] = useState(false);
+  const [quoteTarget, setQuoteTarget] = useState<QuoteReplyTarget | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [listMenuOpen, setListMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -229,6 +231,11 @@ export function ReplyInbox({
   useDismiss(listMenuOpen, closeListMenu, listMenuRef);
 
   const selected = replies.find((x) => x.id === selectedId || x.customer.id === selectedId) ?? replies[0];
+  // Clear quote target when switching chats
+  useEffect(() => {
+    setQuoteTarget(null);
+  }, [selected?.customer.id]);
+
   // A chat we started (a campaign) has no message from them: no 24-hour window until they write.
   const latestInboundAt = thread.find((e) => e.type === "in")?.at ?? (selected?.kind === "sent" ? undefined : selected?.receivedAt);
   const windowTimeRemaining = useWindowCountdown(latestInboundAt, isTamil);
@@ -238,7 +245,6 @@ export function ReplyInbox({
   const unpaidOrder = (r: InboxReply) => r.customer.orders?.[0] ?? null;
 
   const currentUnpaid = selected ? unpaidOrder(selected) : null;
-  // The customer says they paid, or WhatsApp showed a payment bubble Meta can't read: say so right in the chat.
   const claimed = Boolean(currentUnpaid?.paymentClaimedAt);
   const currentPurchasesSubtitle = selected
     ? currentUnpaid && claimed
@@ -246,21 +252,18 @@ export function ReplyInbox({
         ? `பணம் செலுத்தியதாகக் கூறுகிறார் ₹${Math.round(currentUnpaid.total).toLocaleString("en-IN")} · UPI-ல் சரிபார்க்கவும்`
         : `Says paid ₹${Math.round(currentUnpaid.total).toLocaleString("en-IN")} · check your UPI app, then confirm`
       : currentUnpaid
-      ? isTamil
-        ? `நிலுவை ₹${Math.round(currentUnpaid.total).toLocaleString("en-IN")} · ${formatPurchasesCount(selected.customer.purchases, isTamil)}`
-        : `Unpaid ₹${Math.round(currentUnpaid.total).toLocaleString("en-IN")} · ${formatPurchasesCount(selected.customer.purchases)}`
-      : `${formatPhone(selected.customer.phone)} · ${formatPurchasesCount(selected.customer.purchases, isTamil)}`
+        ? isTamil
+          ? `நிலுவை ₹${Math.round(currentUnpaid.total).toLocaleString("en-IN")} · ${formatPurchasesCount(selected.customer.purchases, isTamil)}`
+          : `Unpaid ₹${Math.round(currentUnpaid.total).toLocaleString("en-IN")} · ${formatPurchasesCount(selected.customer.purchases)}`
+        : `${formatPhone(selected.customer.phone)} · ${formatPurchasesCount(selected.customer.purchases, isTamil)}`
     : "";
 
-  // 1-Click Refresh Function
   const refreshChats = useCallback(() => {
     setIsSyncing(true);
     router.refresh();
     setTimeout(() => setIsSyncing(false), 800);
   }, [router]);
 
-  // Live updates: every 6 seconds (tab visible, nobody typing) ask /api/chats-live whether anything Chats shows changed,
-  // and re-render only then. It used to rebuild the whole page every 6 seconds even when nothing had happened.
   const stampRef = useRef<string | null>(null);
   useEffect(() => {
     let stop = false;
@@ -274,12 +277,11 @@ export function ReplyInbox({
         if (stampRef.current !== null && v !== stampRef.current) refreshChats();
         stampRef.current = v;
       } catch {
-        // offline for a moment: try again on the next tick
+        // retry on next tick
       }
     };
     void check();
     const interval = setInterval(check, 6000);
-    // Coming back to the tab checks straight away.
     const onVisibilityChange = () => {
       if (document.visibilityState === "visible") void check();
     };
@@ -291,7 +293,6 @@ export function ReplyInbox({
     };
   }, [isTyping, refreshChats]);
 
-  // A phone shows the open chat full screen: the page behind it must not scroll.
   useEffect(() => {
     if (mobileView !== "chat" || !window.matchMedia("(max-width: 900px)").matches) return;
     const before = document.body.style.overflow;
@@ -301,7 +302,6 @@ export function ReplyInbox({
     };
   }, [mobileView]);
 
-  // Escape closes the contact info panel.
   useEffect(() => {
     if (!infoOpen) return;
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !menuOpen && setInfoOpen(false);
@@ -309,7 +309,6 @@ export function ReplyInbox({
     return () => document.removeEventListener("keydown", onKey);
   }, [infoOpen, menuOpen]);
 
-  // Prepare serializable list items for the client ChatList component
   const chatListItems: ChatListItem[] = replies.map((r) => {
     const uo = unpaidOrder(r);
     return {
@@ -329,8 +328,6 @@ export function ReplyInbox({
     };
   });
 
-  // When the list is too narrow for every pill, the row scrolls: fade the edge that has more pills, and keep the
-  // picked pill in view.
   useEffect(() => {
     const row = groupRowRef.current;
     if (!row) return;
@@ -355,8 +352,6 @@ export function ReplyInbox({
     };
   }, [group, groups]);
 
-  // One row: All, then the groups the campaign form splits customers into (lib/engagement-segments.ts), each with
-  // its live count; tapping the picked group again shows every chat. Before a first campaign there are no groups.
   const groupChips = groups && (
     <div ref={groupRowRef} className="wa-filters wa-groups" role="group" aria-label={isTamil ? "குழு வாரியாக" : "By group"} data-testid="chat-groups">
       <Link href={listHref("")} className="wa-f" data-group="all" aria-current={!group ? "true" : undefined} scroll={false}>
@@ -393,8 +388,6 @@ export function ReplyInbox({
   ) : null;
   const paidButton =
     currentUnpaid && canOperate ? (
-      // Opens Record payment: amount, how, and the UPI reference (UTR) from the UPI app, which WhatsApp's UPI mode
-      // never sends. The customer gets "Payment received" and a thank-you.
       <button type="button" className={cn("wa-qc", claimed && "on")} onClick={() => setPaying(true)} title={`${orderRef(currentUnpaid)} · ${money(currentUnpaid.total, currentUnpaid.currency)}`}>
         <CheckCircle2 aria-hidden className="ic" style={ic} />{" "}
         {claimed ? (isTamil ? "பணம் வந்தது, உறுதிசெய்" : "Payment received: confirm") : isTamil ? "ஆர்டருக்கு பணம் வந்தது" : "Mark order paid"}
@@ -418,11 +411,10 @@ export function ReplyInbox({
               <button type="button" className="wa-ib" aria-label={isTamil ? "மேலும்" : "More chat list options"} aria-haspopup="menu" aria-expanded={listMenuOpen} onClick={() => setListMenuOpen((v) => !v)}>
                 <MoreVertical aria-hidden className="ic" />
               </button>
-              {/* Hidden, not removed, when closed: an action started from it keeps running after the menu closes. */}
               <div className="wa-menu" role="menu" hidden={!listMenuOpen} style={{ right: 0, top: "calc(100% + 4px)" }} onClick={() => setListMenuOpen(false)}>
-                  <PAction action={handleAllReplies} className="wa-mi" confirm="Mark every open customer conversation as handled?">
-                    <CheckCheck aria-hidden className="ic" /> {isTamil ? "அனைத்தையும் முடிந்ததாகக் குறி" : "Mark all handled"}
-                  </PAction>
+                <PAction action={handleAllReplies} className="wa-mi" confirm="Mark every open customer conversation as handled?">
+                  <CheckCheck aria-hidden className="ic" /> {isTamil ? "அனைத்தையும் முடிந்ததாகக் குறி" : "Mark all handled"}
+                </PAction>
               </div>
             </div>
           )}
@@ -481,51 +473,64 @@ export function ReplyInbox({
                 <MoreVertical aria-hidden className="ic" />
               </button>
               <div className="wa-menu" role="menu" hidden={!menuOpen} onClick={() => setMenuOpen(false)}>
-                  <button type="button" role="menuitem" onClick={() => setInfoOpen(true)}>
-                    <Info aria-hidden className="ic" /> {isTamil ? "வாடிக்கையாளர் விவரம்" : "Contact info"}
-                  </button>
-                  <Link role="menuitem" href={`/dashboard/customers/${selected.customer.id}`}>
-                    <User aria-hidden className="ic" /> {isTamil ? "விவரக்குறிப்பு" : "Profile"}
-                  </Link>
-                  {canOperate && (
-                    <>
-                      <hr />
-                      <PAction action={setReplyHandled.bind(null, selected.id, !selected.handled)} className="wa-mi">
-                        {selected.handled ? <RotateCcw aria-hidden className="ic" /> : <CheckCheck aria-hidden className="ic" />}{" "}
-                        {selected.handled ? (isTamil ? "மீண்டும் திற" : "Reopen chat") : isTamil ? "பார்த்ததாகக் குறி" : "Mark handled"}
+                <button type="button" role="menuitem" onClick={() => setInfoOpen(true)}>
+                  <Info aria-hidden className="ic" /> {isTamil ? "வாடிக்கையாளர் விவரம்" : "Contact info"}
+                </button>
+                <Link role="menuitem" href={`/dashboard/customers/${selected.customer.id}`}>
+                  <User aria-hidden className="ic" /> {isTamil ? "விவரக்குறிப்பு" : "Profile"}
+                </Link>
+                {canOperate && (
+                  <>
+                    <hr />
+                    <PAction action={setReplyHandled.bind(null, selected.id, !selected.handled)} className="wa-mi">
+                      {selected.handled ? <RotateCcw aria-hidden className="ic" /> : <CheckCheck aria-hidden className="ic" />}{" "}
+                      {selected.handled ? (isTamil ? "மீண்டும் திற" : "Reopen chat") : isTamil ? "பார்த்ததாகக் குறி" : "Mark handled"}
+                    </PAction>
+                    {profile?.automation.paused ? (
+                      <PAction action={resumeChatReplies.bind(null, selected.customer.id)} className="wa-mi">
+                        <Play aria-hidden className="ic" /> {isTamil ? "தானியங்கி பதில்களைத் தொடங்கு" : "Resume automatic replies"}
                       </PAction>
-                      {profile?.automation.paused ? (
-                        <PAction action={resumeChatReplies.bind(null, selected.customer.id)} className="wa-mi">
-                          <Play aria-hidden className="ic" /> {isTamil ? "தானியங்கி பதில்களைத் தொடங்கு" : "Resume automatic replies"}
-                        </PAction>
-                      ) : (
-                        <PAction action={pauseChatReplies.bind(null, selected.customer.id)} className="wa-mi">
-                          <PauseCircle aria-hidden className="ic" /> {isTamil ? "தானியங்கி பதில்களை நிறுத்து" : "Pause automatic replies"}
-                        </PAction>
-                      )}
-                      {windowOpen && (
-                        <PAction action={sendCatalogue.bind(null, selected.customer.id)} className="wa-mi">
-                          <ShoppingBag aria-hidden className="ic" /> {isTamil ? "பொருட்கள் பட்டியல் அனுப்பு" : "Send catalogue"}
-                        </PAction>
-                      )}
-                      <Link role="menuitem" href={`/dashboard/customers/${selected.customer.id}#reply`}>
-                        <MessageCircle aria-hidden className="ic" /> {isTamil ? "டெம்ப்ளேட் அனுப்பு" : "Send template"}
-                      </Link>
-                      <Link role="menuitem" href={createOrderHref}>
-                        <ReceiptText aria-hidden className="ic" /> {isTamil ? "ஆர்டர் உருவாக்கு" : "Create order"}
-                      </Link>
-                    </>
-                  )}
-                  <hr />
-                  <button type="button" role="menuitem" onClick={refreshChats}>
-                    <RotateCw aria-hidden className="ic" /> {isTamil ? "புதுப்பிக்க" : "Refresh"}
-                  </button>
+                    ) : (
+                      <PAction action={pauseChatReplies.bind(null, selected.customer.id)} className="wa-mi">
+                        <PauseCircle aria-hidden className="ic" /> {isTamil ? "தானியங்கி பதில்களை நிறுத்து" : "Pause automatic replies"}
+                      </PAction>
+                    )}
+                    {windowOpen && (
+                      <PAction action={sendCatalogue.bind(null, selected.customer.id)} className="wa-mi">
+                        <ShoppingBag aria-hidden className="ic" /> {isTamil ? "பொருட்கள் பட்டியல் அனுப்பு" : "Send catalogue"}
+                      </PAction>
+                    )}
+                    <Link
+                      role="menuitem"
+                      href={`/dashboard/customers/${selected.customer.id}#reply`}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setTemplatePickerOpen(true);
+                      }}
+                    >
+                      <MessageCircle aria-hidden className="ic" /> {isTamil ? "டெம்ப்ளேட் அனுப்பு" : "Send template"}
+                    </Link>
+                    <Link role="menuitem" href={createOrderHref}>
+                      <ReceiptText aria-hidden className="ic" /> {isTamil ? "ஆர்டர் உருவாக்கு" : "Create order"}
+                    </Link>
+                  </>
+                )}
+                <hr />
+                <button type="button" role="menuitem" onClick={refreshChats}>
+                  <RotateCw aria-hidden className="ic" /> {isTamil ? "புதுப்பிக்க" : "Refresh"}
+                </button>
               </div>
             </div>
           </header>
 
           <div className="wa-body">
-            <Conversation entries={thread} plain skin="wa" className="min-h-0 flex-1" />
+            <Conversation
+              entries={thread}
+              plain
+              skin="wa"
+              className="min-h-0 flex-1"
+              onReplySelect={canOperate && windowOpen ? (target) => setQuoteTarget(target) : undefined}
+            />
           </div>
 
           {canOperate ? (
@@ -538,6 +543,9 @@ export function ReplyInbox({
               windowLeft={windowTimeRemaining}
               createOrderHref={createOrderHref}
               onTypingChange={setIsTyping}
+              onOpenTemplatePicker={() => setTemplatePickerOpen(true)}
+              quoteTarget={quoteTarget}
+              onClearQuote={() => setQuoteTarget(null)}
               actions={
                 <>
                   {windowOpen && (
@@ -566,108 +574,59 @@ export function ReplyInbox({
         </section>
       )}
 
-      {/* Right: contact info */}
-      {infoOpen && selected && (
-        <aside className="wa-info" aria-label={isTamil ? "வாடிக்கையாளர் விவரம்" : "Contact info"}>
-          <header>
-            <button type="button" className="wa-ib" onClick={() => setInfoOpen(false)} aria-label={isTamil ? "மூடு" : "Close contact info"}>
-              <X aria-hidden className="ic" />
-            </button>
-            <h2>{isTamil ? "வாடிக்கையாளர் விவரம்" : "Contact info"}</h2>
-          </header>
-          <div className="wa-hero">
-            <Avatar name={selected.customer.name} seed={selected.customer.id} size="lg" />
-            <h3 data-data>{selected.customer.name}</h3>
-            <p>{formatPhone(selected.customer.phone)}</p>
-            <p>{formatPurchasesCount(selected.customer.purchases, isTamil)}</p>
-            <div className="acts">
-              <Link className="btn sm" href={`/dashboard/customers/${selected.customer.id}`}>
-                <User aria-hidden className="ic" style={ic} /> {isTamil ? "விவரக்குறிப்பு" : "Profile"}
-              </Link>
-              <Link className="btn sm" href={`/dashboard/customers/${selected.customer.id}#call`}>
-                <Phone aria-hidden className="ic" style={ic} /> {isTamil ? "அழைக்க" : "Call"}
-              </Link>
-              {canOperate && (
-                <Link className="btn sm" href={createOrderHref}>
-                  <ReceiptText aria-hidden className="ic" style={ic} /> {isTamil ? "ஆர்டர்" : "Order"}
-                </Link>
-              )}
-            </div>
-          </div>
-          {currentUnpaid && (
-            <div className="wa-sec">
-              <h4>{isTamil ? "நிலுவை ஆர்டர்" : "Unpaid order"}</h4>
-              <ul>
-                <li>
-                  <span>{orderRef(currentUnpaid)}</span>
-                  <b>{money(Math.max(0, currentUnpaid.total - (currentUnpaid.paidAmount ?? 0)), currentUnpaid.currency)}</b>
-                </li>
-              </ul>
-              {paidButton && <div style={{ marginTop: 10 }}>{paidButton}</div>}
-            </div>
-          )}
-          {profile && (
-            <>
+      {/* Right: contact info + inline profile editor */}
+      {infoOpen && selected && profile && (
+        <ChatDetailsPanel
+          key={selected.customer.id + profile.updatedAt}
+          customer={profile}
+          clientName={selected.customer.client.name}
+          regions={regions}
+          customFields={customFields}
+          canOperate={canOperate}
+          canManage={canManage}
+          createOrderHref={createOrderHref}
+          onClose={() => setInfoOpen(false)}
+          unpaidOrderCard={
+            currentUnpaid ? (
               <div className="wa-sec">
-                <h4>{isTamil ? "விவரம்" : "About"}</h4>
-                <dl>
-                  {profile.location && (
-                    <>
-                      <dt>{isTamil ? "பகுதி" : "Area"}</dt>
-                      <dd>{profile.location}</dd>
-                    </>
-                  )}
-                  <dt>{isTamil ? "ஆர்டர்கள்" : "Orders"}</dt>
-                  <dd>{fmtNumber(profile.orderCount)}</dd>
-                  <dt>{isTamil ? "சேர்ந்தது" : "Customer since"}</dt>
-                  <dd>{fmtDate(profile.since, "d MMM yyyy")}</dd>
-                  {(profile.optedOut || profile.unreachable) && (
-                    <>
-                      <dt>{isTamil ? "செய்திகள்" : "Offers"}</dt>
-                      <dd style={{ color: "var(--bad)" }}>
-                        {profile.optedOut ? (isTamil ? "வேண்டாம் என்றார்" : "Opted out") : isTamil ? "WhatsApp-ல் பெற முடியாது" : "Can't receive on WhatsApp"}
-                      </dd>
-                    </>
-                  )}
-                </dl>
+                <h4>{isTamil ? "நிலுவை ஆர்டர்" : "Unpaid order"}</h4>
+                <ul>
+                  <li>
+                    <span>{orderRef(currentUnpaid)}</span>
+                    <b>{money(Math.max(0, currentUnpaid.total - (currentUnpaid.paidAmount ?? 0)), currentUnpaid.currency)}</b>
+                  </li>
+                </ul>
+                {paidButton && <div style={{ marginTop: 10 }}>{paidButton}</div>}
               </div>
-              {profile.tags.length > 0 && (
-                <div className="wa-sec">
-                  <h4>{isTamil ? "குறிச்சொற்கள்" : "Tags"}</h4>
-                  <div className="wa-tags">
-                    {profile.tags.map((t) => (
-                      <span key={t}>{t}</span>
-                    ))}
-                  </div>
-                </div>
-              )}
-              {profile.orders.length > 0 && (
-                <div className="wa-sec">
-                  <h4>{isTamil ? "சமீபத்திய ஆர்டர்கள்" : "Latest orders"}</h4>
-                  <ul>
-                    {profile.orders.map((o) => (
-                      <li key={o.id}>
-                        <span>
-                          {orderRef(o)} · <span className="muted">{fmtDate(o.createdAt, "d MMM")}</span>
-                        </span>
-                        <span>
-                          {money(o.total, o.currency)} · <span className="muted">{(ORDER_STATUS[o.status] ?? [o.status, o.status])[isTamil ? 1 : 0]}</span>
-                        </span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-            </>
-          )}
-          {selected.customer.purchases && (
-            <div className="wa-sec">
-              <h4>{isTamil ? "வாங்கியவை" : "Bought before"}</h4>
-              <p style={{ fontSize: 14 }}>{selected.customer.purchases}</p>
-            </div>
-          )}
-          <CampaignSummary thread={thread} isTamil={isTamil} />
-        </aside>
+            ) : null
+          }
+          recentOffersSummary={<CampaignSummary thread={thread} isTamil={isTamil} />}
+        />
+      )}
+
+      {selected && (
+        <TemplatePickerModal
+          open={templatePickerOpen}
+          onClose={() => setTemplatePickerOpen(false)}
+          customer={{
+            id: selected.customer.id,
+            name: selected.customer.name,
+            phone: selected.customer.phone,
+            location: profile?.location ?? null,
+            purchases: selected.customer.purchases ?? null,
+          }}
+          templates={templates}
+          numbers={numbers}
+          canSend={canManage}
+          blockedReason={
+            profile?.optedOut
+              ? "This customer opted out of messages."
+              : profile?.unreachable
+                ? "WhatsApp says this number can't receive messages."
+                : null
+          }
+          defaultImageUrl={defaultImageUrl}
+        />
       )}
 
       {paying && currentUnpaid && selected && (

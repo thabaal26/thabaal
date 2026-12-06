@@ -9,6 +9,7 @@ import { applyFailure, quietUntil, recentlyMarketed } from "./rules";
 import { senderFor } from "./senders";
 import { INACTIVE_TAG } from "./schedule";
 import { MetaError } from "./whatsapp";
+import { buildPreparedTemplateSnapshot, persistTemplateSnapshotIdempotent } from "./whatsapp/template-dispatch";
 
 // When Meta holds a marketing message back (131049: the person gets too much marketing), the message isn't lost
 // for good. Meta: "wait at least 24 hours before resending"; sooner gets the same error. So:
@@ -161,18 +162,29 @@ export async function retryHeldBack({ now = new Date(), deadline = Date.now() + 
       }
       try {
         const res = await deliver(settings, t, customer, cfg);
-        await db.message.update({
-          where: { id: row.id },
-          data: {
-            status: "SENT",
-            error: null,
-            waMessageId: res.id,
-            simulated: res.simulated,
-            provider: res.provider,
-            body: res.text,
-            senderId: settings.provider === "META" ? (number?.id ?? null) : null,
-            sentAt: new Date(),
-          },
+        const prepared = await buildPreparedTemplateSnapshot({
+          clientId: t.clientId,
+          messageId: row.id,
+          template: t,
+          customer,
+          cfg,
+          renderedText: res.text,
+        });
+        await db.$transaction(async (tx) => {
+          await tx.message.update({
+            where: { id: row.id },
+            data: {
+              status: "SENT",
+              error: null,
+              waMessageId: res.id,
+              simulated: res.simulated,
+              provider: res.provider,
+              body: res.text,
+              senderId: settings.provider === "META" ? (number?.id ?? null) : null,
+              sentAt: new Date(),
+            },
+          });
+          await persistTemplateSnapshotIdempotent(tx, prepared);
         });
         result.retried++;
       } catch (e) {

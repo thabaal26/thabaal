@@ -31,6 +31,7 @@ import { notOpeningOffers, UNREAD_OFFERS } from "./engagement";
 import { pruneInbound } from "./engine/inbound";
 import { isTenantLiveActive } from "./workspace-guard";
 import { headerImageFor, validateMediaAsset } from "./media";
+import { buildPreparedTemplateSnapshot, persistTemplateSnapshotIdempotent } from "./whatsapp/template-dispatch";
 
 const TIME_BUDGET_MS = 50_000; // stay under Vercel's function limit
 const KICK_BUDGET_MS = 40_000; // a kick runs after a webhook's answer, inside the same function
@@ -498,20 +499,31 @@ export async function processRun(runId: string, now: Date, deadline: number) {
     }
     try {
       const res = await deliver(settings, t, m.customer, cfg, undefined, { messageId: m.id });
-      await db.message.update({
-        where: { id: m.id },
-        data: {
-          status: "SENT",
-          error: null,
-          errorCode: null,
-          waMessageId: res.id,
-          simulated: res.simulated,
-          provider: res.provider,
-          body: res.text,
-          templateName: t.name,
-          senderId: settings.provider === "META" ? (number?.id ?? null) : null,
-          sentAt: new Date(),
-        },
+      const prepared = await buildPreparedTemplateSnapshot({
+        clientId: campaign.clientId,
+        messageId: m.id,
+        template: t,
+        customer: m.customer,
+        cfg,
+        renderedText: res.text,
+      });
+      await db.$transaction(async (tx) => {
+        await tx.message.update({
+          where: { id: m.id },
+          data: {
+            status: "SENT",
+            error: null,
+            errorCode: null,
+            waMessageId: res.id,
+            simulated: res.simulated,
+            provider: res.provider,
+            body: res.text,
+            templateName: t.name,
+            senderId: settings.provider === "META" ? (number?.id ?? null) : null,
+            sentAt: new Date(),
+          },
+        });
+        await persistTemplateSnapshotIdempotent(tx, prepared);
       });
       sent++;
       pushToGoogleSheet(campaign.clientId, "CAMPAIGN_STATUS", {
