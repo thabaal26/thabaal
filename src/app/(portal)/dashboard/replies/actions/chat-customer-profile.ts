@@ -248,9 +248,13 @@ export async function updateChatCustomerProfile(
   }
 
   const linkNote = linkedOthers ? numbersNote(await setOtherNumbers(existing.clientId, existing.id, linkedOthers), formatPhone) : "";
-  revalidatePath("/dashboard/replies");
-  revalidatePath("/dashboard/customers");
-  revalidatePath(`/dashboard/customers/${existing.id}`);
+  try {
+    revalidatePath("/dashboard/replies");
+    revalidatePath("/dashboard/customers");
+    revalidatePath(`/dashboard/customers/${existing.id}`);
+  } catch {
+    // Non-request execution (e.g. direct unit/integration tests) has no Next static generation store.
+  }
   kickSheetSync(existing.clientId);
 
   return {

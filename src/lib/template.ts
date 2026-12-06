@@ -117,8 +117,25 @@ export function unmappedVars(t: Pick<Renderable, "category" | "body" | "variable
   return placeholders(t.body).filter((n) => n !== 1 && !t.variables?.[String(n)]);
 }
 
+/** Finds all remaining unresolved `{{n}}` placeholder indices across rendered text fragments. */
+export function findUnresolvedTemplateVariables(values: Array<string | undefined | null>): number[] {
+  const unresolved = new Set<number>();
+  for (const value of values) {
+    if (!value) continue;
+    for (const match of value.matchAll(/\{\{\s*(\d+)\s*\}\}/g)) {
+      unresolved.add(Number(match[1]));
+    }
+  }
+  return [...unresolved].sort((a, b) => a - b);
+}
+
 /** Text a customer sees plus the parameter lists the Cloud API expects. */
-export function renderFor(t: Renderable, c: CustomerLike, otp = "482913") {
+export function renderFor(
+  t: Renderable,
+  c: CustomerLike,
+  otp = "482913",
+  variableOverrides?: Record<string, string>,
+) {
   if (t.category === "AUTHENTICATION") {
     let body = `*${otp}* is your verification code.`;
     if (t.securityNote) body += " For your security, do not share this code.";
@@ -127,16 +144,52 @@ export function renderFor(t: Renderable, c: CustomerLike, otp = "482913") {
   }
   const nums = placeholders(t.body);
   const missing = unmappedVars(t);
-  // An unmapped {{n}} shows as itself in previews; sending one is refused (lib/provider.ts) rather than guessed.
-  const bodyParams = nums.map((n) => (missing.includes(n) ? `{{${n}}}` : resolveVar(t.variables[String(n)], c).trim() || "there"));
+  // An unmapped {{n}} uses explicit override if provided, otherwise shows {{n}} literally (never invented).
+  const bodyParams = nums.map((n) => {
+    const manual = variableOverrides?.[String(n)]?.trim();
+    if (manual) return manual;
+    return missing.includes(n) ? `{{${n}}}` : resolveVar(t.variables[String(n)], c).trim() || "there";
+  });
+  const headerManual = variableOverrides?.h1?.trim();
   const headerParams =
-    t.headerType === "TEXT" && placeholders(t.headerText).length ? [resolveVar(t.variables.h1, c).trim() || "Customer"] : [];
+    t.headerType === "TEXT" && placeholders(t.headerText).length
+      ? [headerManual || resolveVar(t.variables.h1, c).trim() || "Customer"]
+      : [];
   return {
     header: t.headerType === "TEXT" ? fill(t.headerText, () => headerParams[0] ?? "") : "",
     body: fill(t.body, (n) => bodyParams[nums.indexOf(n)] ?? ""),
     footer: t.footer,
     bodyParams,
     headerParams,
+  };
+}
+
+/** Renders header, body, footer and button URLs together and reports any unresolved `{{n}}` placeholders. */
+export function resolveTemplateWithAudit(
+  t: Renderable & { buttons?: TemplateButton[] | unknown },
+  c: CustomerLike,
+  otp = "482913",
+  variableOverrides?: Record<string, string>,
+) {
+  const rendered = renderFor(t, c, otp, variableOverrides);
+  const buttons = Array.isArray(t.buttons) ? (t.buttons as TemplateButton[]) : [];
+  const varMap = (t.variables ?? {}) as VarMap;
+  const resolvedButtonUrls = buttons.map((b, index) => {
+    if (b.type !== "URL" || !b.url) return b.url ?? "";
+    if (!placeholders(b.url).length) return b.url;
+    const suffix = b.urlExample?.trim() || resolveVar(varMap[`b${index}`] ?? { source: "phone" }, c);
+    return b.url.replace(/\{\{\s*1\s*\}\}/g, suffix);
+  });
+  const unresolved = findUnresolvedTemplateVariables([
+    rendered.header,
+    rendered.body,
+    rendered.footer,
+    ...resolvedButtonUrls,
+  ]);
+  return {
+    ...rendered,
+    resolvedButtonUrls,
+    unresolved,
   };
 }
 

@@ -318,8 +318,8 @@ export function ChatDetailsPanel({
             </div>
 
             <div className="wa-edit-field">
-              <label htmlFor="chat-edit-notes">{isTamil ? "குறிப்புகள் / வாங்கிய பொருட்கள்" : "Customer notes / past items"}</label>
-              <textarea id="chat-edit-notes" rows={3} value={purchases} onChange={(e) => setPurchases(e.target.value)} placeholder="Preferences, repeat items, delivery notes" />
+              <label htmlFor="chat-edit-notes">{isTamil ? "வழக்கமான பொருட்கள் / குறிப்பு (ஆர்டர்களை மாற்றாது)" : "Usual items / notes (profile only)"}</label>
+              <textarea id="chat-edit-notes" rows={3} value={purchases} onChange={(e) => setPurchases(e.target.value)} placeholder="Preferences, repeat items, delivery notes (does not alter order records)" />
             </div>
 
             {customFields.length > 0 && (

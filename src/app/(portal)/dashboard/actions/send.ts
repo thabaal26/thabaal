@@ -15,6 +15,7 @@ import { sendMediaMessage, sendTextMessage } from "@/lib/whatsapp";
 import { normalizePhone } from "@/lib/phone";
 import { explainSendError, type SendResult } from "./send-helpers";
 import { createSentTemplateMessage } from "@/lib/whatsapp/template-dispatch";
+import { resolveTemplateWithAudit } from "@/lib/template";
 import { trackPress } from "@/lib/usage";
 
 const WINDOW_MS = 24 * 3_600_000;
@@ -30,6 +31,7 @@ export async function sendToCustomer(
   senderId: string | null,
   force = false,
   otpCode?: string,
+  variableOverrides?: Record<string, string>,
 ): Promise<SendResult> {
   trackPress("chat.send");
   const s = await requireManager();
@@ -68,8 +70,23 @@ export async function sendToCustomer(
     if (last) return { ok: false, soft: true, message: `${customer.name} already got an offer on ${fmtDate(last, "d MMM, h:mm a")}. Send another anyway?` };
   }
 
+  if (t.category !== "AUTHENTICATION") {
+    const audit = resolveTemplateWithAudit(
+      { ...t, headerText: t.headerText ?? "", footer: t.footer ?? "", variables: (t.variables ?? {}) as any },
+      customer,
+      otpCode ?? undefined,
+      variableOverrides,
+    );
+    if (audit.unresolved.length > 0) {
+      return {
+        ok: false,
+        message: `Supply values for unresolved variable(s): ${audit.unresolved.map((n) => `{{${n}}}`).join(", ")}.`,
+      };
+    }
+  }
+
   try {
-    const res = await deliver(settings, t, customer, cfg, otpCode);
+    const res = await deliver(settings, t, customer, cfg, otpCode, { variableOverrides });
     await createSentTemplateMessage({
       clientId: customer.clientId,
       messageData: {
@@ -84,6 +101,7 @@ export async function sendToCustomer(
       cfg,
       renderedText: res.text,
       otpCode: otpCode ?? null,
+      variableOverrides,
     });
     pushToGoogleSheet(customer.clientId, "CAMPAIGN_STATUS", {
       campaign: t.name,

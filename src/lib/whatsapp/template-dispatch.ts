@@ -7,6 +7,7 @@ import type { Sendable } from "@/lib/provider";
 import type { WaConfig } from "@/lib/whatsapp";
 import {
   createSentTemplateSnapshot,
+  sha256Json,
   type PreparedTemplateSnapshot,
   type TemplateRenderSnapshotV1,
 } from "./template-snapshot";
@@ -29,8 +30,9 @@ export async function buildPreparedTemplateSnapshot(opts: {
   renderedText: string;
   headerMediaUrl?: string | null;
   otpCode?: string | null;
+  variableOverrides?: Record<string, string>;
 }): Promise<PreparedTemplateSnapshot> {
-  const { clientId, messageId, template, customer, cfg, renderedText, otpCode } = opts;
+  const { clientId, messageId, template, customer, cfg, renderedText, otpCode, variableOverrides } = opts;
   const isAuth = template.category === "AUTHENTICATION";
   const varMap = (template.variables ?? {}) as VarMap;
   const rendered = renderFor(
@@ -42,6 +44,7 @@ export async function buildPreparedTemplateSnapshot(opts: {
     },
     customer,
     otpCode ?? undefined,
+    variableOverrides,
   );
 
   const rawMedia = isAuth ? null : (opts.headerMediaUrl !== undefined ? opts.headerMediaUrl : await headerImageFor(template));
@@ -139,24 +142,41 @@ export async function buildPreparedTemplateSnapshot(opts: {
 }
 
 /**
- * Idempotently writes `SentTemplateSnapshot` inside an existing transaction.
- * Prevents `P2002` duplicate-key failures when throttled campaign messages retry using the same `Message.id`.
+ * Idempotently persists `SentTemplateSnapshot` inside a database transaction:
+ * - P2002 / existing row: succeeds ONLY when the stored `renderSha256` matches the canonical payload hash;
+ *   rejects mismatched payload mutations (`Snapshot uniqueness conflict: payload mismatch`).
+ * - P2021 / P2022 (missing schema objects): FAILS CLOSED rather than silently dropping snapshots.
  */
 export async function persistTemplateSnapshotIdempotent(
   tx: Parameters<Parameters<typeof db.$transaction>[0]>[0] | Prisma.TransactionClient,
   prepared: PreparedTemplateSnapshot,
-): Promise<void> {
+) {
+  const expectedRenderSha256 = sha256Json(prepared.renderSnapshot);
   try {
-    const existing = await (tx as any).sentTemplateSnapshot.findUnique({
+    const existing = await tx.sentTemplateSnapshot.findUnique({
       where: { messageId: prepared.messageId },
-      select: { id: true },
+      select: { id: true, renderSha256: true },
     });
-    if (existing) return;
-    await createSentTemplateSnapshot(tx as Prisma.TransactionClient, prepared);
+    if (existing) {
+      if (existing.renderSha256 === expectedRenderSha256) return existing;
+      throw new Error("Snapshot uniqueness conflict: payload mismatch");
+    }
+    return await createSentTemplateSnapshot(tx as Prisma.TransactionClient, prepared);
   } catch (error) {
-    // Graceful compatibility if table missing in stripped test environments
     const code = (error as { code?: string })?.code;
-    if (code === "P2021") return;
+    if (code === "P2002") {
+      const existing = await tx.sentTemplateSnapshot.findUnique({
+        where: { messageId: prepared.messageId },
+        select: { id: true, renderSha256: true },
+      });
+      if (existing && existing.renderSha256 === expectedRenderSha256) {
+        return existing;
+      }
+      throw new Error("Snapshot uniqueness conflict: payload mismatch");
+    }
+    if (code === "P2021" || code === "P2022") {
+      throw new Error(`Snapshot persistence unavailable: ${code}`);
+    }
     throw error;
   }
 }
@@ -172,6 +192,7 @@ export async function createSentTemplateMessage(opts: {
   cfg: WaConfig;
   renderedText: string;
   otpCode?: string | null;
+  variableOverrides?: Record<string, string>;
 }) {
   return db.$transaction(async (tx) => {
     const created = await tx.message.create({ data: opts.messageData });
@@ -183,6 +204,7 @@ export async function createSentTemplateMessage(opts: {
       cfg: opts.cfg,
       renderedText: opts.renderedText,
       otpCode: opts.otpCode,
+      variableOverrides: opts.variableOverrides,
     });
     await persistTemplateSnapshotIdempotent(tx, prepared);
     return created;

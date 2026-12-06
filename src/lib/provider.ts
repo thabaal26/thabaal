@@ -3,7 +3,7 @@ import { headerImageFor } from "./media";
 import type { Setting, Template } from "@prisma/client";
 import { db } from "./db";
 import { memo } from "./request-memo";
-import { placeholders, renderFor, resolveVar, toPlainText, unmappedVars, type TemplateButton, type VarMap } from "./template";
+import { findUnresolvedTemplateVariables, placeholders, renderFor, resolveVar, toPlainText, unmappedVars, type TemplateButton, type VarMap } from "./template";
 import { getSession, sendImage, sendText, type WahaConfig } from "./waha";
 import { NOT_CONNECTED, sendTemplateMessage, waConfig, type WaConfig } from "./whatsapp";
 import { PAYLOAD_PREFIX, quickReplies } from "./engine/keys";
@@ -52,15 +52,27 @@ export async function deliver(
   customer: { name: string; phone: string; location?: string | null; purchases?: string | null },
   cfg: WaConfig = waConfig(),
   otpCode?: string,
-  options?: { messageId?: string | null },
+  options?: { messageId?: string | null; variableOverrides?: Record<string, string> },
 ) {
   const isAuth = t.category === "AUTHENTICATION";
   const resolvedOtp = isAuth ? (otpCode?.trim() || String(Math.floor(100000 + Math.random() * 900000))) : null;
   const varMap = (t.variables ?? {}) as VarMap;
-  // Never send a guessed value: a {{2}} with nothing set would otherwise go out as the customer's name.
-  const missing = unmappedVars({ category: t.category, body: t.body, variables: varMap });
+  const overrides = options?.variableOverrides;
+  // Never send a guessed value: any {{n}} without mapping or explicit override is refused cleanly before dispatch.
+  const missing = unmappedVars({ category: t.category, body: t.body, variables: varMap }).filter(
+    (n) => !overrides?.[String(n)]?.trim(),
+  );
   if (missing.length) throw new Error(`"${t.name}" has no value set for ${missing.map((n) => `{{${n}}}`).join(", ")}. Set it in Templates, then send again.`);
-  const r = renderFor({ ...t, headerText: t.headerText ?? "", footer: t.footer ?? "", variables: varMap }, customer);
+  const r = renderFor(
+    { ...t, headerText: t.headerText ?? "", footer: t.footer ?? "", variables: varMap },
+    customer,
+    resolvedOtp ?? undefined,
+    overrides,
+  );
+  const unresolvedInRendered = isAuth ? [] : findUnresolvedTemplateVariables([r.header, r.body, r.footer]);
+  if (unresolvedInRendered.length) {
+    throw new Error(`"${t.name}" still has unresolved variables (${unresolvedInRendered.map((n) => `{{${n}}}`).join(", ")}). Supply them before sending.`);
+  }
   const provider = s.provider as ProviderName;
   // A template without its own picture uses the client's default image.
   const image = isAuth ? null : await headerImageFor(t);

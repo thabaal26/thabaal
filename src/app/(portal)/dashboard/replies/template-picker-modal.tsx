@@ -2,10 +2,11 @@
 
 import { useEffect, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { CheckCircle2, Copy, ExternalLink, FileText, Phone, Reply, Search, Send, ShoppingBag, X } from "@/components/icons";
+import { AlertTriangle, CheckCircle2, Copy, ExternalLink, FileText, Phone, Reply, Search, Send, ShoppingBag, X } from "@/components/icons";
+import Link from "@/components/intent-link";
 import { confirmAction } from "@/components/confirm";
 import { toastResult } from "@/components/toast";
-import { renderFor, type TemplateButton, type VarMap } from "@/lib/template";
+import { resolveTemplateWithAudit, unmappedVars, type TemplateButton, type VarMap } from "@/lib/template";
 import { templateLabel } from "@/lib/plain-error";
 import { sendToCustomer } from "../actions/send";
 import { useLanguage } from "@/lib/i18n/context";
@@ -84,6 +85,7 @@ export function TemplatePickerModal({
   const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? "");
   const [senderId, setSenderId] = useState<string>(numbers[0]?.id ?? "");
   const [otpCode, setOtpCode] = useState("");
+  const [varOverridesByTpl, setVarOverridesByTpl] = useState<Record<string, Record<string, string>>>({});
   const [sending, startSend] = useTransition();
 
   useEffect(() => {
@@ -119,8 +121,17 @@ export function TemplatePickerModal({
     ? senderId
     : (usableNumbers[0]?.id ?? "");
 
+  const activeOverrides = activeTemplate ? (varOverridesByTpl[activeTemplate.id] ?? {}) : {};
+  const missingSlots = activeTemplate
+    ? unmappedVars({
+        category: activeTemplate.category,
+        body: activeTemplate.body,
+        variables: (activeTemplate.variables ?? {}) as VarMap,
+      })
+    : [];
+
   const rendered = activeTemplate
-    ? renderFor(
+    ? resolveTemplateWithAudit(
         {
           ...activeTemplate,
           headerText: activeTemplate.headerText ?? "",
@@ -129,8 +140,14 @@ export function TemplatePickerModal({
         },
         customer,
         otpCode || undefined,
+        activeOverrides,
       )
     : null;
+
+  const unresolvedVariables = rendered?.unresolved ?? [];
+  const canSendTemplate = Boolean(
+    activeTemplate && canSend && !blockedReason && usableNumbers.length > 0 && unresolvedVariables.length === 0,
+  );
 
   const buttons = (Array.isArray(activeTemplate?.buttons) ? activeTemplate?.buttons : []) as TemplateButton[];
   const headerImg =
@@ -139,14 +156,18 @@ export function TemplatePickerModal({
       : null;
 
   const handleSend = (force = false) => {
-    if (!activeTemplate || !canSend || blockedReason) return;
+    if (!activeTemplate || !canSendTemplate) return;
     startSend(async () => {
+      const cleanOverrides = Object.fromEntries(
+        Object.entries(activeOverrides).filter(([, v]) => v.trim().length > 0),
+      );
       const r = await sendToCustomer(
         customer.id,
         activeTemplate.id,
         pickedSender || null,
         force,
         otpCode || undefined,
+        Object.keys(cleanOverrides).length > 0 ? cleanOverrides : undefined,
       );
       if (r.soft) {
         if (await confirmAction({ message: r.message ?? "Send anyway?", confirmLabel: "Send anyway" })) {
@@ -297,6 +318,54 @@ export function TemplatePickerModal({
               )}
             </div>
 
+            {activeTemplate && (missingSlots.length > 0 || unresolvedVariables.length > 0) && (
+              <div className="border-t border-amber-300/60 bg-amber-50/90 dark:bg-amber-950/35 px-3 py-2.5 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                    <AlertTriangle className="size-3.5 shrink-0" />
+                    {unresolvedVariables.length > 0
+                      ? isTamil
+                        ? `${unresolvedVariables.length} மாறி(கள்) நிரப்பப்பட வேண்டும் (${unresolvedVariables.map((n) => `{{${n}}}`).join(", ")})`
+                        : `${unresolvedVariables.length} template variable${unresolvedVariables.length === 1 ? "" : "s"} need attention (${unresolvedVariables.map((n) => `{{${n}}}`).join(", ")})`
+                      : isTamil
+                        ? "அனைத்து மாறிகளும் நிரப்பப்பட்டுள்ளன."
+                        : "All template variables supplied."}
+                  </span>
+                  <Link href={`/dashboard/templates/${activeTemplate.id}`} className="linkb text-[11px]">
+                    {isTamil ? "டெம்ப்ளேட் அமைப்புகள்" : "Edit mappings"}
+                  </Link>
+                </div>
+                {missingSlots.length > 0 && (
+                  <div className="grid gap-2 sm:grid-cols-2">
+                    {missingSlots.map((n) => (
+                      <div key={n} className="flex items-center gap-1.5">
+                        <label htmlFor={`tpl-var-${activeTemplate.id}-${n}`} className="text-[11px] font-mono font-semibold text-muted shrink-0">
+                          {`{{${n}}}`}
+                        </label>
+                        <input
+                          id={`tpl-var-${activeTemplate.id}-${n}`}
+                          type="text"
+                          value={activeOverrides[String(n)] ?? ""}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setVarOverridesByTpl((prev) => ({
+                              ...prev,
+                              [activeTemplate.id]: {
+                                ...(prev[activeTemplate.id] ?? {}),
+                                [String(n)]: val,
+                              },
+                            }));
+                          }}
+                          placeholder={`Value for {{${n}}}`}
+                          className="field py-1 text-xs"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
             {activeTemplate && (
               <div className="border-t border-line bg-panel p-3 flex flex-wrap items-end gap-3">
                 {usableNumbers.length > 0 && (
@@ -331,7 +400,7 @@ export function TemplatePickerModal({
                   </button>
                   <button
                     type="button"
-                    disabled={!canSend || Boolean(blockedReason) || sending}
+                    disabled={!canSendTemplate || sending}
                     onClick={() => handleSend(false)}
                     className="btn primary sm inline-flex items-center gap-1.5"
                   >
