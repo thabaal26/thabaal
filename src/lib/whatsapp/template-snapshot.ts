@@ -9,6 +9,14 @@ export type JsonValue =
   | JsonValue[]
   | { [key: string]: JsonValue };
 
+export interface TemplateSnapshotProvenance {
+  kind: "SEND_TIME" | "LEGACY_TEMPLATE_BACKFILL";
+  mediaDisposition?: "AVAILABLE" | "MISSING_AT_BACKFILL";
+  bodyMatchMethod?: "EXACT_BODY" | "BODY_WITH_APPENDED_FOOTER";
+  sourceTemplateUpdatedAt?: string;
+  reconstructedAt?: string;
+}
+
 export interface TemplateRenderSnapshotV1 {
   schemaVersion: 1;
   template: {
@@ -46,6 +54,7 @@ export interface TemplateRenderSnapshotV1 {
     phoneNumber?: string;
     quickReplyPayload?: string;
   }>;
+  provenance?: TemplateSnapshotProvenance;
 }
 
 export interface PreparedTemplateSnapshot {

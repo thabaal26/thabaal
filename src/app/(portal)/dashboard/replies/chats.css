@@ -29,20 +29,23 @@
 .thabaal-portal .wa-app{
   --wa-bar:#F0F2F5; --wa-wall:#EFEAE2; --wa-in:#FFFFFF; --wa-out:#D9FDD3; --wa-bad:#FCE2DC; --wa-meta:#667781;
   --wa-read:#53BDEB; --wa-sel:#F0F2F5; --wa-hover:#F5F6F6; --wa-time:#667781; --wa-doodle:rgba(11,20,26,.06);
+  --wa-divider:rgba(11,20,26,.09); --wa-action-text:#008069; --wa-media-background:#f0f2f5; --wa-media-fallback-bg:#edf0ef;
   font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   position:relative;display:grid;grid-template-columns:clamp(280px,27%,440px) minmax(0,1fr);
   height:clamp(460px,calc(100dvh - 230px),1100px);background:var(--card);border:1.5px solid var(--line);border-radius:18px;
   overflow:hidden;box-shadow:var(--shadow)}
 html.dark .thabaal-portal .wa-app{
   --wa-bar:#202C33; --wa-wall:#0B141A; --wa-in:#202C33; --wa-out:#005C4B; --wa-bad:#4B2A2A; --wa-meta:#8696A0;
-  --wa-read:#53BDEB; --wa-sel:#2A3942; --wa-hover:#202C33; --wa-time:#8696A0; --wa-doodle:rgba(255,255,255,.04)}
-/* Where the chat still has room beside it (a laptop from 1280px, a small tablet without the side menu), the list is
-   at least 412px so the search box and all five filter pills (All, Engaged, Seen, Reached, Dormant, with 3-digit
-   counts) fit. 1024-1279px keeps 280px: with the side menu the chat would get too narrow, and the pills scroll inside
-   their row there. */
-@media (min-width:1280px),(min-width:901px) and (max-width:1023px){.thabaal-portal .wa-app{grid-template-columns:clamp(412px,27%,460px) minmax(0,1fr)}}
-/* Contact info open: the list keeps its narrower size so the chat keeps room (the pills scroll there if needed). */
-@media (min-width:1280px){.thabaal-portal .wa-app.info{grid-template-columns:clamp(270px,24%,420px) minmax(0,1fr) clamp(300px,22%,400px)}}
+  --wa-read:#53BDEB; --wa-sel:#2A3942; --wa-hover:#202C33; --wa-time:#8696A0; --wa-doodle:rgba(255,255,255,.04);
+  --wa-divider:rgba(255,255,255,.12); --wa-action-text:#53bdeb; --wa-media-background:#17252a; --wa-media-fallback-bg:#26383e}
+/* Where the chat still has room beside it (>=1280px desktop/laptop or 901-1023px small tablet without side menu),
+   keep the list at least 412px so all five filter pills fit cleanly on one row without horizontal clipping. */
+@media (min-width:1280px),(min-width:901px) and (max-width:1023px){
+  .thabaal-portal .wa-app{grid-template-columns:clamp(412px,27%,460px) minmax(0,1fr)}
+}
+@media (min-width:1280px){
+  .thabaal-portal .wa-app.info{grid-template-columns:clamp(270px,24%,420px) minmax(0,1fr) clamp(300px,22%,400px)}
+}
 /* With contact info open the chat is narrower: the name keeps the room (the panel shows who it is). */
 .thabaal-portal .wa-app.info .wa-ch .wa-win,.thabaal-portal .wa-app.info .wa-ch .wa-auto{display:none}
 
@@ -259,24 +262,71 @@ html.dark .thabaal-portal .wa-card-btn:hover{background-color:rgba(255,255,255,.
   .thabaal-portal .wa-qc,.thabaal-portal select.wa-qc{min-height:36px}
 }
 
-/* Immutable Historical Meta Template Cards */
-.wa-template-card { display: flex; flex-direction: column; gap: 7px; min-width: 0; }
-.wa-template-label { font-size: 11px; font-weight: 600; opacity: 0.68; text-transform: uppercase; letter-spacing: 0.03em; }
-.wa-template-header { font-weight: 600; font-size: 14.5px; line-height: 1.35; white-space: pre-wrap; overflow-wrap: anywhere; }
-.wa-template-body { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.45; }
-.wa-template-footer { font-size: 11px; opacity: 0.7; }
-.wa-template-media img { display: block; max-width: 100%; max-height: 280px; object-fit: contain; border-radius: 8px; }
-.wa-template-video { display: block; max-width: 100%; max-height: 280px; border-radius: 8px; }
-.wa-template-document { display: block; padding: 10px; border-radius: 7px; text-decoration: none; font-size: 13px; font-weight: 500; background: rgba(0,0,0,0.05); }
-.wa-template-buttons { display: flex; flex-direction: column; gap: 1px; margin-top: 5px; border-top: 1px solid rgba(0, 0, 0, 0.08); margin-left: -12px; margin-right: -12px; margin-bottom: -6px; }
-.wa-template-button { text-align: center; padding: 9px 8px; border-top: 1px solid rgba(0, 0, 0, 0.08); font-size: 13px; font-weight: 600; color: #00a884; }
-.wa-template-button:first-child { border-top: 0; }
-.wa-template-button a { color: inherit; text-decoration: none; display: flex; align-items: center; justify-content: center; gap: 6px; }
-.wa-template-button a:hover { text-decoration: underline; }
-.wa-template-history-note { font-size: 10px; opacity: 0.55; margin-top: 2px; font-style: italic; }
-.wa-template-fallback { padding: 8px 4px; font-size: 12px; overflow-wrap: anywhere; }
-.wa-template-integrity-error { opacity: 0.75; color: #ea3943; }
-.wa-template-card-legacy { opacity: 0.98; }
+/* WhatsApp Promotional & Historical Template Cards */
+.thabaal-portal .wa-b.wa-b--template{padding:0;overflow:visible;min-width:190px;box-shadow:0 1px 1px rgba(11,20,26,.13)}
+.thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(80%,420px);max-width:min(80%,420px);min-width:min(250px,100%)}
+.thabaal-portal .wa-b.wa-b--template.wa-b--template-text{width:fit-content;max-width:min(72%,560px);min-width:120px}
+.thabaal-portal .wa-b.wa-b--template .wa-quote{margin:8px 8px 0;width:calc(100% - 16px)}
+.thabaal-portal .wa-b.wa-b--template .wa-fail-strip{margin:4px 8px 8px}
+.wa-template-card{display:flex;flex-direction:column;min-width:0}
+.wa-template-media{display:block;width:100%;margin:0;padding:0;overflow:hidden;border-radius:8px 8px 0 0;background:var(--wa-media-background,#f0f2f5)}
+.thabaal-portal .out.first .wa-b.wa-b--template .wa-template-media{border-top-right-radius:0}
+.wa-template-media-btn{display:block;width:100%;border:0;background:transparent;padding:0;margin:0;cursor:zoom-in}
+.wa-template-media img{display:block;width:100%;height:auto;max-width:100%;max-height:none;padding:0;margin:0;border:0;border-radius:0;object-fit:initial}
+.wa-template-video{display:block;width:100%;max-width:100%;max-height:320px;border-radius:0}
+.wa-template-media-fallback{display:flex;width:100%;min-height:90px;justify-content:center;align-items:center;gap:8px;border-radius:8px 8px 0 0;background:var(--wa-media-fallback-bg,#edf0ef);color:var(--wa-meta,#667781);font-size:12px}
+.thabaal-portal .out.first .wa-b.wa-b--template .wa-template-media-fallback{border-top-right-radius:0}
+.wa-template-header-text{padding:10px 10px 0;font-size:14.5px;font-weight:600;line-height:1.38;white-space:pre-wrap;overflow-wrap:anywhere}
+.wa-template-content{padding:8px 10px 6px;min-width:0}
+.wa-template-body{color:var(--fg);font-size:14px;font-weight:400;line-height:1.43;white-space:pre-wrap;overflow-wrap:anywhere}
+.wa-template-footer{padding-top:6px;color:var(--wa-meta,#667781);font-size:12px;line-height:1.4;font-weight:400;white-space:pre-wrap;overflow-wrap:anywhere}
+.thabaal-portal .wa-meta.wa-meta--template{float:none;position:static;display:flex;min-width:0;margin:5px 0 0;padding:0;align-items:center;justify-content:flex-end;gap:5px;color:var(--wa-meta);font-size:11px;line-height:1.1;white-space:nowrap}
+.wa-meta-time{display:inline-flex;align-items:center;gap:3px}
+.wa-template-label{display:inline-flex;align-items:center;max-width:95px;padding:2px 6px;margin-right:auto;overflow:hidden;border-radius:8px;background:rgba(128,128,128,.12);color:var(--wa-meta,#667781);font-size:9.5px;font-weight:600;letter-spacing:0;text-transform:none;white-space:nowrap;text-overflow:ellipsis}
+.wa-history-info{display:inline-flex;width:16px;height:16px;flex:0 0 16px;align-items:center;justify-content:center;padding:0;border:0;border-radius:50%;background:transparent;color:var(--wa-meta,#667781);font-size:11px;line-height:1;cursor:help}
+.wa-history-info:hover,.wa-history-info:focus-visible{color:var(--wa-action-text,#008069);outline:none}
+.wa-history-info:focus-visible{box-shadow:0 0 0 2px var(--wa-action-text,#008069)}
+.wa-template-actions{display:grid;grid-template-columns:minmax(0,1fr);width:100%;margin-top:2px;border-top:1px solid var(--wa-divider,rgba(11,20,26,.09));border-radius:0 0 8px 8px;overflow:hidden}
+.wa-template-action{display:flex;width:100%;min-width:0;min-height:40px;padding:8px 12px;align-items:center;justify-content:center;gap:7px;border:0;border-bottom:1px solid var(--wa-divider,rgba(11,20,26,.09));border-radius:0;background:transparent;color:var(--wa-action-text,#008069);font-family:inherit;font-size:13.5px;font-weight:600;line-height:1.35;text-align:center;text-decoration:none;overflow-wrap:anywhere;cursor:pointer;transition:background-color .15s ease}
+.wa-template-action:last-child{border-bottom:0}
+.wa-template-action:hover{background:rgba(128,128,128,.07)}
+.wa-template-action:focus-visible{outline:2px solid var(--wa-action-text,#008069);outline-offset:-3px}
+.wa-template-action--display{cursor:default}
+.wa-template-fallback{padding:8px 10px;font-size:12.5px;overflow-wrap:anywhere}
+.wa-template-integrity-error{opacity:.85;color:#ea3943}
+.wa-template-card-legacy{opacity:1}
+
+@media (min-width:1800px){
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(78%,420px);max-width:min(78%,420px)}
+  .thabaal-portal .wa-b:not(.wa-b--template),.thabaal-portal .wa-b.wa-b--template.wa-b--template-text{max-width:min(72%,560px)}
+}
+@media (min-width:1440px) and (max-width:1799px){
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(80%,420px);max-width:min(80%,420px)}
+  .thabaal-portal .wa-b:not(.wa-b--template),.thabaal-portal .wa-b.wa-b--template.wa-b--template-text{max-width:min(72%,560px)}
+}
+@media (min-width:1280px) and (max-width:1439px){
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(80%,400px);max-width:min(80%,400px)}
+  .thabaal-portal .wa-b:not(.wa-b--template),.thabaal-portal .wa-b.wa-b--template.wa-b--template-text{max-width:min(74%,520px)}
+}
+@media (min-width:1024px) and (max-width:1279px){
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(82%,380px);max-width:min(82%,380px)}
+  .thabaal-portal .wa-b:not(.wa-b--template),.thabaal-portal .wa-b.wa-b--template.wa-b--template-text{max-width:min(78%,480px)}
+}
+@media (min-width:768px) and (max-width:1023px){
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(86%,360px);max-width:min(86%,360px)}
+  .thabaal-portal .wa-b:not(.wa-b--template),.thabaal-portal .wa-b.wa-b--template.wa-b--template-text{max-width:min(84%,460px)}
+}
+@media (max-width:767px){
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(92%,400px);max-width:92%;min-width:min(210px,92%)}
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-text,.thabaal-portal .wa-b:not(.wa-b--template){max-width:88%}
+}
+@media (max-width:374px){
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:94%;max-width:94%;min-width:0}
+  .thabaal-portal .wa-b.wa-b--template.wa-b--template-text,.thabaal-portal .wa-b:not(.wa-b--template){max-width:90%}
+  .wa-template-content{padding:7px 8px 5px}
+  .wa-template-body{font-size:13px}
+  .wa-template-action{min-height:38px;padding:8px}
+}
 
 /* Hover quote-reply action button (WhatsApp Web floating action on open side of bubble) */
 .thabaal-portal .wa-b-reply{position:absolute;top:50%;transform:translateY(-50%);right:-34px;z-index:5;width:26px;height:26px;border-radius:999px;border:1px solid rgba(11,20,26,.08);background:rgba(255,255,255,.95);color:#54656F;display:grid;place-items:center;opacity:0;pointer-events:none;cursor:pointer;box-shadow:0 1px 4px rgba(0,0,0,.16);transition:opacity .12s ease}

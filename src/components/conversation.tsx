@@ -172,120 +172,211 @@ function Ticks({ status }: { status: string }) {
   );
 }
 
-function CopyCodeButton({ label, code }: { label: string; code?: string }) {
+function CopyCodeButton({ label, code, className }: { label: string; code?: string; className?: string }) {
   const [copied, setCopied] = useState(false);
   const value = code?.trim() || label;
   return (
     <button
       type="button"
-      className="wa-card-btn w-full"
+      className={cn(className ?? "wa-card-btn w-full")}
       onClick={() => {
         navigator.clipboard?.writeText(value).catch(() => {});
         setCopied(true);
         setTimeout(() => setCopied(false), 1800);
       }}
     >
-      <Copy aria-hidden className="ic" />
+      <Copy aria-hidden className="ic size-3.5 shrink-0" />
       <span>{copied ? "Copied!" : label}</span>
     </button>
   );
 }
 
+function HistoricalTemplateImage({
+  src,
+  unavailable = false,
+  alt,
+  onOpenLightbox,
+}: {
+  src?: string | null;
+  unavailable?: boolean;
+  alt: string;
+  onOpenLightbox?: (src: string, alt: string) => void;
+}) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const imageUnavailable = unavailable || !src || failedUrl === src;
+
+  useEffect(() => {
+    const el = imgRef.current;
+    if (el && el.complete && el.naturalWidth === 0 && src) {
+      setFailedUrl(src);
+    }
+  }, [src]);
+
+  if (imageUnavailable) {
+    return (
+      <div className="wa-template-media-fallback" role="img" aria-label="Original template image unavailable">
+        <span aria-hidden="true">▧</span>
+        <span>Image unavailable</span>
+      </div>
+    );
+  }
+
+  const imgEl = (
+    // eslint-disable-next-line @next/next/no-img-element -- preserved historical template header media
+    <img
+      ref={imgRef}
+      src={src}
+      alt={alt}
+      loading="lazy"
+      decoding="async"
+      onError={() => setFailedUrl(src)}
+    />
+  );
+
+  return (
+    <div className="wa-template-media">
+      {onOpenLightbox ? (
+        <button
+          type="button"
+          onClick={() => onOpenLightbox(src, alt)}
+          className="wa-template-media-btn"
+          aria-label="Enlarge template image"
+        >
+          {imgEl}
+        </button>
+      ) : (
+        imgEl
+      )}
+    </div>
+  );
+}
+
 function HistoricalTemplateCard({
   snapshot,
-  legacy = false,
+  integritySource,
   campaign,
+  time,
+  status,
+  via,
   onOpenLightbox,
 }: {
   snapshot: TemplateRenderSnapshotV1;
-  legacy?: boolean;
+  integritySource: "SNAPSHOT" | "LEGACY_BACKFILL" | "LEGACY_CAPTURE";
   campaign?: string | null;
+  time: ReactNode;
+  status: string;
+  via: string | null;
   onOpenLightbox?: (src: string, alt: string) => void;
 }) {
   const header = snapshot.header;
   const mediaUrl = safeHistoricalUrl(header?.media?.storageKey || header?.media?.filename);
+  const isLegacy = integritySource === "LEGACY_BACKFILL" || integritySource === "LEGACY_CAPTURE";
+  const provenanceText =
+    integritySource === "LEGACY_BACKFILL"
+      ? "Historical layout reconstructed from the verified template definition recorded before sending. Original send-time payload was not stored."
+      : "Original template media and button layout were not retained. Showing the saved message text.";
+  const templateTitle = campaign ? `${templateLabel(snapshot.template.name)} · ${campaign}` : templateLabel(snapshot.template.name);
+  const hasQuotedMediaFallback = snapshot.provenance?.mediaDisposition === "MISSING_AT_BACKFILL";
 
   return (
-    <div className={cn("wa-template-card", legacy && "wa-template-card-legacy")}>
-      {header?.kind === "IMAGE" && mediaUrl && (
-        <div className="wa-template-media">
-          {onOpenLightbox ? (
-            <button
-              type="button"
-              onClick={() => onOpenLightbox(mediaUrl, templateLabel(snapshot.template.name))}
-              className="block w-full border-0 bg-transparent p-0 cursor-zoom-in"
-              aria-label="Enlarge template image"
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src={mediaUrl} alt="Template header" loading="lazy" />
-            </button>
-          ) : (
-            // eslint-disable-next-line @next/next/no-img-element
-            <img src={mediaUrl} alt="Template header" loading="lazy" />
-          )}
-        </div>
+    <div className={cn("wa-template-card", isLegacy && "wa-template-card-legacy")}>
+      {header?.kind === "IMAGE" && (
+        <HistoricalTemplateImage
+          src={mediaUrl}
+          unavailable={hasQuotedMediaFallback || !mediaUrl}
+          alt={templateLabel(snapshot.template.name)}
+          onOpenLightbox={onOpenLightbox}
+        />
       )}
       {header?.kind === "DOCUMENT" && mediaUrl && (
-        <a href={mediaUrl} target="_blank" rel="noopener noreferrer" className="wa-file">
-          <FileText aria-hidden className="size-4 shrink-0 text-[#00a884]" />
-          <span className="truncate">{header.media?.filename || "Open document"}</span>
-          <ExternalLink aria-hidden className="size-3.5 shrink-0 opacity-65" />
-        </a>
+        <div className="px-2.5 pt-2">
+          <a href={mediaUrl} target="_blank" rel="noopener noreferrer" className="wa-file">
+            <FileText aria-hidden className="size-4 shrink-0 text-[#00a884]" />
+            <span className="truncate">{header.media?.filename || "Open document"}</span>
+            <ExternalLink aria-hidden className="size-3.5 shrink-0 opacity-65" />
+          </a>
+        </div>
       )}
       {header?.kind === "VIDEO" && mediaUrl && (
-        <video src={mediaUrl} controls preload="metadata" className="wa-template-video" />
+        <div className="wa-template-media">
+          <video src={mediaUrl} controls preload="metadata" className="wa-template-video" />
+        </div>
       )}
-      <div className="wa-template-label">
-        <span>{templateLabel(snapshot.template.name)}</span>
-        {campaign && <span> · {campaign}</span>}
-      </div>
       {header?.kind === "TEXT" && header.text && (
-        <div className="wa-template-header">{formatWa(header.text)}</div>
+        <div className="wa-template-header-text">{formatWa(header.text)}</div>
       )}
-      <div className="wa-template-body">{formatWa(snapshot.body.text)}</div>
-      {snapshot.footer?.text && <div className="wa-template-footer">{snapshot.footer.text}</div>}
+      <div className="wa-template-content">
+        <div className="wa-template-body">{formatWa(snapshot.body.text)}</div>
+        {snapshot.footer?.text && <div className="wa-template-footer">{snapshot.footer.text}</div>}
+        <div className="wa-meta wa-meta--template">
+          <span className="wa-template-label" title={templateTitle}>
+            Template
+          </span>
+          {isLegacy && (
+            <button
+              type="button"
+              className="wa-history-info"
+              title={provenanceText}
+              aria-label={provenanceText}
+            >
+              ⓘ
+            </button>
+          )}
+          <span className="wa-meta-time">
+            {via && <T ta={`${via}-லிருந்து · `}>{`from ${via} · `}</T>}
+            {time}
+          </span>
+          <WaTicks status={status} />
+        </div>
+      </div>
       {snapshot.buttons.length > 0 && (
-        <div className="wa-template-buttons">
+        <div className="wa-template-actions">
           {snapshot.buttons.map((b) => {
             const typeUpper = b.type.toUpperCase();
             const isUrl = typeUpper === "URL";
             const isPhone = typeUpper === "PHONE_NUMBER";
-            const isQuickReply = typeUpper === "QUICK_REPLY";
             const isCopy = typeUpper === "COPY_CODE";
             const validUrl = isUrl ? safeHistoricalUrl(b.resolvedUrl) : null;
             const validPhone = isPhone ? safeHistoricalPhone(b.phoneNumber) : null;
             const href = validUrl ?? validPhone ?? undefined;
             const Icon = BTN_ICON[typeUpper] ?? ExternalLink;
 
+            if (isCopy) {
+              return (
+                <CopyCodeButton
+                  key={`${b.index}-${b.type}`}
+                  className="wa-template-action"
+                  label={b.label}
+                  code={b.quickReplyPayload}
+                />
+              );
+            }
+            if (href) {
+              return (
+                <a
+                  key={`${b.index}-${b.type}`}
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="wa-template-action"
+                >
+                  <Icon aria-hidden className="size-3.5 shrink-0" />
+                  <span>{b.label}</span>
+                </a>
+              );
+            }
             return (
-              <div key={`${b.index}-${b.type}`} className="wa-template-button">
-                {isCopy ? (
-                  <CopyCodeButton label={b.label} code={b.quickReplyPayload} />
-                ) : href ? (
-                  <a href={href} target="_blank" rel="noopener noreferrer">
-                    <Icon aria-hidden className="size-3.5 shrink-0" />
-                    <span>{b.label}</span>
-                  </a>
-                ) : isQuickReply ? (
-                  <span className="inline-flex flex-col items-center justify-center text-center">
-                    <span className="inline-flex items-center gap-1.5">
-                      <Icon aria-hidden className="size-3.5 shrink-0" />
-                      <span>{b.label}</span>
-                    </span>
-                  </span>
-                ) : (
-                  <span className="inline-flex items-center gap-1.5 justify-center">
-                    <Icon aria-hidden className="size-3.5 shrink-0" />
-                    <span>{b.label}</span>
-                  </span>
-                )}
-              </div>
+              <span
+                key={`${b.index}-${b.type}`}
+                className="wa-template-action wa-template-action--display"
+              >
+                <Icon aria-hidden className="size-3.5 shrink-0" />
+                <span>{b.label}</span>
+              </span>
             );
           })}
         </div>
-      )}
-      {legacy && (
-        <div className="wa-template-history-note">Sent before template snapshot archive · text preview</div>
       )}
     </div>
   );
@@ -294,28 +385,57 @@ function HistoricalTemplateCard({
 function HistoricalTemplateRenderer({
   value,
   campaign,
+  time,
+  status,
+  via,
   onOpenLightbox,
 }: {
   value: HistoricalTemplateResult;
   campaign?: string | null;
+  time: ReactNode;
+  status: string;
+  via: string | null;
   onOpenLightbox?: (src: string, alt: string) => void;
 }) {
   switch (value.source) {
-    case "SNAPSHOT":
-      return <HistoricalTemplateCard snapshot={value.snapshot} campaign={campaign} onOpenLightbox={onOpenLightbox} />;
+    case "SNAPSHOT": {
+      const source =
+        value.snapshot.provenance?.kind === "LEGACY_TEMPLATE_BACKFILL" ? "LEGACY_BACKFILL" : "SNAPSHOT";
+      return (
+        <HistoricalTemplateCard
+          snapshot={value.snapshot}
+          integritySource={source}
+          campaign={campaign}
+          time={time}
+          status={status}
+          via={via}
+          onOpenLightbox={onOpenLightbox}
+        />
+      );
+    }
     case "LEGACY_CAPTURE":
-      return <HistoricalTemplateCard snapshot={value.snapshot} legacy campaign={campaign} onOpenLightbox={onOpenLightbox} />;
+      return (
+        <HistoricalTemplateCard
+          snapshot={value.snapshot}
+          integritySource="LEGACY_CAPTURE"
+          campaign={campaign}
+          time={time}
+          status={status}
+          via={via}
+          onOpenLightbox={onOpenLightbox}
+        />
+      );
     case "UNAVAILABLE":
       return (
         <div className="wa-template-fallback">
-          <div className="wa-template-label">Template message</div>
+          <div className="wa-template-label mb-1">Template</div>
           <div>Historical message content unavailable</div>
         </div>
       );
     case "INTEGRITY_ERROR":
       return (
         <div className="wa-template-fallback wa-template-integrity-error">
-          <div className="wa-template-label">Template message</div>
+          <div className="wa-template-label mb-1">Template</div>
           <div>Historical message could not be verified</div>
         </div>
       );
@@ -786,9 +906,30 @@ function WaRows({
         const isCatalog = e.displayKind === "CATALOG";
         const isPayment = e.displayKind === "PAYMENT";
 
+        const isTemplateCard =
+          e.historicalTemplate?.source === "SNAPSHOT" ||
+          e.historicalTemplate?.source === "LEGACY_CAPTURE";
+        const tplSnap = isTemplateCard && e.historicalTemplate && "snapshot" in e.historicalTemplate
+          ? e.historicalTemplate.snapshot
+          : null;
+        const isRichTemplateCard = Boolean(
+          tplSnap &&
+            (tplSnap.header?.kind === "IMAGE" ||
+              tplSnap.header?.kind === "VIDEO" ||
+              tplSnap.header?.kind === "DOCUMENT" ||
+              tplSnap.buttons.length > 0),
+        );
+
         return (
           <li key={r.key} data-msg-id={e.id} className={cn("out", first && "first")}>
-            <div className={cn("wa-b group", e.status === "FAILED" && "bad")}>
+            <div
+              className={cn(
+                "wa-b group",
+                isTemplateCard && "wa-b--template",
+                isTemplateCard && (isRichTemplateCard ? "wa-b--template-rich" : "wa-b--template-text"),
+                e.status === "FAILED" && "bad",
+              )}
+            >
               {onReplySelect && e.waMessageId && (
                 <button
                   type="button"
@@ -813,15 +954,20 @@ function WaRows({
                   <HistoricalTemplateRenderer
                     value={e.historicalTemplate}
                     campaign={e.campaign}
+                    time={time}
+                    status={e.status}
+                    via={e.via}
                     onOpenLightbox={onOpenLightbox}
                   />
-                  <div className="wa-clear mt-1">
-                    <span className="wa-meta">
-                      {e.via && <T ta={`${e.via}-லிருந்து · `}>{`from ${e.via} · `}</T>}
-                      {time}
-                      <WaTicks status={e.status} />
-                    </span>
-                  </div>
+                  {!isTemplateCard && (
+                    <div className="wa-clear mt-1">
+                      <span className="wa-meta">
+                        {e.via && <T ta={`${e.via}-லிருந்து · `}>{`from ${e.via} · `}</T>}
+                        {time}
+                        <WaTicks status={e.status} />
+                      </span>
+                    </div>
+                  )}
                 </>
               ) : (
                 <>
