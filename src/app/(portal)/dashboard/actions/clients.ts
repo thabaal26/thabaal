@@ -14,6 +14,7 @@ import { enableMetaCalling, listPhoneNumbers, syncMetaBusinessProfile, waConfig 
 import { checkNumberStatus, refreshNumberStatus } from "@/lib/limits";
 import { planCapacityBlock } from "@/lib/subscription";
 import { unseal } from "@/lib/secret-box";
+import { validateMetaAppInput } from "@/lib/whatsapp-connection-validation";
 import type { ActionResult } from "./templates";
 
 // These tools are used from the client dashboard and from the admin panel's client page.
@@ -501,6 +502,99 @@ export async function updateClientWorkspaceMode(
   }
   refresh();
   return { ok: true, message: `Workspace mode updated to ${res.mode}` };
+}
+
+/** Registers or updates a client's Meta Developer App (App ID & AES-encrypted App Secret) for multi-app webhook verification. */
+export async function saveClientMetaApp(
+  clientId: string,
+  input: { appId: string; appSecret?: string; appName?: string; verifyToken?: string },
+): Promise<ActionResult> {
+  const s = await requireAdmin();
+  if ("denied" in s) return { ok: false, message: s.denied };
+
+  const client = await db.client.findUnique({ where: { id: clientId }, select: { id: true, name: true } });
+  if (!client) return { ok: false, message: "Client not found." };
+
+  const trimmedAppId = input.appId.trim();
+  const trimmedSecret = input.appSecret?.trim() || "";
+  const trimmedName = input.appName?.trim() || client.name;
+  const trimmedVerifyToken = input.verifyToken?.trim() || "";
+
+  if (!/^\d{6,30}$/.test(trimmedAppId)) {
+    return { ok: false, message: "Meta App ID must be numeric (6-30 digits from Meta › App settings › Basic)." };
+  }
+
+  const existingApp = await db.metaAppCredential.findUnique({
+    where: { appId: trimmedAppId },
+    select: { id: true, clientId: true, isPlatformApp: true, appSecret: true },
+  });
+  if (existingApp && (existingApp.isPlatformApp || (existingApp.clientId && existingApp.clientId !== clientId))) {
+    return {
+      ok: false,
+      message: `Meta App ID ${trimmedAppId} is already registered to another client or platform. Cross-tenant credential sharing is prohibited.`,
+    };
+  }
+
+  const isSameOwnerUpdate = Boolean(existingApp && existingApp.clientId === clientId);
+  if (trimmedSecret || !isSameOwnerUpdate) {
+    const valid = await validateMetaAppInput(trimmedAppId, trimmedSecret);
+    if (!valid.ok) return { ok: false, message: valid.message };
+  }
+
+  const saved = await db.metaAppCredential.upsert({
+    where: { appId: trimmedAppId },
+    create: {
+      appId: trimmedAppId,
+      appName: trimmedName,
+      appSecret: trimmedSecret,
+      verifyToken: trimmedVerifyToken || null,
+      isPlatformApp: false,
+      clientId,
+    },
+    update: {
+      appName: trimmedName,
+      clientId,
+      ...(trimmedSecret ? { appSecret: trimmedSecret } : {}),
+      ...(input.verifyToken !== undefined ? { verifyToken: trimmedVerifyToken || null } : {}),
+    },
+    select: { id: true },
+  });
+
+  // Link any existing WhatsAppConnection for this client if it doesn't already point to an app credential.
+  await db.whatsAppConnection
+    .updateMany({
+      where: { clientId, appCredentialId: null },
+      data: { appCredentialId: saved.id },
+    })
+    .catch(() => {});
+
+  revalidatePath(`/admin/clients/${clientId}`);
+  refresh();
+  return {
+    ok: true,
+    message: isSameOwnerUpdate
+      ? `Meta App ${trimmedAppId} (${trimmedName}) updated.`
+      : `Meta App ${trimmedAppId} (${trimmedName}) saved and ready for webhook verification.`,
+  };
+}
+
+/** Removes a client-scoped Meta App credential (platform apps cannot be removed here). */
+export async function removeClientMetaApp(credentialId: string): Promise<ActionResult> {
+  const s = await requireAdmin();
+  if ("denied" in s) return { ok: false, message: s.denied };
+
+  const existing = await db.metaAppCredential.findUnique({
+    where: { id: credentialId },
+    select: { id: true, appId: true, clientId: true, isPlatformApp: true },
+  });
+  if (!existing || existing.isPlatformApp || !existing.clientId) {
+    return { ok: false, message: "Client Meta App not found." };
+  }
+
+  await db.metaAppCredential.delete({ where: { id: credentialId } });
+  revalidatePath(`/admin/clients/${existing.clientId}`);
+  refresh();
+  return { ok: true, message: `Meta App ${existing.appId} removed.` };
 }
 
 

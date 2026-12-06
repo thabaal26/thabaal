@@ -28,10 +28,12 @@ import {
   refreshClientNumbers,
   setDailyCap,
   removeClientNumber,
+  removeClientMetaApp,
   renameNumber,
   resetUserPassword,
   setUserAccess,
   saveClientBranding,
+  saveClientMetaApp,
   saveClientSections,
   saveClientToken,
   saveSendingRules,
@@ -289,6 +291,177 @@ export function TokenForm({ clientId, hasToken }: { clientId: string; hasToken: 
       </div>
       <Button type="submit" disabled={!token.trim()} loading={pending} size="sm" variant="secondary" className="sm:mb-px">{hasToken ? "Replace token" : "Save token"}</Button>
     </form>
+  );
+}
+
+export type ClientMetaAppRow = {
+  id: string;
+  appId: string;
+  appName: string | null;
+  verifyToken: string | null;
+};
+
+/** Manually registers or updates a client's Meta Developer App (App ID + encrypted App Secret) for webhook signature verification. */
+export function MetaAppForm({
+  clientId,
+  clientName,
+  apps,
+}: {
+  clientId: string;
+  clientName: string;
+  apps: ClientMetaAppRow[];
+}) {
+  const [appName, setAppName] = useState(clientName);
+  const [appId, setAppId] = useState("");
+  const [appSecret, setAppSecret] = useState("");
+  const [verifyToken, setVerifyToken] = useState("");
+  const [editingAppId, setEditingAppId] = useState<string | null>(null);
+  const { pending, submit } = useSubmit();
+
+  const startEdit = (app: ClientMetaAppRow) => {
+    setEditingAppId(app.appId);
+    setAppId(app.appId);
+    setAppName(app.appName ?? clientName);
+    setAppSecret("");
+    setVerifyToken(app.verifyToken ?? "");
+  };
+
+  const resetForm = () => {
+    setEditingAppId(null);
+    setAppId("");
+    setAppName(clientName);
+    setAppSecret("");
+    setVerifyToken("");
+  };
+
+  const canSave = Boolean(appId.trim() && (appSecret.trim() || editingAppId === appId.trim()));
+
+  return (
+    <div className="mt-3 rounded-card border border-line p-3 space-y-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div>
+          <p className="text-sm font-medium text-ink">Meta App &amp; Webhooks</p>
+          <p className="text-xs text-muted">
+            Required when this business has its own Meta Developer App so webhook events pass{" "}
+            <span className="font-mono">X-Hub-Signature-256</span> verification.
+          </p>
+        </div>
+        <span className="text-xs font-mono text-muted">
+          Webhook URL: https://www.thabaal.in/api/webhook
+        </span>
+      </div>
+
+      {apps.length > 0 && (
+        <ul className="divide-y divide-line rounded-control border border-line">
+          {apps.map((app) => (
+            <li key={app.id} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <div className="min-w-0 flex-1">
+                <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-ink">
+                  <span>{app.appName || clientName}</span>
+                  <Badge tone="green">App Secret saved</Badge>
+                </p>
+                <p className="font-mono text-xs text-muted">
+                  App ID {app.appId}
+                  {app.verifyToken ? ` · Verify token configured` : ` · Uses default verify token`}
+                </p>
+              </div>
+              <div className="flex items-center gap-1">
+                <Button type="button" size="sm" variant="ghost" disabled={pending} onClick={() => startEdit(app)}>
+                  Edit
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={pending}
+                  onClick={async () => {
+                    if (await confirmAction({ message: `Remove Meta App ${app.appId}? Incoming webhooks signed only by this app will be rejected until re-added.`, confirmLabel: "Remove app", danger: true })) {
+                      submit(() => removeClientMetaApp(app.id), () => {
+                        if (editingAppId === app.appId) resetForm();
+                      });
+                    }
+                  }}
+                >
+                  Remove
+                </Button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+
+      <details open={apps.length === 0 || Boolean(editingAppId)} className="group">
+        <summary className="inline-flex min-h-9 cursor-pointer list-none items-center gap-1.5 rounded-control text-sm font-medium text-brand-deep hover:underline [&::-webkit-details-marker]:hidden">
+          <Plus aria-hidden className="size-4 shrink-0" />
+          {editingAppId ? `Edit Meta App ${editingAppId}` : apps.length ? "Add another Meta App" : "Add Meta App ID & App Secret"}
+        </summary>
+        <form
+          className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2"
+          onSubmit={(e) => {
+            e.preventDefault();
+            submit(
+              () => saveClientMetaApp(clientId, { appId, appSecret, appName, verifyToken }),
+              resetForm,
+            );
+          }}
+        >
+          <Field id={`meta-app-name-${clientId}`} label="App name" hint="Meta Developer App name">
+            <input
+              {...noFill}
+              className="field"
+              value={appName}
+              onChange={(e) => setAppName(e.target.value)}
+              placeholder={clientName}
+            />
+          </Field>
+          <Field id={`meta-app-id-${clientId}`} label="Meta App ID" required hint="Numeric ID from App settings › Basic">
+            <input
+              {...noFill}
+              inputMode="numeric"
+              className="field font-mono"
+              value={appId}
+              onChange={(e) => setAppId(e.target.value.replace(/\D/g, ""))}
+              placeholder="e.g. 40331317056516740"
+            />
+          </Field>
+          <Field
+            id={`meta-app-secret-${clientId}`}
+            label="Meta App Secret"
+            required={editingAppId !== appId.trim()}
+            hint={editingAppId === appId.trim() ? "Leave blank to keep existing secret" : "Hex secret from App settings › Basic"}
+          >
+            <input
+              type="password"
+              {...noFill}
+              autoComplete="new-password"
+              className="field font-mono"
+              value={appSecret}
+              onChange={(e) => setAppSecret(e.target.value)}
+              placeholder={editingAppId === appId.trim() ? "•••••••• (unchanged)" : "32-character App Secret"}
+            />
+          </Field>
+          <Field id={`meta-verify-token-${clientId}`} label="Verify token (optional)" hint="Blank accepts default: thabaal_webhook_secret_2026">
+            <input
+              {...noFill}
+              className="field font-mono"
+              value={verifyToken}
+              onChange={(e) => setVerifyToken(e.target.value)}
+              placeholder="thabaal_webhook_secret_2026"
+            />
+          </Field>
+          <div className="flex flex-wrap items-center gap-2 sm:col-span-2">
+            <Button type="submit" size="sm" disabled={!canSave} loading={pending}>
+              {editingAppId === appId.trim() ? "Update Meta App" : "Save Meta App"}
+            </Button>
+            {editingAppId && (
+              <Button type="button" size="sm" variant="ghost" onClick={resetForm}>
+                Cancel edit
+              </Button>
+            )}
+          </div>
+        </form>
+      </details>
+    </div>
   );
 }
 

@@ -26,6 +26,7 @@ import {
   BrandingForm,
   ClientSectionsForm,
   DeleteClientButton,
+  MetaAppForm,
   NumberActions,
   RefreshNumbersButton,
   ResetPasswordButton,
@@ -52,6 +53,7 @@ export default async function ClientPage({ params }: { params: Promise<{ id: str
       include: {
         users: { select: { id: true, name: true, email: true, access: true, createdAt: true }, orderBy: { createdAt: "asc" } },
         numbers: { orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }], include: { _count: { select: { campaigns: true } } } },
+        metaApps: { orderBy: { createdAt: "asc" }, select: { id: true, appId: true, appName: true, verifyToken: true } },
         _count: { select: { customers: true, campaigns: true, templates: true, pending: true } },
       },
     }),
@@ -316,6 +318,7 @@ export default async function ClientPage({ params }: { params: Promise<{ id: str
             {c.numbers.length > 0 && <RefreshNumbersButton clientId={c.id} />}
           </div>
           <TokenForm clientId={c.id} hasToken={!!c.waToken} />
+          <MetaAppForm clientId={c.id} clientName={c.name} apps={c.metaApps} />
           {c.numbers.length ? (
             <ul className="mt-3 divide-y divide-line rounded-card border border-line">
               {c.numbers.map((n) => (
