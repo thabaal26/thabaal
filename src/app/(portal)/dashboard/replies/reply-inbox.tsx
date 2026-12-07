@@ -38,10 +38,11 @@ import { useLanguage } from "@/lib/i18n/context";
 
 export type InboxReply = {
   id: string;
+  customerId?: string;
   text: string;
   kind: string;
   handled: boolean;
-  receivedAt: Date;
+  receivedAt: Date | string;
   mediaId: string | null;
   mediaType: string | null;
   /** Our message's status, on a chat we started (kind "sent"). */
@@ -55,7 +56,7 @@ export type InboxReply = {
     name: string;
     phone: string;
     purchases: string | null;
-    deletedAt?: Date | null;
+    deletedAt?: Date | string | null;
     client: { name: string };
     orders?: {
       id: string;
@@ -82,7 +83,7 @@ const money = (n: number, currency = "INR") =>
 
 const orderRef = (o: { number: number; ref?: string | null }) => o.ref ?? `RG-${o.number}`;
 
-function replyWindowEnd(lastReplyAt: Date | undefined) {
+function replyWindowEnd(lastReplyAt: Date | string | undefined) {
   if (!lastReplyAt) return null;
   const end = new Date(new Date(lastReplyAt).getTime() + 24 * 3_600_000);
   return end.getTime() > Date.now() ? end : null;
@@ -117,7 +118,7 @@ const preview = (r: InboxReply, isTamil = false) => {
 };
 
 /** Formats window remaining hours and minutes for WhatsApp 24h pill. */
-function formatWindowPill(lastReplyAt: Date | undefined, isTamil = false) {
+function formatWindowPill(lastReplyAt: Date | string | undefined, isTamil = false) {
   const end = replyWindowEnd(lastReplyAt);
   if (!end) return null;
   const diffMs = end.getTime() - Date.now();
@@ -131,7 +132,7 @@ function formatWindowPill(lastReplyAt: Date | undefined, isTamil = false) {
 }
 
 /** Live countdown hook that ticks every 30 seconds for accurate WhatsApp window display. */
-function useWindowCountdown(lastInboundAt: Date | undefined, isTamil = false) {
+function useWindowCountdown(lastInboundAt: Date | string | undefined, isTamil = false) {
   const [pill, setPill] = useState<string | null>(null);
   useEffect(() => {
     const tick = () => setPill(formatWindowPill(lastInboundAt, isTamil));
@@ -181,6 +182,9 @@ export function ReplyInbox({
   thread,
   profile,
   total,
+  totalFiltered,
+  nextCursor: initialNextCursor = null,
+  initialSearch = "",
   group = "",
   groups = null,
   openCount,
@@ -198,6 +202,9 @@ export function ReplyInbox({
   thread: ConversationEntry[];
   profile?: ChatProfile | null;
   total: number;
+  totalFiltered?: number;
+  nextCursor?: { lastActivityAt: string; customerId: string } | null;
+  initialSearch?: string;
   group?: string;
   groups?: ChatFilter[] | null;
   openCount: number;
@@ -222,15 +229,96 @@ export function ReplyInbox({
   const [quoteTarget, setQuoteTarget] = useState<QuoteReplyTarget | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [listMenuOpen, setListMenuOpen] = useState(false);
+  const [items, setItems] = useState<InboxReply[]>(replies);
+  const [cursor, setCursor] = useState<{ lastActivityAt: string; customerId: string } | null>(initialNextCursor);
+  const [totalMatching, setTotalMatching] = useState<number>(totalFiltered ?? replies.length);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [searchQuery, setSearchQuery] = useState(initialSearch);
   const menuRef = useRef<HTMLDivElement>(null);
   const groupRowRef = useRef<HTMLDivElement>(null);
   const listMenuRef = useRef<HTMLDivElement>(null);
+  const searchReqRef = useRef(0);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const closeListMenu = useCallback(() => setListMenuOpen(false), []);
   useDismiss(menuOpen, closeMenu, menuRef);
   useDismiss(listMenuOpen, closeListMenu, listMenuRef);
 
-  const selected = replies.find((x) => x.id === selectedId || x.customer.id === selectedId) ?? replies[0];
+  useEffect(() => {
+    setItems(replies);
+    setCursor(initialNextCursor ?? null);
+    setTotalMatching(totalFiltered ?? replies.length);
+  }, [replies, initialNextCursor, totalFiltered]);
+
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    const initialTrimmed = initialSearch.trim();
+    if (!cursor && items.length >= totalMatching && trimmed === initialTrimmed) return;
+    if (trimmed === initialTrimmed && items === replies) return;
+    const reqId = ++searchReqRef.current;
+    const timer = setTimeout(async () => {
+      try {
+        const params = new URLSearchParams();
+        if (group) params.set("group", group);
+        if (trimmed) params.set("q", trimmed);
+        const res = await fetch(`/api/chats-threads?${params.toString()}`, { cache: "no-store" });
+        if (!res.ok || reqId !== searchReqRef.current) return;
+        const data = (await res.json()) as {
+          items: InboxReply[];
+          nextCursor: { lastActivityAt: string; customerId: string } | null;
+          totalFiltered: number;
+        };
+        if (reqId !== searchReqRef.current) return;
+        setItems(data.items);
+        setCursor(data.nextCursor);
+        setTotalMatching(data.totalFiltered);
+      } catch {
+        // Keep currently loaded rows on transient failure
+      }
+    }, 220);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, group]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (!cursor || loadingMore) return;
+    setLoadingMore(true);
+    try {
+      const params = new URLSearchParams({
+        cursorLastActivityAt: cursor.lastActivityAt,
+        cursorCustomerId: cursor.customerId,
+      });
+      if (group) params.set("group", group);
+      if (searchQuery.trim()) params.set("q", searchQuery.trim());
+      const res = await fetch(`/api/chats-threads?${params.toString()}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        items: InboxReply[];
+        nextCursor: { lastActivityAt: string; customerId: string } | null;
+        totalFiltered: number;
+      };
+      setItems((prev) => {
+        const seen = new Set(prev.map((x) => x.customer.id));
+        const next = [...prev];
+        for (const item of data.items) {
+          if (!seen.has(item.customer.id)) {
+            seen.add(item.customer.id);
+            next.push(item);
+          }
+        }
+        return next;
+      });
+      setCursor(data.nextCursor);
+      setTotalMatching(data.totalFiltered);
+    } finally {
+      setLoadingMore(false);
+    }
+  }, [cursor, loadingMore, group, searchQuery]);
+
+  const selected =
+    items.find((x) => x.id === selectedId || x.customer.id === selectedId) ??
+    replies.find((x) => x.id === selectedId || x.customer.id === selectedId) ??
+    items[0] ??
+    replies[0];
   // Clear quote target when switching chats
   useEffect(() => {
     setQuoteTarget(null);
@@ -309,14 +397,14 @@ export function ReplyInbox({
     return () => document.removeEventListener("keydown", onKey);
   }, [infoOpen, menuOpen]);
 
-  const chatListItems: ChatListItem[] = replies.map((r) => {
+  const chatListItems: ChatListItem[] = items.map((r) => {
     const uo = unpaidOrder(r);
     return {
       id: r.id,
       customerId: r.customer.id,
       name: r.customer.name,
       phone: r.customer.phone,
-      timeStr: fmtDate(r.receivedAt, "h:mm a"),
+      timeStr: fmtDate(new Date(r.receivedAt), "h:mm a"),
       previewText: preview(r, isTamil),
       isButton: r.kind === "button",
       isSent: r.kind === "sent",
@@ -399,7 +487,7 @@ export function ReplyInbox({
       {/* Left: the chat list */}
       <aside className="wa-list" aria-label={isTamil ? "உரையாடல் பட்டியல்" : "Chat list"}>
         <div className="wa-lh">
-          <h2>{isTamil ? `உரையாடல்கள்` : `Chats`} <small className="muted" style={{ fontSize: 13, fontWeight: 600 }}>({fmtNumber(replies.length)})</small></h2>
+          <h2>{isTamil ? `உரையாடல்கள்` : `Chats`} <small className="muted" style={{ fontSize: 13, fontWeight: 600 }}>({fmtNumber(totalMatching)})</small></h2>
           <span className="wa-live" data-busy={isSyncing} title={isTamil ? "பட்டியல் சில வினாடிகளுக்கு ஒருமுறை தானாக புதுப்பிக்கப்படும்" : "The list refreshes on its own every few seconds"}>
             <i aria-hidden /> {isSyncing ? (isTamil ? "இணைக்கிறது…" : "Syncing…") : isTamil ? "நேரலை" : "Live"}
           </span>
@@ -419,7 +507,18 @@ export function ReplyInbox({
             </div>
           )}
         </div>
-        <ChatList items={chatListItems} selectedCustomerId={selected?.customer.id} onSelectCustomer={() => setMobileView("chat")} filters={groupChips || undefined} />
+        <ChatList
+          items={chatListItems}
+          selectedCustomerId={selected?.customer.id}
+          onSelectCustomer={() => setMobileView("chat")}
+          filters={groupChips || undefined}
+          searchValue={searchQuery}
+          onSearchChange={setSearchQuery}
+          hasMore={Boolean(cursor)}
+          loadingMore={loadingMore}
+          remainingCount={Math.max(0, totalMatching - items.length)}
+          onLoadMore={handleLoadMore}
+        />
       </aside>
 
       {/* Middle: the open chat */}

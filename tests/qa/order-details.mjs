@@ -41,6 +41,7 @@ const cancel = await mk("C");
 const fresh = (id) => db.order.findUniqueOrThrow({ where: { id } });
 const cleanup = async () => {
   await db.paymentEvent.deleteMany({ where: { orderId: { in: [pay.id, cancel.id] } } });
+  await db.sentTemplateSnapshot.deleteMany({ where: { message: { customerId: cust.id } } }).catch(() => {});
   await db.message.deleteMany({ where: { customerId: cust.id } });
   await db.order.deleteMany({ where: { customerId: cust.id } });
   await db.customer.delete({ where: { id: cust.id } });

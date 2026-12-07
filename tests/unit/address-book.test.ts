@@ -72,6 +72,7 @@ describe("saved addresses: on WhatsApp and the customer", () => {
 
   beforeEach(async () => {
     sent.length = 0;
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } });
     await db.message.deleteMany({ where: { customer: { clientId } } });
     await db.order.deleteMany({ where: { clientId } });
     await db.reply.deleteMany({ where: { customer: { clientId } } });
@@ -83,6 +84,7 @@ describe("saved addresses: on WhatsApp and the customer", () => {
 
   after(async () => {
     globalThis.fetch = realFetch;
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } }).catch(() => {});
     await db.message.deleteMany({ where: { customer: { clientId } } }).catch(() => {});
     await db.order.deleteMany({ where: { clientId } }).catch(() => {});
     await db.reply.deleteMany({ where: { customer: { clientId } } }).catch(() => {});

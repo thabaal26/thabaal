@@ -28,6 +28,8 @@ export const QA_ENV = {
   ...process.env,
   ...blanked,
   THABAAL_QA: "1",
+  THABAAL_SHARED_DIR: path.resolve(".qadb"),
+  DB_STORAGE_LIMIT_MB: "16384",
   APP_TIMEZONE: "Asia/Kolkata",
   DEFAULT_COUNTRY_CODE: "91",
   META_GRAPH_VERSION: "v21.0",

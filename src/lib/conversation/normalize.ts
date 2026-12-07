@@ -1,6 +1,10 @@
 import { templateLabel } from "@/lib/plain-error";
 import { parseOutboundBody } from "@/lib/chat/body-media";
-import type { HistoricalTemplateResult } from "@/lib/whatsapp/template-snapshot";
+import type { HistoricalTemplateResult, TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
+import {
+  resolveInteractivePresentation,
+  type InteractivePresentationSource,
+} from "@/lib/whatsapp/interactive-presentation";
 
 /**
  * Outbound `Message.templateName` values created for freeform 1:1 replies, automations,
@@ -35,6 +39,25 @@ export const FREEFORM_MESSAGE_NAMES = new Set<string>([
   "COD unavailable",
   "COD button (no change)",
   "COD Cancelled",
+  "COD Confirmation Prompt",
+  "Payment choice",
+  "Payment failed",
+  "Address form",
+  "Address check",
+  "Address request",
+  "Add to order?",
+  "Reorder",
+  "Orders on another number",
+  "Delivered",
+  "Cancel request",
+  "Order status",
+  "Closed reply",
+  "Order by message",
+  "Introduction",
+  "Problem reported",
+  "Call request",
+  "Shop info",
+  "Thank you",
 ]);
 
 export type QuotedPreview = {
@@ -247,77 +270,134 @@ export function resolveLinkedOrder(
 
 /** Classifies outbound `Message` display presentation cleanly without passing freeform replies to `HistoricalTemplateCard`. */
 export function classifyOutboundMessage(m: {
+  status?: string;
   templateId?: string | null;
   templateName: string;
   body: string | null;
   historicalTemplate?: HistoricalTemplateResult;
 }): {
   isTemplate: boolean;
-  displayKind: "TEXT" | "IMAGE" | "DOCUMENT" | "CATALOG" | "PAYMENT" | "TEMPLATE";
+  isSkippedNotice: boolean;
+  displayKind: "TEXT" | "IMAGE" | "DOCUMENT" | "CATALOG" | "PAYMENT" | "INTERACTIVE" | "TEMPLATE";
   cleanText: string;
   mediaUrl: string | null;
   documentName: string | null;
   label: string | null;
   historicalTemplate?: HistoricalTemplateResult;
+  interactivePresentationSource: InteractivePresentationSource;
+  interactiveSnapshot?: TemplateRenderSnapshotV1;
 } {
+  const status = (m.status ?? "").toUpperCase();
+  if (status === "SKIPPED" && m.body === null) {
+    return {
+      isTemplate: false,
+      isSkippedNotice: true,
+      displayKind: "TEXT",
+      cleanText: "",
+      mediaUrl: null,
+      documentName: null,
+      label: null,
+      interactivePresentationSource: "NONE",
+    };
+  }
+
   const isTemplate = isTemplateMessageRecord(m);
   if (isTemplate) {
     return {
       isTemplate: true,
+      isSkippedNotice: false,
       displayKind: "TEMPLATE",
       cleanText: m.body ?? "",
       mediaUrl: null,
       documentName: null,
       label: templateLabel(m.templateName),
       historicalTemplate: m.historicalTemplate,
+      interactivePresentationSource: m.historicalTemplate?.source === "SNAPSHOT" ? "LIVE_SNAPSHOT" : "NONE",
     };
   }
+
+  const interactivePresentation = resolveInteractivePresentation({
+    templateId: m.templateId,
+    templateName: m.templateName,
+    body: m.body,
+    status,
+    isTemplate: false,
+    historicalTemplate: m.historicalTemplate,
+  });
 
   const { text, mediaUrl } = parseOutboundBody(m.body);
   const isPdf = Boolean(mediaUrl && /\.pdf(\?|$)/i.test(mediaUrl));
   const name = m.templateName;
 
+  if (interactivePresentation.presentationSource !== "NONE" && interactivePresentation.snapshot) {
+    const kind =
+      name === "Catalogue" || name === "Price list"
+        ? ("CATALOG" as const)
+        : name === "Payment request" || name === "Payment reminder" || name === "Last payment reminder" || name === "Payment received"
+          ? ("PAYMENT" as const)
+          : ("INTERACTIVE" as const);
+    return {
+      isTemplate: false,
+      isSkippedNotice: false,
+      displayKind: kind,
+      cleanText: interactivePresentation.snapshot.body.text,
+      mediaUrl: null,
+      documentName: null,
+      label: name,
+      interactivePresentationSource: interactivePresentation.presentationSource,
+      interactiveSnapshot: interactivePresentation.snapshot,
+    };
+  }
+
   if (mediaUrl) {
     return {
       isTemplate: false,
+      isSkippedNotice: false,
       displayKind: isPdf ? "DOCUMENT" : "IMAGE",
       cleanText: text,
       mediaUrl,
       documentName: isPdf ? mediaFilenameFromUrl(mediaUrl, "Document.pdf") : null,
       label: name === "Media reply" || name === "Typed reply" ? null : name,
+      interactivePresentationSource: "NONE",
     };
   }
 
   if (name === "Catalogue" || name === "Price list") {
     return {
       isTemplate: false,
+      isSkippedNotice: false,
       displayKind: "CATALOG",
       cleanText: text,
       mediaUrl: null,
       documentName: null,
       label: name,
+      interactivePresentationSource: "NONE",
     };
   }
 
   if (name === "Payment request" || name === "Payment reminder" || name === "Last payment reminder" || name === "Payment received") {
     return {
       isTemplate: false,
+      isSkippedNotice: false,
       displayKind: "PAYMENT",
       cleanText: text,
       mediaUrl: null,
       documentName: null,
       label: name,
+      interactivePresentationSource: "NONE",
     };
   }
 
   const hideLabel = name === "Typed reply" || name === "AI auto-reply" || name === "Freeform reply" || name === "Auto reply";
   return {
     isTemplate: false,
+    isSkippedNotice: false,
     displayKind: "TEXT",
     cleanText: text,
     mediaUrl: null,
     documentName: null,
     label: hideLabel ? null : name,
+    interactivePresentationSource: "NONE",
   };
 }
 

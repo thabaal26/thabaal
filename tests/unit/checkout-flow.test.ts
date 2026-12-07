@@ -32,6 +32,7 @@ describe("cart checkout: payment choice or pay now", () => {
 
   after(async () => {
     globalThis.fetch = realFetch;
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } }).catch(() => {});
     await db.message.deleteMany({ where: { customer: { clientId } } }).catch(() => {});
     await db.order.deleteMany({ where: { clientId } }).catch(() => {});
     await db.reply.deleteMany({ where: { customerId } }).catch(() => {});

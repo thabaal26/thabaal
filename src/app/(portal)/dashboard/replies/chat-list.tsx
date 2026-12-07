@@ -78,15 +78,29 @@ export function ChatList({
   selectedCustomerId,
   onSelectCustomer,
   filters,
+  searchValue,
+  onSearchChange,
+  hasMore = false,
+  loadingMore = false,
+  remainingCount = 0,
+  onLoadMore,
 }: {
   items: ChatListItem[];
   selectedCustomerId?: string;
   onSelectCustomer?: (customerId: string) => void;
-  /** All / Open / Handled / Sent, under the search box. */
+  /** All / Engaged / Seen / Reached / Dormant, under the search box. */
   filters?: ReactNode;
+  searchValue?: string;
+  onSearchChange?: (next: string) => void;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  remainingCount?: number;
+  onLoadMore?: () => void;
 }) {
   const { isTamil } = useLanguage();
-  const [search, setSearch] = useState("");
+  const [localSearch, setLocalSearch] = useState("");
+  const search = searchValue !== undefined ? searchValue : localSearch;
+  const setSearch = onSearchChange ?? setLocalSearch;
   const q = search.trim().toLowerCase();
   // A number typed ("98421 74756", "+91…") also finds the chat by phone.
   const digits = /^[\d\s+()-]+$/.test(q) ? q.replace(/\D/g, "") : "";
@@ -147,6 +161,29 @@ export function ChatList({
         })}
         {filtered.length === 0 && (
           <p className="wa-empty">{isTamil ? `“${search}” உடன் பொருந்தும் உரையாடல் இல்லை.` : `No chats match “${search}”.`}</p>
+        )}
+        {hasMore && onLoadMore && (
+          <div className="wa-load-more-wrap">
+            <button
+              type="button"
+              className="wa-load-more"
+              data-testid="chat-load-more"
+              onClick={onLoadMore}
+              disabled={loadingMore}
+            >
+              {loadingMore
+                ? isTamil
+                  ? "பழைய உரையாடல்கள் ஏற்றுகிறது…"
+                  : "Loading older chats…"
+                : remainingCount > 0
+                  ? isTamil
+                    ? `பழைய உரையாடல்களைக் காட்டு (மேலும் ${remainingCount})`
+                    : `Load older chats (${remainingCount} more)`
+                  : isTamil
+                    ? "பழைய உரையாடல்களைக் காட்டு"
+                    : "Load older chats"}
+            </button>
+          </div>
         )}
       </nav>
     </>

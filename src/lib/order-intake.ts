@@ -19,6 +19,7 @@ import { cancelSupersededOrdersForCustomer, logMessage, replyContext, startCheck
 import { getSettings } from "./provider";
 import { SALE_WHERE } from "./sale";
 import { sendInteractiveButtons } from "./whatsapp";
+import { buildInteractiveButtonsSpec } from "./whatsapp/interactive-snapshot";
 import { bold, buttonTitle, hello, itemLines } from "./wa-text";
 
 const DAY = 86_400_000;
@@ -102,17 +103,29 @@ async function offerAddToEarlier(newId: string) {
     itemLines(items, o.currency),
   ].join("\n\n");
   const { number, cfg } = await replyContext(o.customer);
+  const buttons = [
+    { id: `cart_add:${o.id}:${earlier.id}`, title: buttonTitle(`➕ Add to ${oldRef}`) },
+    { id: `cart_sep:${o.id}`, title: "🆕 Separate order" },
+  ];
+  const footer = clientBrandName(o.client);
   const res = await sendInteractiveButtons(
     cfg,
     o.customer.phone,
     body,
-    [
-      { id: `cart_add:${o.id}:${earlier.id}`, title: buttonTitle(`➕ Add to ${oldRef}`) },
-      { id: `cart_sep:${o.id}`, title: "🆕 Separate order" },
-    ],
-    { header: "You have an order in progress", footer: clientBrandName(o.client) },
+    buttons,
+    { header: "You have an order in progress", footer },
   );
-  await logMessage(o.customer.id, ADD_TO_ORDER, body, res, number?.id ?? null);
+  await logMessage(o.customer.id, ADD_TO_ORDER, body, res, number?.id ?? null, {
+    clientId: o.customer.clientId,
+    cfg,
+    spec: buildInteractiveButtonsSpec({
+      templateName: ADD_TO_ORDER,
+      body,
+      buttons,
+      header: "You have an order in progress",
+      footer,
+    }),
+  });
   await db.order.update({ where: { id: o.id }, data: { mergeWith: earlier.id } });
   return true;
 }
@@ -228,17 +241,23 @@ export async function offerReorder(customerId: string) {
     `Shall we place the same order again?`,
   ].join("\n\n");
   const { number, cfg } = await replyContext(c);
+  const buttons = [
+    { id: `reorder_yes:${last.id}`, title: "✅ Yes, same order" },
+    { id: `reorder_change:${last.id}`, title: "🛍️ Change items" },
+  ];
+  const footer = `${clientBrandName(c.client)} · prices as on your last order`.slice(0, 60);
   const res = await sendInteractiveButtons(
     cfg,
     c.phone,
     body,
-    [
-      { id: `reorder_yes:${last.id}`, title: "✅ Yes, same order" },
-      { id: `reorder_change:${last.id}`, title: "🛍️ Change items" },
-    ],
-    { header: "Order again", footer: `${clientBrandName(c.client)} · prices as on your last order`.slice(0, 60) },
+    buttons,
+    { header: "Order again", footer },
   );
-  await logMessage(c.id, REORDER_OFFER, body, res, number?.id ?? null);
+  await logMessage(c.id, REORDER_OFFER, body, res, number?.id ?? null, {
+    clientId: c.clientId,
+    cfg,
+    spec: buildInteractiveButtonsSpec({ templateName: REORDER_OFFER, body, buttons, header: "Order again", footer }),
+  });
   return true;
 }
 

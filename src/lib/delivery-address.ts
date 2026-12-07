@@ -36,6 +36,12 @@ import { logMessage, replyContext, startCheckout, textInWindow } from "./payment
 import { bold, hello } from "./wa-text";
 import { getSettings } from "./provider";
 import { sendAddressMessage, sendInteractiveButtons, sendInteractiveList, sendLocationRequest } from "./whatsapp";
+import {
+  buildAddressFormSpec,
+  buildInteractiveButtonsSpec,
+  buildInteractiveListSpec,
+  buildLocationRequestSpec,
+} from "./whatsapp/interactive-snapshot";
 
 /** Message labels (Message.templateName) for the address step; the webhook reads ADDRESS_FORM on a failed status. */
 export const ADDRESS_FORM = "Address form";
@@ -88,7 +94,11 @@ async function sendForm(order: LoadedOrder, opts: { errors?: Record<string, stri
     ? `Please check the marked fields and send your address again for order ${bold(ref)}.`
     : `${replacedLine(order)}${hello(c.name)} thank you for your order ${bold(ref)} from ${clientBrandName(order.client)}.\n\nWhere should we deliver it? Tap the button below to add your address. We'll keep it for your next order too.`;
   const res = await sendAddressMessage(cfg, c.phone, body, { values: opts.values ?? formPrefill(c), errors: opts.errors });
-  await logMessage(c.id, ADDRESS_FORM, body, res, number?.id ?? null);
+  await logMessage(c.id, ADDRESS_FORM, body, res, number?.id ?? null, {
+    clientId: c.clientId,
+    cfg,
+    spec: buildAddressFormSpec({ templateName: ADDRESS_FORM, body }),
+  });
 }
 
 async function sendTypeOrPin(order: LoadedOrder) {
@@ -96,7 +106,11 @@ async function sendTypeOrPin(order: LoadedOrder) {
   const { number, cfg } = await replyContext(c);
   const body = `${replacedLine(order)}${hello(c.name)} thank you for your order ${bold(orderRef(order))} from ${clientBrandName(order.client)}.\n\nWhere should we deliver it? Please type your full address here (house/flat no., street, area, city and pincode), or tap ${bold("Send location")} to share your location.`;
   const res = await sendLocationRequest(cfg, c.phone, body);
-  await logMessage(c.id, ADDRESS_REQUEST, body, res, number?.id ?? null);
+  await logMessage(c.id, ADDRESS_REQUEST, body, res, number?.id ?? null, {
+    clientId: c.clientId,
+    cfg,
+    spec: buildLocationRequestSpec({ templateName: ADDRESS_REQUEST, body }),
+  });
 }
 
 /** "Which address?" for a customer with two or more saved: buttons for two, a list for more, and New address. */
@@ -106,27 +120,24 @@ async function sendAddressChoice(order: LoadedOrder, book: SavedAddress[]) {
   const pick = (a: SavedAddress) => `addr_pick:${order.id}:${addressKey(a.text)}`;
   const lines = book.map((a, i) => `${i + 1}. ${a.text.slice(0, 140)}`).join("\n");
   const body = `${replacedLine(order)}${hello(c.name)} thank you for your order ${bold(orderRef(order))}.\n\nWhich address shall we deliver it to?\n${lines}\n\nTap one below, or reply with its number.`;
+  const footer = clientBrandName(order.client);
+  const buttons = [...book.map((a, i) => ({ id: pick(a), title: `📍 Address ${i + 1}` })), { id: `addr_new:${order.id}`, title: "✏️ New address" }];
+  const listRows = [
+    ...book.map((a, i) => ({ id: pick(a), title: `${i + 1}. ${a.area || "Address"}`, description: a.text })),
+    { id: `addr_new:${order.id}`, title: "✏️ New address", description: "Send a different address" },
+  ];
   const res =
     book.length <= 2
-      ? await sendInteractiveButtons(
-          cfg,
-          c.phone,
-          body,
-          [...book.map((a, i) => ({ id: pick(a), title: `📍 Address ${i + 1}` })), { id: `addr_new:${order.id}`, title: "✏️ New address" }],
-          { header: "Delivery address", footer: clientBrandName(order.client) },
-        )
-      : await sendInteractiveList(
-          cfg,
-          c.phone,
-          body,
-          "Choose address",
-          [
-            ...book.map((a, i) => ({ id: pick(a), title: `${i + 1}. ${a.area || "Address"}`, description: a.text })),
-            { id: `addr_new:${order.id}`, title: "✏️ New address", description: "Send a different address" },
-          ],
-          { header: "Delivery address", footer: clientBrandName(order.client) },
-        );
-  await logMessage(c.id, ADDRESS_CHECK, body, res, number?.id ?? null);
+      ? await sendInteractiveButtons(cfg, c.phone, body, buttons, { header: "Delivery address", footer })
+      : await sendInteractiveList(cfg, c.phone, body, "Choose address", listRows, { header: "Delivery address", footer });
+  await logMessage(c.id, ADDRESS_CHECK, body, res, number?.id ?? null, {
+    clientId: c.clientId,
+    cfg,
+    spec:
+      book.length <= 2
+        ? buildInteractiveButtonsSpec({ templateName: ADDRESS_CHECK, body, buttons, header: "Delivery address", footer })
+        : buildInteractiveListSpec({ templateName: ADDRESS_CHECK, body, buttonLabel: "Choose address", rows: listRows, header: "Delivery address", footer }),
+  });
 }
 
 /** Whether WhatsApp messages can go to this customer now (Cloud API, not opted out, inside the 24-hour window). */
@@ -157,17 +168,23 @@ export async function startAddressStep(orderId: string): Promise<"asked" | "skip
     } else if (saved) {
       const { number, cfg } = await replyContext(c);
       const body = `${replacedLine(order)}${hello(c.name)} thank you for your order ${bold(orderRef(order))}.\n\nShall we deliver it to this address?\n📍 ${saved.slice(0, 400)}`;
+      const buttons = [
+        { id: `addr_ok:${order.id}`, title: "✅ Yes, deliver here" },
+        { id: `addr_new:${order.id}`, title: "✏️ New address" },
+      ];
+      const footer = clientBrandName(order.client);
       const res = await sendInteractiveButtons(
         cfg,
         c.phone,
         body,
-        [
-          { id: `addr_ok:${order.id}`, title: "✅ Yes, deliver here" },
-          { id: `addr_new:${order.id}`, title: "✏️ New address" },
-        ],
-        { header: "Delivery address", footer: clientBrandName(order.client) },
+        buttons,
+        { header: "Delivery address", footer },
       );
-      await logMessage(c.id, ADDRESS_CHECK, body, res, number?.id ?? null);
+      await logMessage(c.id, ADDRESS_CHECK, body, res, number?.id ?? null, {
+        clientId: c.clientId,
+        cfg,
+        spec: buildInteractiveButtonsSpec({ templateName: ADDRESS_CHECK, body, buttons, header: "Delivery address", footer }),
+      });
     } else if (isIndianNumber(c.phone)) {
       await sendForm(order);
     } else {

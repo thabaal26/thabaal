@@ -28,7 +28,10 @@ import { senderFor } from "@/lib/senders";
 import { requireManager, requireOrderAccess, requireUser } from "@/lib/session";
 import { customerWords, FLOW_KEYS, flowHas, flowShips, ORDER_FLOWS, readFlow, stepBlocked, type OrderFlowKey } from "@/lib/order-flow";
 import { sendText } from "@/lib/waha";
-import { sendInteractiveButtons, sendTemplateMessage, sendTextMessage } from "@/lib/whatsapp";
+import { sendInteractiveButtons, sendTemplateMessage, sendTextMessage, type WaConfig } from "@/lib/whatsapp";
+import type { Sendable } from "@/lib/provider";
+import { buildInteractiveButtonsSpec, createSentInteractiveMessage } from "@/lib/whatsapp/interactive-snapshot";
+import { createSentTemplateMessage } from "@/lib/whatsapp/template-dispatch";
 import { explainSendError, type SendResult } from "./send-helpers";
 import { saveTemplate } from "./templates";
 import { trackPress } from "@/lib/usage";
@@ -61,6 +64,9 @@ async function tellCancelled(order: Parameters<typeof updateOrderCard>[0] & { cu
   let templateName = "Typed reply";
   if (replyWindowEnd(last?.receivedAt)) {
     res = await sendTextMessage(cfg, order.customer.phone, text);
+    await db.message.create({
+      data: { customerId: order.customer.id, templateName, body: text, status: "SENT", waMessageId: res.id, simulated: res.simulated, provider: "META", sentAt: new Date(), senderId: number?.id ?? null },
+    });
   } else {
     const options = await db.template.findMany({ where: { clientId: order.customer.clientId, name: { in: orderTemplateNames(CANCEL_TEMPLATE) }, status: "APPROVED" } });
     const t = options.find((x) => x.headerType === "IMAGE") ?? options.find((x) => x.headerType === "NONE") ?? null;
@@ -75,10 +81,27 @@ async function tellCancelled(order: Parameters<typeof updateOrderCard>[0] & { cu
       bodyParams: [first, ref],
     });
     templateName = t.name;
+    await createSentTemplateMessage({
+      clientId: order.customer.clientId,
+      messageData: {
+        customerId: order.customer.id,
+        templateId: t.id,
+        templateName,
+        body: text,
+        status: "SENT",
+        waMessageId: res.id,
+        simulated: res.simulated,
+        provider: "META",
+        sentAt: new Date(),
+        senderId: number?.id ?? null,
+      },
+      template: t as unknown as Sendable & { id?: string; metaId?: string | null },
+      customer: order.customer,
+      cfg,
+      renderedText: text,
+      variableOverrides: { "1": first, "2": ref },
+    });
   }
-  await db.message.create({
-    data: { customerId: order.customer.id, templateName, body: text, status: "SENT", waMessageId: res.id, simulated: res.simulated, provider: "META", sentAt: new Date(), senderId: number?.id ?? null },
-  });
   return true;
 }
 
@@ -274,6 +297,10 @@ export async function notifyOrder(id: string, kind: "confirm" | "dispatch" | "de
     let simulated = false;
     let templateName = "Typed reply";
     let templateId: string | null = null;
+    let deliveredButtons: { id: string; title: string }[] | null = null;
+    let deliveredBody: string | null = null;
+    let sentTemplateRecord: { template: Awaited<ReturnType<typeof db.template.findMany>>[number]; variableOverrides: Record<string, string> } | null = null;
+
     if (settings.provider === "LOCAL") {
       const w = wahaConfig(settings);
       if (w) waId = await sendText(w, c.phone, text);
@@ -284,11 +311,14 @@ export async function notifyOrder(id: string, kind: "confirm" | "dispatch" | "de
     } else if (open && kind === "deliver" && settings.provider === "META") {
       // Delivered: one message that also asks how it went (All good / Report a problem).
       const body = `Hello ${first}, your ${order.client.name} ${noun} ${ref} has been ${words.finished}.${payLine ? ` ${payLine}` : ""} Thank you for shopping with us!\n\nHow was everything?`;
-      ({ id: waId, simulated } = await sendInteractiveButtons(cfg, c.phone, body, [
+      const buttons = [
         { id: `fb_ok:${order.id}`, title: "👍 All good" },
         { id: `fb_bad:${order.id}`, title: "⚠️ Report a problem" },
-      ], { footer: order.client.name }));
+      ];
+      ({ id: waId, simulated } = await sendInteractiveButtons(cfg, c.phone, body, buttons, { footer: order.client.name }));
       templateName = "Delivered";
+      deliveredButtons = buttons;
+      deliveredBody = body;
     } else if (open && kind !== "ready" && order.paymentRequestedAt && (await updateOrderCard(order, kind === "confirm" ? "processing" : kind === "dispatch" ? "shipped" : "completed", text).catch(() => false))) {
       // Sent on the order card from "Review and pay", which also moves its status; already logged.
       await db.order.update({ where: { id: order.id }, data: { status: nextStatus } });
@@ -329,13 +359,49 @@ export async function notifyOrder(id: string, kind: "confirm" | "dispatch" | "de
       ({ id: waId, simulated } = await sendTemplateMessage(cfg, { to: c.phone, templateName: t.name, language: t.language, headerType: t.headerType, headerMediaUrl: await headerImageFor(t), headerParams: [], bodyParams }));
       templateName = t.name;
       templateId = t.id;
+      const variableOverrides: Record<string, string> = {};
+      bodyParams.forEach((v, i) => {
+        variableOverrides[String(i + 1)] = v;
+      });
+      sentTemplateRecord = { template: t, variableOverrides };
     }
-    await db.message.create({
-      data: {
-        customerId: c.id, templateId, templateName, body: text, status: "SENT", waMessageId: waId, simulated,
-        provider: settings.provider, sentAt: new Date(), senderId: settings.provider === "META" ? (number?.id ?? null) : null,
-      },
-    });
+    const baseMessageData = {
+      customerId: c.id,
+      templateId,
+      templateName,
+      body: deliveredBody ?? text,
+      status: "SENT" as const,
+      waMessageId: waId,
+      simulated,
+      provider: settings.provider,
+      sentAt: new Date(),
+      senderId: settings.provider === "META" ? (number?.id ?? null) : null,
+    };
+    if (sentTemplateRecord) {
+      await createSentTemplateMessage({
+        clientId: c.clientId,
+        messageData: baseMessageData,
+        template: sentTemplateRecord.template as unknown as Sendable & { id?: string; metaId?: string | null },
+        customer: c,
+        cfg: cfg as WaConfig,
+        renderedText: text,
+        variableOverrides: sentTemplateRecord.variableOverrides,
+      });
+    } else if (deliveredButtons && deliveredBody) {
+      await createSentInteractiveMessage({
+        clientId: c.clientId,
+        messageData: baseMessageData,
+        cfg,
+        spec: buildInteractiveButtonsSpec({
+          templateName: "Delivered",
+          body: deliveredBody,
+          buttons: deliveredButtons,
+          footer: order.client.name,
+        }),
+      });
+    } else {
+      await db.message.create({ data: baseMessageData });
+    }
     // Keep the delivery details with the order for later questions.
     const record = kind === "dispatch" && contact ? `Dispatched ${new Date().toLocaleDateString("en-IN")}: ${when}` : null;
     await db.order.update({

@@ -43,6 +43,7 @@ import { dueOf } from "./payment-state";
 import { logMessage, replyContext, sendPaymentChoicePrompt, textInWindow, updateOrderCard } from "./payments";
 import { getSettings } from "./provider";
 import { sendInteractiveButtons } from "./whatsapp";
+import { buildInteractiveButtonsSpec } from "./whatsapp/interactive-snapshot";
 import { bold, hello, nameOf } from "./wa-text";
 import { chatAutomation } from "./engine/conversation";
 
@@ -89,7 +90,11 @@ async function shopName(clientId: string) {
 async function sendButtons(c: Cust, label: string, body: string, buttons: { id: string; title: string }[], opts: { header?: string; footer?: string } = {}) {
   const { number, cfg } = await replyContext(c);
   const res = await sendInteractiveButtons(cfg, c.phone, body, buttons, opts);
-  await logMessage(c.id, label, body, res, number?.id ?? null);
+  await logMessage(c.id, label, body, res, number?.id ?? null, {
+    clientId: c.clientId,
+    cfg,
+    spec: buildInteractiveButtonsSpec({ templateName: label, body, buttons, header: opts.header, footer: opts.footer }),
+  });
 }
 
 const appendNote = (prev: string | null, line: string) => [prev, line].filter(Boolean).join("\n").slice(0, 1000);

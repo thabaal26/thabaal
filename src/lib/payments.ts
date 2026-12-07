@@ -15,12 +15,20 @@ import { bold, hello, itemLines } from "./wa-text";
 import { flowFor, paySettingsFor } from "./pay-settings-server";
 import { dueOf, receivedOf } from "./payment-state";
 import { formatPhone } from "./phone";
-import { getSettings } from "./provider";
+import { getSettings, type Sendable } from "./provider";
 import { replyWindowEnd } from "./replies";
 import { senderFor } from "./senders";
 import { renderFor, type TemplateButton, type VarMap } from "./template";
-import { MetaError, sendInteractiveButtons, sendMediaMessage, sendOrderStatus, sendPaymentRequest, sendPaymentTemplate, sendTextMessage } from "./whatsapp";
+import { MetaError, sendInteractiveButtons, sendMediaMessage, sendOrderStatus, sendPaymentRequest, sendPaymentTemplate, sendTextMessage, type WaConfig } from "./whatsapp";
 import { recordWhatsAppPurchaseConversion } from "./meta-conversions";
+import {
+  buildInteractiveButtonsSpec,
+  buildOrderStatusSpec,
+  buildPaymentOrderDetailsSpec,
+  createSentInteractiveMessage,
+  type InteractiveSpec,
+} from "./whatsapp/interactive-snapshot";
+import { createSentTemplateMessage } from "./whatsapp/template-dispatch";
 
 // WhatsApp payments for orders: the "Review and pay" request, reminders, confirmation and the order card
 // in the customer's chat. Shared by the webhook, the Orders page and the scheduler.
@@ -75,10 +83,35 @@ export function replyContext(customer: { id: string; clientId: string }) {
   });
 }
 
-export async function logMessage(customerId: string, templateName: string, body: string, res: { id: string; simulated: boolean }, senderId: string | null) {
-  await db.message.create({
-    data: { customerId, templateName, body, status: "SENT", waMessageId: res.id, simulated: res.simulated, provider: "META", sentAt: new Date(), senderId },
-  });
+export async function logMessage(
+  customerId: string,
+  templateName: string,
+  body: string,
+  res: { id: string; simulated: boolean },
+  senderId: string | null,
+  interactive?: { clientId: string; cfg?: Partial<WaConfig> | null; spec: InteractiveSpec } | null,
+) {
+  const messageData = {
+    customerId,
+    templateName,
+    body,
+    status: "SENT" as const,
+    waMessageId: res.id,
+    simulated: res.simulated,
+    provider: "META" as const,
+    sentAt: new Date(),
+    senderId,
+  };
+  if (interactive) {
+    await createSentInteractiveMessage({
+      clientId: interactive.clientId,
+      messageData,
+      cfg: interactive.cfg,
+      spec: interactive.spec,
+    });
+    return;
+  }
+  await db.message.create({ data: messageData });
 }
 
 /** Meta couldn't fetch a catalogue product's picture (error 131053). */
@@ -169,6 +202,17 @@ export async function sendPaymentRequestFor(orderId: string, opts: { reminder?: 
     let templateName = opts.reminder === "last" ? "Last payment reminder" : opts.reminder ? "Payment reminder" : "Payment request";
     if (open) {
       res = await withCatalogFallback(payment, (p) => sendPaymentRequest(cfg, c.phone, text, p));
+      await logMessage(c.id, templateName, text, res, number?.id ?? null, {
+        clientId: c.clientId,
+        cfg,
+        spec: buildPaymentOrderDetailsSpec({
+          templateName,
+          body: text,
+          referenceId: payment.referenceId,
+          amount: payment.total,
+          currency: order.currency,
+        }),
+      });
     } else {
       const t = await paymentTemplateFor(c.clientId);
       if (!t)
@@ -177,8 +221,26 @@ export async function sendPaymentRequestFor(orderId: string, opts: { reminder?: 
       const template = { name: t.name, language: t.language, bodyParams: r.bodyParams, headerParams: r.headerParams, headerImage: t.headerType === "IMAGE" ? await headerImageFor(t) : null };
       res = await withCatalogFallback(payment, (p) => sendPaymentTemplate(cfg, c.phone, template, p));
       templateName = t.name;
+      await createSentTemplateMessage({
+        clientId: c.clientId,
+        messageData: {
+          customerId: c.id,
+          templateId: t.id,
+          templateName,
+          body: r.body || text,
+          status: "SENT",
+          waMessageId: res.id,
+          simulated: res.simulated,
+          provider: "META",
+          sentAt: new Date(),
+          senderId: number?.id ?? null,
+        },
+        template: t as unknown as Sendable & { id?: string; metaId?: string | null },
+        customer: c,
+        cfg,
+        renderedText: r.body || text,
+      });
     }
-    await logMessage(c.id, templateName, text, res, number?.id ?? null);
     await db.order.update({ where: { id: order.id }, data: sentData });
     return { ok: true, message: res.simulated ? "Simulated payment request logged (demo mode)." : `Payment ${sentWord} sent to ${c.name}.` };
   } catch (e) {
@@ -437,14 +499,25 @@ export async function recordPaymentFailure(orderId: string, reason: string) {
         const { open, number, cfg } = await replyContext(order.customer);
         if (open) {
           const client = await db.client.findUnique({ where: { id: order.clientId }, select: { name: true } });
+          const buttons = [{ id: `pay_online:${order.id}`, title: "🔁 Try again" }, ...(codOk ? [{ id: `pay_cod:${order.id}`, title: words.cashButton }] : [])];
           const res = await sendInteractiveButtons(
             cfg,
             order.customer.phone,
             body,
-            [{ id: `pay_online:${order.id}`, title: "🔁 Try again" }, ...(codOk ? [{ id: `pay_cod:${order.id}`, title: words.cashButton }] : [])],
+            buttons,
             { header: "Payment not completed", footer: client?.name },
           );
-          await logMessage(order.customer.id, "Payment failed", body, res, number?.id ?? null);
+          await logMessage(order.customer.id, "Payment failed", body, res, number?.id ?? null, {
+            clientId: order.clientId,
+            cfg,
+            spec: buildInteractiveButtonsSpec({
+              templateName: "Payment failed",
+              body,
+              buttons,
+              header: "Payment not completed",
+              footer: client?.name,
+            }),
+          });
           return;
         }
       }
@@ -476,7 +549,17 @@ export async function updateOrderCard(
   const { open, number, cfg } = await replyContext(order.customer);
   if (!open) return false;
   const res = await sendOrderStatus(cfg, order.customer.phone, orderRef(order), status, text, description);
-  await logMessage(order.customer.id, CARD_LABEL[status], text, res, number?.id ?? null);
+  await logMessage(order.customer.id, CARD_LABEL[status], text, res, number?.id ?? null, {
+    clientId: order.customer.clientId,
+    cfg,
+    spec: buildOrderStatusSpec({
+      templateName: CARD_LABEL[status],
+      body: text,
+      referenceId: orderRef(order),
+      status,
+      description,
+    }),
+  });
   return true;
 }
 
@@ -635,17 +718,28 @@ export async function sendCodConfirmationPrompt(orderId: string): Promise<{ ok: 
     : `Hello ${firstName(c.name)}, your ${brand} order ${ref} (${totalFormatted}) is received, to ${customerWords(flow).cashLater}.\n\nPlease confirm it below:`;
 
   try {
+    const buttons = [
+      { id: `cod_confirm:${order.id}`, title: "✅ Confirm COD" },
+      { id: `cod_cancel:${order.id}`, title: "❌ Cancel Order" },
+    ];
     const res = await sendInteractiveButtons(
       cfg,
       c.phone,
       body,
-      [
-        { id: `cod_confirm:${order.id}`, title: "✅ Confirm COD" },
-        { id: `cod_cancel:${order.id}`, title: "❌ Cancel Order" },
-      ],
+      buttons,
       { header: "Order Confirmation", footer: "Tap a button to proceed" }
     );
-    await logMessage(c.id, "COD Confirmation Prompt", body, res, number?.id ?? null);
+    await logMessage(c.id, "COD Confirmation Prompt", body, res, number?.id ?? null, {
+      clientId: c.clientId,
+      cfg,
+      spec: buildInteractiveButtonsSpec({
+        templateName: "COD Confirmation Prompt",
+        body,
+        buttons,
+        header: "Order Confirmation",
+        footer: "Tap a button to proceed",
+      }),
+    });
     return { ok: true, message: `COD confirmation buttons sent to ${c.name}.` };
   } catch (e) {
     return { ok: false, message: explainSendError(e).error };
@@ -698,17 +792,28 @@ export async function sendPaymentChoicePrompt(orderId: string): Promise<{ ok: bo
   if (body.length > 1024) body = body.slice(0, 1024);
 
   try {
+    const buttons = [
+      { id: `pay_online:${order.id}`, title: "💳 Pay now online" },
+      { id: `pay_cod:${order.id}`, title: customerWords(flow).cashButton },
+    ];
     const res = await sendInteractiveButtons(
       cfg,
       c.phone,
       body,
-      [
-        { id: `pay_online:${order.id}`, title: "💳 Pay now online" },
-        { id: `pay_cod:${order.id}`, title: customerWords(flow).cashButton },
-      ],
+      buttons,
       { header: "Choose how to pay", footer: brand }
     );
-    await logMessage(c.id, "Payment choice", body, res, number?.id ?? null);
+    await logMessage(c.id, "Payment choice", body, res, number?.id ?? null, {
+      clientId: c.clientId,
+      cfg,
+      spec: buildInteractiveButtonsSpec({
+        templateName: "Payment choice",
+        body,
+        buttons,
+        header: "Choose how to pay",
+        footer: brand,
+      }),
+    });
     return { ok: true, message: `Payment choice sent to ${c.name}.` };
   } catch (e) {
     return { ok: false, message: explainSendError(e).error };

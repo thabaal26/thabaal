@@ -4,12 +4,15 @@ import { revalidatePath } from "next/cache";
 import { db } from "@/lib/db";
 import { normalizePhone } from "@/lib/phone";
 import { mine, requireManager } from "@/lib/session";
-import { deliver, getSettings, readiness, templateSendable } from "@/lib/provider";
+import { deliver, getSettings, readiness, templateSendable, type Sendable } from "@/lib/provider";
+import { createSentTemplateMessage } from "@/lib/whatsapp/template-dispatch";
 import {
   fromMetaComponents,
+  renderFor,
   toMetaComponents,
   validateDraft,
   type TemplateDraft,
+  type VarMap,
 } from "@/lib/template";
 import { isEphemeralCdnUrl } from "@/lib/media";
 import {
@@ -354,20 +357,52 @@ export async function sendTestMessage(id: string, rawPhone: string): Promise<Act
     (await db.customer.create({ data: { clientId: t.clientId, phone, name: "Test recipient", tags: ["test"] } }));
   try {
     const res = await deliver(settings, t, customer, cfg);
-    await db.message.create({
-      data: {
-        customerId: customer.id, templateId: t.id, templateName: t.name, body: res.text, status: "SENT",
-        waMessageId: res.id, simulated: res.simulated, provider: res.provider, sentAt: new Date(),
+    await createSentTemplateMessage({
+      clientId: t.clientId,
+      messageData: {
+        customerId: customer.id,
+        templateId: t.id,
+        templateName: t.name,
+        body: res.text,
+        status: "SENT",
+        waMessageId: res.id,
+        simulated: res.simulated,
+        provider: res.provider,
+        sentAt: new Date(),
         senderId: res.provider === "META" ? (number?.id ?? null) : null,
       },
+      template: t as unknown as Sendable & { id?: string; metaId?: string | null },
+      customer,
+      cfg,
+      renderedText: res.text,
     });
     revalidatePath("/dashboard/messages");
     return { ok: true, message: res.simulated ? "Simulated send logged (demo mode)." : `Test sent to +${phone}${number?.displayPhone ? ` from ${number.displayPhone}` : ""}.` };
   } catch (e) {
     const code = e instanceof MetaError ? (e.code ?? null) : null;
     const error = explainError(code, errText(e));
-    await db.message.create({
-      data: { customerId: customer.id, templateId: t.id, templateName: t.name, status: "FAILED", provider: settings.provider, errorCode: code, error, failedAt: new Date() },
+    const rendered = renderFor(
+      { ...t, headerText: t.headerText ?? "", footer: t.footer ?? "", variables: (t.variables ?? {}) as VarMap },
+      customer,
+    );
+    await createSentTemplateMessage({
+      clientId: t.clientId,
+      messageData: {
+        customerId: customer.id,
+        templateId: t.id,
+        templateName: t.name,
+        body: rendered.body,
+        status: "FAILED",
+        provider: settings.provider,
+        errorCode: code,
+        error,
+        failedAt: new Date(),
+        senderId: settings.provider === "META" ? (number?.id ?? null) : null,
+      },
+      template: t as unknown as Sendable & { id?: string; metaId?: string | null },
+      customer,
+      cfg,
+      renderedText: rendered.body,
     });
     return { ok: false, message: error };
   }

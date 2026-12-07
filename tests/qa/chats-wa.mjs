@@ -49,6 +49,7 @@ await db.order.create({
 await db.message.create({ data: { customerId: sentOnly.id, templateId: tpl.id, templateName: tpl.name, status: "FAILED", sentAt: ago(10), error: "131026", body: "QA poster" } });
 const cleanup = async () => {
   await db.order.deleteMany({ where: { customerId: { in: ids } } });
+  await db.sentTemplateSnapshot.deleteMany({ where: { message: { customerId: { in: ids } } } }).catch(() => {});
   await db.message.deleteMany({ where: { customerId: { in: ids } } });
   await db.reply.deleteMany({ where: { customerId: { in: ids } } });
   await db.customer.deleteMany({ where: { id: { in: ids } } });

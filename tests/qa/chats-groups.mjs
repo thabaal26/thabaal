@@ -75,7 +75,14 @@ await check("One row: All · Engaged · Seen · Reached · Dormant with counts; 
   expect(keys === "all,engaged,seen,reached,dormant", `chips: ${keys}`);
   expect(!/Super active|Inactive|\bActive\b/.test(text), `old names: ${text}`);
   expect((await chip("all").getAttribute("aria-current")) === "true", "All not marked");
-  expect(num(await chip("all").innerText()) === (await m.getByRole("navigation", { name: "Customer conversations" }).getByRole("link").count()), "All count ≠ chats");
+  const allTotal = num(await chip("all").innerText());
+  const linkCount = await m.getByRole("navigation", { name: "Customer conversations" }).getByRole("link").count();
+  const hasLoadMore = (await m.getByTestId("chat-load-more").count()) > 0;
+  if (hasLoadMore) {
+    expect(linkCount === 75 && allTotal > 75, `Paginated page 1 expected 75 links (< ${allTotal}), got ${linkCount}`);
+  } else {
+    expect(allTotal === linkCount, `All count ${allTotal} ≠ chats ${linkCount}`);
+  }
   const all = (await m.locator(".wa-list .wa-filters").allInnerTexts()).join(" ");
   expect(!/(Open|Handled|Sent)/.test(all) && (await m.locator(".wa-list .wa-filters").count()) === 1, `status chips: ${all}`);
   expect(num(await chip("engaged").innerText()) >= 1 && num(await chip("reached").innerText()) >= 1 && num(await chip("dormant").innerText()) >= 1, `counts: ${text.replace(/\s+/g, " ")}`);

@@ -81,6 +81,7 @@ describe("orders on another number: what the customer gets", () => {
 
   after(async () => {
     globalThis.fetch = realFetch;
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } }).catch(() => {});
     await db.message.deleteMany({ where: { customerId } });
     await db.reply.deleteMany({ where: { customerId } });
     await db.order.deleteMany({ where: { clientId } });
@@ -133,6 +134,7 @@ describe("orders on another number: what the customer gets", () => {
   const lastText = () => String((sent[sent.length - 1].body.text as { body: string }).body);
 
   test("6b. by call: View Products and price questions get the price list, ending with call or WhatsApp", async () => {
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } });
     await db.message.deleteMany({ where: { customerId } });
     // The campaign's "View Products" reply button.
     assert.equal(await replyOrdersElsewhere(await cust(), { type: "button" }, CALL, "View Products"), true);
@@ -178,6 +180,7 @@ describe("orders on another number: what the customer gets", () => {
 
   test("7. a window closed for 24 hours or an opted-out customer gets nothing", async () => {
     await db.reply.updateMany({ where: { customerId }, data: { receivedAt: new Date(Date.now() - 30 * 3600_000) } });
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } });
     await db.message.deleteMany({ where: { customerId } });
     assert.equal(await replyOrdersElsewhere(await cust(), { type: "text" }, CHAT), false);
     assert.equal(await replyOrdersElsewhere({ ...(await cust()), optedOut: true }, { type: "order" }, CHAT), false);

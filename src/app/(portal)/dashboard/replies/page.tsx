@@ -2,14 +2,13 @@ import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import type { ConversationEntry } from "@/components/conversation";
 import { db } from "@/lib/db";
-import { daysAgo } from "@/lib/format";
 import { readFields, readValues } from "@/lib/custom-fields";
 import { homeCityOf, regionsFor } from "@/lib/regions";
 import { formatPhone } from "@/lib/phone";
 import { otherNumbers } from "@/lib/linked-numbers";
 import { sendableTemplates } from "@/lib/senders";
 import { META_SAMPLES } from "@/lib/template";
-import { getScope, ownedMessages } from "@/lib/session";
+import { getScope } from "@/lib/session";
 import { CHATS_SUB, CHATS_SUB_TA, InboxTabs } from "./inbox-tabs";
 import { PortalPage } from "../portal-ui";
 import { ReplyInbox, type ChatProfile } from "./reply-inbox";
@@ -18,7 +17,8 @@ import "./chats.css";
 import { templateLabel } from "@/lib/plain-error";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { chatAutomation } from "@/lib/engine/conversation";
-import { ENGAGEMENT_GROUPS, engagementRows, groupKey, hasCampaignHistory, SEGMENT_LABEL } from "@/lib/engagement-segments";
+import { groupKey } from "@/lib/engagement-segments";
+import { getChatThreadByPick, listQualifyingChatThreads } from "@/lib/chat-threads";
 import { resolveHistoricalTemplate, type TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
 import {
   buildQuotedPreviewMap,
@@ -45,173 +45,39 @@ function isMissingSentTemplateSnapshotsTable(error: unknown): boolean {
   );
 }
 
-/** Customers we messaged (a campaign, an order update) who haven't written back show as chats this many days. */
-const SENT_DAYS = 7;
+// Historical outbound & inbound chats are permanently visible (no rolling SENT_DAYS = 7 cutoff), per Turn 8 & owner decision.
 
 export default async function RepliesPage({ searchParams }: PageProps<"/dashboard/replies">) {
   const locked = await planGate();
   if (locked) return locked;
-  const { r: picked, group: rawGroup = "" } = await searchParams;
-  const group = groupKey(rawGroup);
+  const { r: rawPicked, group: rawGroup = "", q: rawQ = "" } = await searchParams;
+  const picked = typeof rawPicked === "string" ? rawPicked : Array.isArray(rawPicked) ? rawPicked[0] : undefined;
+  const group = groupKey(typeof rawGroup === "string" ? rawGroup : (rawGroup[0] ?? ""));
+  const initialSearch = typeof rawQ === "string" ? rawQ.trim() : "";
   const scope = await getScope();
-  const mine = ownedMessages(scope);
 
-  const historyRead = scope.clientId ? hasCampaignHistory(scope.clientId) : Promise.resolve(false);
-  historyRead.catch(() => {});
-  const rawReplies = await db.reply.findMany({
-    where: mine,
-    include: {
-      customer: {
-        select: {
-          id: true,
-          clientId: true,
-          name: true,
-          phone: true,
-          purchases: true,
-          deletedAt: true,
-          client: { select: { name: true } },
-          orders: {
-            where: { paidAt: null, status: { in: ["NEW", "CONFIRMED"] } },
-            orderBy: [{ paymentRequestedAt: "desc" }, { createdAt: "desc" }],
-            take: 1,
-            select: { id: true, number: true, ref: true, total: true, currency: true, paymentClaimedAt: true, paidAmount: true, paymentMethod: true, paymentTxnId: true },
-          },
-        },
-      },
-      sender: { select: { label: true } },
-    },
-    orderBy: { receivedAt: "desc" },
-    take: 500,
+  const page = await listQualifyingChatThreads({
+    clientId: scope.clientId,
+    group,
+    q: initialSearch,
   });
 
-  const ORDER_RE = /(order|buy|need|want|send|price|rate|available|venum|vendum)|வேண்டும்|ஆர்டர்/i;
-
-  const threadMap = new Map<
-    string,
-    (typeof rawReplies)[number] & {
-      openCount: number;
-      totalCount: number;
-      hasButtonTap: boolean;
-      hasOrderInquiry: boolean;
-    }
-  >();
-
-  for (const r of rawReplies) {
-    const cid = r.customer.id;
-    const isOrderTap = r.kind === "button" || r.kind === "order" || ORDER_RE.test(r.text);
-    const existing = threadMap.get(cid);
-    if (!existing) {
-      threadMap.set(cid, {
-        ...r,
-        openCount: r.handled ? 0 : 1,
-        totalCount: 1,
-        hasButtonTap: r.kind === "button",
-        hasOrderInquiry: isOrderTap,
-      });
-    } else {
-      existing.totalCount += 1;
-      if (!r.handled) existing.openCount += 1;
-      if (r.kind === "button") existing.hasButtonTap = true;
-      if (isOrderTap) existing.hasOrderInquiry = true;
-    }
-  }
-
-  const replyThreads = [...threadMap.values()].map((t) => ({
-    ...t,
-    handled: t.openCount === 0,
-  }));
-
-  const sentMessages = await db.message.findMany({
-    where: {
-      ...mine,
-      status: { notIn: ["QUEUED", "SKIPPED"] },
-      createdAt: { gte: daysAgo(SENT_DAYS) },
-      customerId: { notIn: [...threadMap.keys()] },
-    },
-    distinct: ["customerId"],
-    orderBy: { createdAt: "desc" },
-    take: 500,
-    select: {
-      id: true,
-      templateName: true,
-      status: true,
-      sentAt: true,
-      createdAt: true,
-      customerId: true,
-      customer: {
-        select: {
-          id: true,
-          clientId: true,
-          name: true,
-          phone: true,
-          purchases: true,
-          deletedAt: true,
-          client: { select: { name: true } },
-          orders: {
-            where: { paidAt: null, status: { in: ["NEW", "CONFIRMED"] } },
-            orderBy: [{ paymentRequestedAt: "desc" }, { createdAt: "desc" }],
-            take: 1,
-            select: { id: true, number: true, ref: true, total: true, currency: true, paymentClaimedAt: true, paidAmount: true, paymentMethod: true, paymentTxnId: true },
-          },
-        },
-      },
-    },
-  });
-  const sentThreads = sentMessages.flatMap((m) => {
-    const customer = m.customer;
-    if (!customer) return [];
-    return [
-      {
-        id: m.id,
-        text: templateLabel(m.templateName ?? "Message"),
-        kind: "sent",
-        sentStatus: m.status,
-        handled: true,
-        receivedAt: m.sentAt ?? m.createdAt,
-        mediaId: null,
-        mediaType: null,
-        openCount: 0,
-        totalCount: 0,
-        hasButtonTap: false,
-        hasOrderInquiry: false,
-        customer,
-        sender: null,
-      },
-    ];
-  });
-
-  const allThreads = [...replyThreads, ...sentThreads].sort((a, b) => b.receivedAt.getTime() - a.receivedAt.getTime());
-  const openThreadsCount = replyThreads.filter((t) => !t.handled).length;
-
-  const groupOf = new Map<string, string>();
-  const readGroups = async () => {
-    if (scope.clientId && (await historyRead)) {
-      const ids = [...new Set(allThreads.map((t) => t.customer.id))];
-      for (const e of await engagementRows(scope.clientId, { customerIds: ids })) groupOf.set(e.id, e.segment);
-    }
-  };
-  const groupsRead = group ? null : readGroups();
-  groupsRead?.catch(() => {});
-  if (group) await readGroups();
-  const pick = () => {
-    const groups = groupOf.size
-      ? ENGAGEMENT_GROUPS.map((key) => ({ key, label: SEGMENT_LABEL[key].en, labelTa: SEGMENT_LABEL[key].ta, count: allThreads.filter((t) => groupOf.get(t.customer.id) === key).length }))
-      : null;
-    const replies = group && groups ? allThreads.filter((t) => groupOf.get(t.customer.id) === group) : [...allThreads];
-
-    let selected = replies.find((x) => x.id === picked || x.customer.id === picked);
-    if (!selected && picked) {
-      selected = allThreads.find((x) => x.id === picked || x.customer.id === picked);
-      if (selected && !replies.some((r) => r.customer.id === selected!.customer.id)) {
-        replies.unshift(selected);
+  const replies = [...page.items];
+  let selected = replies.find((x) => x.id === picked || x.customer.id === picked);
+  if (!selected && picked) {
+    const deepLinked = await getChatThreadByPick(scope.clientId, picked);
+    if (deepLinked) {
+      selected = deepLinked;
+      if (!replies.some((r) => r.customer.id === deepLinked.customer.id)) {
+        replies.unshift(deepLinked);
       }
     }
-    if (!selected) {
-      selected = replies[0];
-    }
-    return { groups, replies, selected };
-  };
-  const { selected } = pick();
+  }
+  if (!selected) {
+    selected = replies[0];
+  }
+  const groups = page.groups;
+  const openThreadsCount = page.openCount;
   const thread: ConversationEntry[] = [];
   let profile: ChatProfile | null = null;
   let templates: ChatTemplateOption[] = [];
@@ -421,16 +287,24 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     thread.push(
       ...msgs.map((m) => {
         const isTemplate = isTemplateMessageRecord(m);
-        const stored = isTemplate && m.sentTemplateSnapshot && (!scope.clientId || m.sentTemplateSnapshot.clientId === scope.clientId)
+        const isSkippedNull = m.status === "SKIPPED" && m.body === null;
+        const stored = !isSkippedNull && m.sentTemplateSnapshot && (!scope.clientId || m.sentTemplateSnapshot.clientId === scope.clientId)
           ? {
               schemaVersion: m.sentTemplateSnapshot.schemaVersion,
               renderSnapshot: m.sentTemplateSnapshot.renderSnapshot as any,
               renderSha256: m.sentTemplateSnapshot.renderSha256,
             }
           : null;
-        const legacyCapture = isTemplate ? buildLegacyTemplateCapture({ templateName: m.templateName, body: m.body }) : null;
-        const historicalTemplate = isTemplate ? resolveHistoricalTemplate(stored, legacyCapture) : undefined;
+        const legacyCapture = isTemplate && !isSkippedNull ? buildLegacyTemplateCapture({ templateName: m.templateName, body: m.body }) : null;
+        const historicalTemplate = isSkippedNull
+          ? undefined
+          : isTemplate
+            ? resolveHistoricalTemplate(stored, legacyCapture)
+            : stored
+              ? resolveHistoricalTemplate(stored, null)
+              : undefined;
         const classified = classifyOutboundMessage({
+          status: m.status,
           templateId: m.templateId,
           templateName: m.templateName,
           body: m.body,
@@ -451,9 +325,12 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           readAt: m.readAt,
           error: m.error,
           via: m.sender?.label ?? null,
+          isSkippedNotice: classified.isSkippedNotice,
           displayKind: classified.displayKind,
           documentName: classified.documentName,
           historicalTemplate: classified.historicalTemplate,
+          interactivePresentationSource: classified.interactivePresentationSource,
+          interactiveSnapshot: classified.interactiveSnapshot,
         };
       }),
       ...reps.map((r) => {
@@ -525,9 +402,6 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     );
     thread.sort((a, b) => b.at.getTime() - a.at.getTime() || b.id.localeCompare(a.id));
   }
-  await groupsRead;
-  const { groups, replies } = pick();
-
   return (
     <PortalPage title="Chats" titleTa="உரையாடல்கள்" sub={CHATS_SUB} subTa={CHATS_SUB_TA} wide>
       <InboxTabs active="inbox" />
@@ -536,7 +410,10 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         selectedId={selected?.id}
         thread={thread}
         profile={profile}
-        total={allThreads.length}
+        total={page.totalAll}
+        totalFiltered={page.totalFiltered}
+        nextCursor={page.nextCursor}
+        initialSearch={initialSearch}
         group={groups ? group : ""}
         groups={groups}
         openCount={openThreadsCount}

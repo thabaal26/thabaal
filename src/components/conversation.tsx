@@ -37,6 +37,7 @@ import type {
   ReferralInfo,
 } from "@/lib/conversation/normalize";
 import type { HistoricalTemplateResult, TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
+import type { InteractivePresentationSource } from "@/lib/whatsapp/interactive-presentation";
 
 export type TemplateButton = {
   type: "QUICK_REPLY" | "URL" | "PHONE_NUMBER" | "COPY_CODE" | "ORDER_DETAILS" | "CATALOG" | string;
@@ -67,8 +68,11 @@ export type ConversationEntry =
       headerMediaUrl?: string | null;
       footer?: string | null;
       buttons?: TemplateButton[] | null;
+      isSkippedNotice?: boolean;
       historicalTemplate?: HistoricalTemplateResult;
-      displayKind?: "TEXT" | "IMAGE" | "DOCUMENT" | "CATALOG" | "PAYMENT" | "TEMPLATE";
+      interactivePresentationSource?: InteractivePresentationSource;
+      interactiveSnapshot?: TemplateRenderSnapshotV1;
+      displayKind?: "TEXT" | "IMAGE" | "DOCUMENT" | "CATALOG" | "PAYMENT" | "INTERACTIVE" | "TEMPLATE";
       documentName?: string | null;
       quotedMessage?: QuotedPreview | null;
       orderDetails?: OrderCardData | null;
@@ -146,7 +150,12 @@ const BTN_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   PHONE_NUMBER: Phone,
   COPY_CODE: Copy,
   ORDER_DETAILS: CreditCard,
+  ORDER_STATUS: Clock,
   CATALOG: ShoppingBag,
+  ADDRESS: MapPin,
+  LOCATION: MapPin,
+  LIST: FileText,
+  CALL_PERMISSION: Phone,
 };
 
 /** WhatsApp-style ticks for an outgoing message, always with words for screen readers. */
@@ -323,6 +332,108 @@ function HistoricalTemplateCard({
               ⓘ
             </button>
           )}
+          <span className="wa-meta-time">
+            {via && <T ta={`${via}-லிருந்து · `}>{`from ${via} · `}</T>}
+            {time}
+          </span>
+          <WaTicks status={status} />
+        </div>
+      </div>
+      {snapshot.buttons.length > 0 && (
+        <div className="wa-template-actions">
+          {snapshot.buttons.map((b) => {
+            const typeUpper = b.type.toUpperCase();
+            const isUrl = typeUpper === "URL";
+            const isPhone = typeUpper === "PHONE_NUMBER";
+            const isCopy = typeUpper === "COPY_CODE";
+            const validUrl = isUrl ? safeHistoricalUrl(b.resolvedUrl) : null;
+            const validPhone = isPhone ? safeHistoricalPhone(b.phoneNumber) : null;
+            const href = validUrl ?? validPhone ?? undefined;
+            const Icon = BTN_ICON[typeUpper] ?? ExternalLink;
+
+            if (isCopy) {
+              return (
+                <CopyCodeButton
+                  key={`${b.index}-${b.type}`}
+                  className="wa-template-action"
+                  label={b.label}
+                  code={b.quickReplyPayload}
+                />
+              );
+            }
+            if (href) {
+              return (
+                <a
+                  key={`${b.index}-${b.type}`}
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="wa-template-action"
+                >
+                  <Icon aria-hidden className="size-3.5 shrink-0" />
+                  <span>{b.label}</span>
+                </a>
+              );
+            }
+            return (
+              <span
+                key={`${b.index}-${b.type}`}
+                className="wa-template-action wa-template-action--display"
+              >
+                <Icon aria-hidden className="size-3.5 shrink-0" />
+                <span>{b.label}</span>
+              </span>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function InteractiveMessageCard({
+  snapshot,
+  presentationSource,
+  displayKind,
+  time,
+  status,
+  via,
+}: {
+  snapshot: TemplateRenderSnapshotV1;
+  presentationSource: InteractivePresentationSource;
+  displayKind?: string;
+  time: ReactNode;
+  status: string;
+  via: string | null;
+}) {
+  const isLegacyStatic = presentationSource === "LEGACY_STATIC_CONTRACT";
+  const label = snapshot.template.name;
+  const legacyNote = "Button layout inferred from fixed WhatsApp interactive message type; original interactive payload was not stored.";
+
+  return (
+    <div className={cn("wa-template-card", isLegacyStatic && "wa-template-card-legacy")}>
+      {snapshot.header?.kind === "TEXT" && snapshot.header.text && (
+        <div className="wa-template-header-text">{formatWa(snapshot.header.text)}</div>
+      )}
+      <div className="wa-template-content">
+        <p className={cn("wa-lbl mb-1", (displayKind === "CATALOG" || displayKind === "PAYMENT") && "tap")}>
+          {displayKind === "CATALOG" ? (
+            <ShoppingBag aria-hidden className="ic" />
+          ) : displayKind === "PAYMENT" ? (
+            <CreditCard aria-hidden className="ic" />
+          ) : (
+            <Info aria-hidden className="ic" />
+          )}
+          <span>{label}</span>
+          {isLegacyStatic && (
+            <button type="button" className="wa-history-info" title={legacyNote} aria-label={legacyNote}>
+              ⓘ
+            </button>
+          )}
+        </p>
+        <div className="wa-template-body">{formatWa(snapshot.body.text)}</div>
+        {snapshot.footer?.text && <div className="wa-template-footer">{snapshot.footer.text}</div>}
+        <div className="wa-meta wa-meta--template">
           <span className="wa-meta-time">
             {via && <T ta={`${via}-லிருந்து · `}>{`from ${via} · `}</T>}
             {time}
@@ -601,15 +712,18 @@ export function Conversation({
     (a, b) => a.at.getTime() - b.at.getTime() || a.id.localeCompare(b.id),
   );
 
-  const candidates: BubbleCandidate[] = chronological.map((e) => ({
-    id: e.id,
-    conversationId: e.conversationId ?? "default",
-    direction: e.type === "in" ? "INBOUND" : "OUTBOUND",
-    actorKey: e.actorKey ?? (e.type === "in" ? "cust:in" : "biz:out"),
-    createdAt: e.at,
-    displayDayKey: fmtDate(e.at, "yyyy-MM-dd"),
-    isSystemEvent: false,
-  }));
+  const candidates: BubbleCandidate[] = chronological.map((e) => {
+    const isSys = e.type === "out" && (Boolean(e.isSkippedNotice) || (e.status === "SKIPPED" && e.body === null));
+    return {
+      id: e.id,
+      conversationId: e.conversationId ?? "default",
+      direction: isSys ? "SYSTEM" : e.type === "in" ? "INBOUND" : "OUTBOUND",
+      actorKey: e.actorKey ?? (e.type === "in" ? "cust:in" : "biz:out"),
+      createdAt: e.at,
+      displayDayKey: fmtDate(e.at, "yyyy-MM-dd"),
+      isSystemEvent: isSys,
+    };
+  });
   const grouped = groupBubbles(candidates);
   const posMap = new Map(grouped.map((g) => [g.id, g.bubblePosition]));
 
@@ -701,6 +815,15 @@ export function Conversation({
                     <time dateTime={r.entry.at.toISOString()}>{fmtDate(r.entry.at, "h:mm a")}</time>
                   </p>
                 </div>
+              </li>
+            ) : r.entry.type === "out" && (r.entry.isSkippedNotice || (r.entry.status === "SKIPPED" && r.entry.body === null)) ? (
+              <li key={r.key} data-msg-id={r.entry.id} className="flex justify-center py-1">
+                <span className="rounded-lg bg-black/5 dark:bg-white/10 px-3 py-1 text-[12px] text-[#54656F] dark:text-[#8696A0]">
+                  Skipped campaign send (not delivered)
+                  {r.entry.error ? ` · ${plainError(r.entry.error)}` : ""}
+                  {" · "}
+                  <time dateTime={r.entry.at.toISOString()}>{fmtDate(r.entry.at, "h:mm a")}</time>
+                </span>
               </li>
             ) : (
               <li key={r.key} className="flex justify-end">
@@ -898,6 +1021,19 @@ function WaRows({
           );
         }
 
+        if (e.isSkippedNotice || (e.status === "SKIPPED" && e.body === null)) {
+          return (
+            <li key={r.key} data-msg-id={e.id} className="wa-day wa-skipped-row">
+              <span>
+                Skipped campaign send (not delivered)
+                {e.error ? ` · ${plainError(e.error)}` : ""}
+                {" · "}
+                {time}
+              </span>
+            </li>
+          );
+        }
+
         const { text, mediaUrl: parsedMediaUrl } = parseOutboundBody(e.body);
         const headerMediaUrl = e.headerMediaUrl || parsedMediaUrl;
         const isPdf = headerMediaUrl ? /\.pdf(\?|$)/i.test(headerMediaUrl) : false;
@@ -909,15 +1045,16 @@ function WaRows({
         const isTemplateCard =
           e.historicalTemplate?.source === "SNAPSHOT" ||
           e.historicalTemplate?.source === "LEGACY_CAPTURE";
-        const tplSnap = isTemplateCard && e.historicalTemplate && "snapshot" in e.historicalTemplate
+        const isInteractiveCard = Boolean(!isTemplateCard && e.interactiveSnapshot);
+        const cardSnap = isTemplateCard && e.historicalTemplate && "snapshot" in e.historicalTemplate
           ? e.historicalTemplate.snapshot
-          : null;
+          : e.interactiveSnapshot ?? null;
         const isRichTemplateCard = Boolean(
-          tplSnap &&
-            (tplSnap.header?.kind === "IMAGE" ||
-              tplSnap.header?.kind === "VIDEO" ||
-              tplSnap.header?.kind === "DOCUMENT" ||
-              tplSnap.buttons.length > 0),
+          cardSnap &&
+            (cardSnap.header?.kind === "IMAGE" ||
+              cardSnap.header?.kind === "VIDEO" ||
+              cardSnap.header?.kind === "DOCUMENT" ||
+              cardSnap.buttons.length > 0),
         );
 
         return (
@@ -925,8 +1062,8 @@ function WaRows({
             <div
               className={cn(
                 "wa-b group",
-                isTemplateCard && "wa-b--template",
-                isTemplateCard && (isRichTemplateCard ? "wa-b--template-rich" : "wa-b--template-text"),
+                (isTemplateCard || isInteractiveCard) && "wa-b--template",
+                (isTemplateCard || isInteractiveCard) && (isRichTemplateCard ? "wa-b--template-rich" : "wa-b--template-text"),
                 e.status === "FAILED" && "bad",
               )}
             >
@@ -969,6 +1106,15 @@ function WaRows({
                     </div>
                   )}
                 </>
+              ) : isInteractiveCard && e.interactiveSnapshot ? (
+                <InteractiveMessageCard
+                  snapshot={e.interactiveSnapshot}
+                  presentationSource={e.interactivePresentationSource ?? "NONE"}
+                  displayKind={e.displayKind}
+                  time={time}
+                  status={e.status}
+                  via={e.via}
+                />
               ) : (
                 <>
                   {isAiReply && (

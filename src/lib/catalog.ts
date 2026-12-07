@@ -20,6 +20,7 @@ import { senderFor } from "./senders";
 import { missingUploadedImages, uploadedImageId } from "./uploaded-image";
 import { bold, nameOf } from "./wa-text";
 import { sendCatalogMessage, sendTextMessage, type WaConfig } from "./whatsapp";
+import { buildCatalogSpec, createSentInteractiveMessage } from "./whatsapp/interactive-snapshot";
 
 // The free way to show the catalogue: a catalogue message inside the customer's 24-hour window
 // (a service message), instead of a paid marketing template.
@@ -121,8 +122,21 @@ export async function sendCatalogueTo(customerId: string, mode: "asked" | "welco
       : `${first ? `Hi ${first}, here` : "Here"} is the full ${bold(clientBrandName(c.client))} range. 🛍️ Tap ${bold("View catalog")}, add what you need to your cart and send it here. We'll take it from there: delivery and payment, right in this chat.${night}`;
   try {
     const res = await sendCatalogMessage(cfg, c.phone, body);
-    await db.message.create({
-      data: { customerId: c.id, templateName: LOG_NAME, body, status: "SENT", waMessageId: res.id, simulated: res.simulated, provider: "META", sentAt: new Date(), senderId: number?.id ?? null },
+    await createSentInteractiveMessage({
+      clientId: c.clientId,
+      messageData: {
+        customerId: c.id,
+        templateName: LOG_NAME,
+        body,
+        status: "SENT",
+        waMessageId: res.id,
+        simulated: res.simulated,
+        provider: "META",
+        sentAt: new Date(),
+        senderId: number?.id ?? null,
+      },
+      cfg,
+      spec: buildCatalogSpec({ templateName: LOG_NAME, body }),
     });
     return { ok: true, message: res.simulated ? "Simulated catalogue message logged (demo mode)." : `Catalogue sent to ${c.name}.` };
   } catch (e) {

@@ -58,9 +58,26 @@ const I = {
       <path d="M12 2v3M12 19v3M2 12h3M19 12h3M5 5l2 2M17 17l2 2M19 5l-2 2M7 17l-2 2" />
     </svg>
   ),
+  server: (
+    <svg className="ic" viewBox="0 0 24 24" aria-hidden>
+      <rect x="3" y="4" width="18" height="6" rx="1.5" />
+      <rect x="3" y="14" width="18" height="6" rx="1.5" />
+      <path d="M7 7h.01M7 17h.01" />
+    </svg>
+  ),
 };
 
-export function AdminNav({ payments, newAccounts, leadsDue = 0 }: { payments: number; newAccounts: number; leadsDue?: number }) {
+export function AdminNav({
+  payments,
+  newAccounts,
+  leadsDue = 0,
+  vpsAlerts = 0,
+}: {
+  payments: number;
+  newAccounts: number;
+  leadsDue?: number;
+  vpsAlerts?: number;
+}) {
   const path = usePathname();
   const groups: { title: string; items: Item[] }[] = [
     {
@@ -83,6 +100,7 @@ export function AdminNav({ payments, newAccounts, leadsDue = 0 }: { payments: nu
     {
       title: "Admin",
       items: [
+        { href: "/admin/vps", label: "VPS & DB", icon: I.server, count: vpsAlerts },
         { href: "/admin/settings", label: "Settings", icon: I.gear },
         { href: "/admin/inbound", label: "Inbound check", icon: I.msg },
       ],

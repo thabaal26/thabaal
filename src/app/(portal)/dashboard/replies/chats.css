@@ -98,6 +98,10 @@ html.dark .thabaal-portal .wa-app{
 .thabaal-portal .wa-pv span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .thabaal-portal .wa-pv b{font-weight:600;color:var(--fg);flex:none}
 .thabaal-portal .wa-row.wa-new .wa-pv{color:var(--fg)}
+.thabaal-portal .wa-load-more-wrap{padding:10px 14px 14px;display:flex;justify-content:center}
+.thabaal-portal .wa-load-more{width:100%;min-height:36px;padding:7px 12px;border-radius:10px;border:1px solid var(--line);background:var(--wa-bar);color:var(--fg);font-size:13px;font-weight:600;cursor:pointer;transition:background-color .15s,border-color .15s}
+.thabaal-portal .wa-load-more:hover:not(:disabled){background:var(--wa-hover);border-color:var(--mango)}
+.thabaal-portal .wa-load-more:disabled{opacity:.65;cursor:wait}
 .thabaal-portal .wa-badge{flex:none;min-width:20px;height:20px;padding:0 6px;border-radius:999px;background:var(--mango);color:#10283B;font-size:11.5px;font-weight:700;display:inline-grid;place-items:center}
 .thabaal-portal .wa-tag{flex:none;font-size:11px;font-weight:700;border-radius:6px;padding:1px 6px;background:var(--warn-bg);color:var(--warn);white-space:nowrap}
 .thabaal-portal .wa-tag.ok{background:var(--ok-bg);color:var(--ok)}
@@ -280,9 +284,9 @@ html.dark .thabaal-portal .wa-card-btn:hover{background-color:rgba(255,255,255,.
 .wa-template-content{padding:8px 10px 6px;min-width:0}
 .wa-template-body{color:var(--fg);font-size:14px;font-weight:400;line-height:1.43;white-space:pre-wrap;overflow-wrap:anywhere}
 .wa-template-footer{padding-top:6px;color:var(--wa-meta,#667781);font-size:12px;line-height:1.4;font-weight:400;white-space:pre-wrap;overflow-wrap:anywhere}
-.thabaal-portal .wa-meta.wa-meta--template{float:none;position:static;display:flex;min-width:0;margin:5px 0 0;padding:0;align-items:center;justify-content:flex-end;gap:5px;color:var(--wa-meta);font-size:11px;line-height:1.1;white-space:nowrap}
-.wa-meta-time{display:inline-flex;align-items:center;gap:3px}
-.wa-template-label{display:inline-flex;align-items:center;max-width:95px;padding:2px 6px;margin-right:auto;overflow:hidden;border-radius:8px;background:rgba(128,128,128,.12);color:var(--wa-meta,#667781);font-size:9.5px;font-weight:600;letter-spacing:0;text-transform:none;white-space:nowrap;text-overflow:ellipsis}
+.thabaal-portal .wa-meta.wa-meta--template{float:none;position:static;display:flex;flex-wrap:wrap;min-width:0;margin:5px 0 0;padding:0;align-items:center;justify-content:flex-end;gap:4px 6px;color:var(--wa-meta);font-size:11px;line-height:1.1;white-space:nowrap}
+.wa-meta-time{display:inline-flex;flex:0 0 auto;align-items:center;gap:3px;white-space:nowrap}
+.wa-template-label{display:inline-flex;flex:0 0 auto;min-width:max-content;align-items:center;max-width:120px;padding:2px 6px;margin-right:auto;overflow:hidden;border-radius:8px;background:rgba(128,128,128,.12);color:var(--wa-meta,#667781);font-size:9.5px;font-weight:600;letter-spacing:0;text-transform:none;white-space:nowrap;text-overflow:ellipsis}
 .wa-history-info{display:inline-flex;width:16px;height:16px;flex:0 0 16px;align-items:center;justify-content:center;padding:0;border:0;border-radius:50%;background:transparent;color:var(--wa-meta,#667781);font-size:11px;line-height:1;cursor:help}
 .wa-history-info:hover,.wa-history-info:focus-visible{color:var(--wa-action-text,#008069);outline:none}
 .wa-history-info:focus-visible{box-shadow:0 0 0 2px var(--wa-action-text,#008069)}
@@ -319,12 +323,14 @@ html.dark .thabaal-portal .wa-card-btn:hover{background-color:rgba(255,255,255,.
 @media (max-width:767px){
   .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:min(92%,400px);max-width:92%;min-width:min(210px,92%)}
   .thabaal-portal .wa-b.wa-b--template.wa-b--template-text,.thabaal-portal .wa-b:not(.wa-b--template){max-width:88%}
+  .wa-template-label{max-width:105px}
 }
 @media (max-width:374px){
   .thabaal-portal .wa-b.wa-b--template.wa-b--template-rich{width:94%;max-width:94%;min-width:0}
   .thabaal-portal .wa-b.wa-b--template.wa-b--template-text,.thabaal-portal .wa-b:not(.wa-b--template){max-width:90%}
   .wa-template-content{padding:7px 8px 5px}
   .wa-template-body{font-size:13px}
+  .wa-template-label{font-size:9px;max-width:96px}
   .wa-template-action{min-height:38px;padding:8px}
 }
 

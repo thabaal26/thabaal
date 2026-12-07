@@ -7,6 +7,7 @@ import { paySettingsFor } from "./pay-settings-server";
 import { logMessage, replyContext } from "./payments";
 import { getSettings } from "./provider";
 import { sendCtaUrl, sendTextMessage } from "./whatsapp";
+import { buildCtaUrlSpec } from "./whatsapp/interactive-snapshot";
 
 // "Orders on another number" (Payments › Payment settings › How orders work): the connected number only sends the
 // shop's messages; customers order and pay on the shop's main number, by calling or WhatsApp-ing it, or by WhatsApp
@@ -82,7 +83,18 @@ export async function replyOrdersElsewhere(c: Cust, m: CartMessage, where: Elsew
   }
 
   const body = elsewhereReply({ shop: shop.name, name: c.name, phone: where.phone, website: shop.website, cart });
-  const res = await sendCtaUrl(ctx.cfg, c.phone, body, { text: CHAT_TO_ORDER, url: chatLink(where.phone, orderText(shop.name, lines)) }, { footer: shop.name });
-  await logMessage(c.id, ELSEWHERE_LABEL, body, res, ctx.number?.id ?? null);
+  const targetUrl = chatLink(where.phone, orderText(shop.name, lines));
+  const res = await sendCtaUrl(ctx.cfg, c.phone, body, { text: CHAT_TO_ORDER, url: targetUrl }, { footer: shop.name });
+  await logMessage(c.id, ELSEWHERE_LABEL, body, res, ctx.number?.id ?? null, {
+    clientId: c.clientId,
+    cfg: ctx.cfg,
+    spec: buildCtaUrlSpec({
+      templateName: ELSEWHERE_LABEL,
+      body,
+      buttonText: CHAT_TO_ORDER,
+      url: targetUrl,
+      footer: shop.name,
+    }),
+  });
   return true;
 }

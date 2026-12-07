@@ -57,6 +57,7 @@ const cleanup = async () => {
   await db.client.update({ where: { id: S.shopId }, data: { paySettings: shop.paySettings ?? {} } });
   await db.template.deleteMany({ where: { id: { in: [flyer.id, ...made] } } });
   const ids = (await db.customer.findMany({ where: { clientId: S.shopId, phone: { in: phones } }, select: { id: true } })).map((c) => c.id);
+  await db.sentTemplateSnapshot.deleteMany({ where: { message: { customerId: { in: ids } } } }).catch(() => {});
   await db.message.deleteMany({ where: { customerId: { in: ids } } });
   await db.reply.deleteMany({ where: { customerId: { in: ids } } });
   await db.order.deleteMany({ where: { customerId: { in: ids } } });

@@ -42,6 +42,7 @@ const lastMessage = async () => (await db.message.findFirst({ where: { customerI
 const cleanup = async () => {
   await db.paymentEvent.deleteMany({ where: { orderId: order.id } }).catch(() => {});
   await db.order.deleteMany({ where: { customerId: cust.id } });
+  await db.sentTemplateSnapshot.deleteMany({ where: { message: { customerId: cust.id } } }).catch(() => {});
   await db.message.deleteMany({ where: { customerId: cust.id } });
   await db.reply.deleteMany({ where: { customerId: cust.id } });
   await db.customer.delete({ where: { id: cust.id } });

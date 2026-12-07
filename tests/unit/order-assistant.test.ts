@@ -36,8 +36,10 @@ describe("WhatsApp order assistant", () => {
     new Intl.DateTimeFormat("en-GB", { timeZone: "Asia/Kolkata", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(Date.now() + offsetH * HOUR));
 
   before(async () => {
-    globalThis.fetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      sent.push({ body: init?.body ? JSON.parse(String(init.body)) : {} });
+    globalThis.fetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      if (!String(url).includes("script.google.com")) {
+        sent.push({ body: init?.body ? JSON.parse(String(init.body)) : {} });
+      }
       return new Response(JSON.stringify({ messages: [{ id: `wamid.oa${++n}` }] }), { status: 200, headers: { "Content-Type": "application/json" } });
     }) as typeof fetch;
     await db.setting.upsert({ where: { id: 1 }, update: { provider: "META" }, create: { id: 1, provider: "META" } });
@@ -49,6 +51,7 @@ describe("WhatsApp order assistant", () => {
   beforeEach(async () => {
     sent.length = 0;
     await db.client.update({ where: { id: clientId }, data: { paySettings: pay() } });
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } });
     await db.message.deleteMany({ where: { customer: { clientId } } });
     await db.order.deleteMany({ where: { clientId } });
     await db.reply.deleteMany({ where: { customer: { clientId } } });
@@ -60,6 +63,7 @@ describe("WhatsApp order assistant", () => {
 
   after(async () => {
     globalThis.fetch = realFetch;
+    await db.sentTemplateSnapshot.deleteMany({ where: { clientId } }).catch(() => {});
     await db.message.deleteMany({ where: { customer: { clientId } } }).catch(() => {});
     await db.order.deleteMany({ where: { clientId } }).catch(() => {});
     await db.reply.deleteMany({ where: { customer: { clientId } } }).catch(() => {});

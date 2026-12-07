@@ -32,6 +32,7 @@ import { pruneInbound } from "./engine/inbound";
 import { isTenantLiveActive } from "./workspace-guard";
 import { headerImageFor, validateMediaAsset } from "./media";
 import { buildPreparedTemplateSnapshot, persistTemplateSnapshotIdempotent } from "./whatsapp/template-dispatch";
+import { evaluateVpsUsageAlerts } from "./admin/vps-alerts";
 
 const TIME_BUDGET_MS = 50_000; // stay under Vercel's function limit
 const KICK_BUDGET_MS = 40_000; // a kick runs after a webhook's answer, inside the same function
@@ -702,5 +703,6 @@ export async function dispatch() {
     step("Inbound claim cleanup", () => pruneInbound(now)),
   ]);
   await db.setting.upsert({ where: { id: 1 }, update: { lastDispatchAt: now }, create: { id: 1, lastDispatchAt: now } });
+  await evaluateVpsUsageAlerts({ now }).catch((e) => console.error("[VPS_ALERT] Usage alert evaluation failed", e));
   return { campaignsStarted, runsProcessed: runs, sent, failed, ms: Date.now() - startedAt };
 }
