@@ -3,7 +3,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { fmtDate } from "@/lib/format";
 import type { VpsMetricsSnapshot } from "@/lib/admin/vps-metrics";
-import type { VpsAlertConfig, VpsAlertState } from "@/lib/admin/vps-alerts";
+import type {
+  CapacityMonitoringSummary,
+  CurrentCapacitySeverity,
+  MonitoredCapacity,
+  VpsAlertConfig,
+  VpsAlertState,
+} from "@/lib/admin/vps-alerts";
 import { PageHead, Pill } from "../ui";
 
 function fmtBytes(bytes: number | null | undefined): string {
@@ -24,11 +30,30 @@ function fmtDuration(seconds: number): string {
   return `${m}m ${s % 60}s`;
 }
 
-function toneForPercent(pct: number | null, cfg: VpsAlertConfig): "ok" | "warn" | "bad" | "mute" {
-  if (pct === null || !Number.isFinite(pct)) return "mute";
-  if (pct >= cfg.criticalPercent) return "bad";
-  if (pct >= cfg.warningPercent) return "warn";
+function pillToneForSeverity(sev: CurrentCapacitySeverity): "ok" | "warn" | "bad" | "mute" {
+  if (sev === "CRITICAL") return "bad";
+  if (sev === "WARNING") return "warn";
+  if (sev === "UNAVAILABLE") return "mute";
   return "ok";
+}
+
+function formatEmailStatusText(summary: CapacityMonitoringSummary): string {
+  switch (summary.emailStatus) {
+    case "FAILED":
+      return `Email status: FAILED — retry scheduled (${summary.lastFailureError || "delivery error"})`;
+    case "SENT":
+      return summary.lastSentAt
+        ? `Email status: Sent at ${fmtDate(new Date(summary.lastSentAt), "d MMM, h:mm a")}`
+        : "Email status: Sent";
+    case "COOLDOWN":
+      return summary.lastSentAt
+        ? `Email status: Sent at ${fmtDate(new Date(summary.lastSentAt), "d MMM, h:mm a")} (cooldown active)`
+        : "Email status: Cooldown active";
+    case "PENDING":
+      return "Email status: Pending notification (next cron evaluation)";
+    default:
+      return "Email status: Not triggered";
+  }
 }
 
 function barColor(pct: number | null, cfg: VpsAlertConfig): string {
@@ -41,18 +66,23 @@ function barColor(pct: number | null, cfg: VpsAlertConfig): string {
 export function VpsMonitorClient({
   initialMetrics,
   initialAlertState,
+  initialCapacitiesSummary,
   alertConfig,
   recipient,
   initialStateUnavailableReason,
 }: {
   initialMetrics: VpsMetricsSnapshot;
   initialAlertState: VpsAlertState | null;
+  initialCapacitiesSummary: Record<MonitoredCapacity, CapacityMonitoringSummary>;
   alertConfig: VpsAlertConfig;
   recipient: string;
   initialStateUnavailableReason: string | null;
 }) {
   const [metrics, setMetrics] = useState<VpsMetricsSnapshot>(initialMetrics);
   const [alertState, setAlertState] = useState<VpsAlertState | null>(initialAlertState);
+  const [capacitiesSummary, setCapacitiesSummary] = useState<Record<MonitoredCapacity, CapacityMonitoringSummary>>(
+    initialCapacitiesSummary,
+  );
   const [stateReason, setStateReason] = useState<string | null>(initialStateUnavailableReason);
   const [refreshing, setRefreshing] = useState(false);
   const [pollError, setPollError] = useState<string | null>(null);
@@ -71,10 +101,12 @@ export function VpsMonitorClient({
       const data = (await res.json()) as {
         metrics: VpsMetricsSnapshot;
         alertState: VpsAlertState | null;
+        capacitiesSummary: Record<MonitoredCapacity, CapacityMonitoringSummary>;
         stateUnavailableReason: string | null;
       };
       setMetrics(data.metrics);
       setAlertState(data.alertState);
+      if (data.capacitiesSummary) setCapacitiesSummary(data.capacitiesSummary);
       setStateReason(data.stateUnavailableReason);
       setPollError(null);
       setNowMs(Date.now());
@@ -130,7 +162,7 @@ export function VpsMonitorClient({
     <>
       <PageHead
         title="VPS & PostgreSQL Monitor"
-        sub="Live Hostinger VPS filesystem, Linux MemAvailable RAM, CPU load average, PostgreSQL database growth, and 80% email alerting."
+        sub={`Host: ${metrics.hostName} · Mount: ${metrics.disk.mountPath} · Live filesystem, MemAvailable RAM, CPU load average, and PostgreSQL budget alerts.`}
         tools={
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <Pill tone={isStale ? "warn" : "ok"}>
@@ -240,11 +272,11 @@ export function VpsMonitorClient({
             <h2 style={{ margin: 0, fontSize: 17 }}>Storage Threshold & Email Alerting</h2>
             <Pill
               tone={
-                alertState?.capacities.VPS_DISK.activeSeverity === "CRITICAL" ||
-                alertState?.capacities.POSTGRES_DATABASE.activeSeverity === "CRITICAL"
+                capacitiesSummary.VPS_DISK.currentSeverity === "CRITICAL" ||
+                capacitiesSummary.POSTGRES_DATABASE.currentSeverity === "CRITICAL"
                   ? "bad"
-                  : alertState?.capacities.VPS_DISK.activeSeverity === "WARNING" ||
-                      alertState?.capacities.POSTGRES_DATABASE.activeSeverity === "WARNING"
+                  : capacitiesSummary.VPS_DISK.currentSeverity === "WARNING" ||
+                      capacitiesSummary.POSTGRES_DATABASE.currentSeverity === "WARNING"
                     ? "warn"
                     : "ok"
               }
@@ -259,23 +291,21 @@ export function VpsMonitorClient({
             <dd style={{ margin: 0 }}>
               Warning {alertConfig.warningPercent}% · Critical {alertConfig.criticalPercent}% · Reset &lt; {alertConfig.resetPercent}% · Cooldown {alertConfig.cooldownHours}h · Failure retry {alertConfig.failureRetryMinutes}m
             </dd>
-            <dt className="mute">VPS Disk Alert State</dt>
+            <dt className="mute">VPS Disk Severity</dt>
             <dd style={{ margin: 0 }}>
-              <Pill tone={toneForPercent(diskPct, alertConfig)}>
-                {alertState?.capacities.VPS_DISK.activeSeverity ?? "OK"}
+              <Pill tone={pillToneForSeverity(capacitiesSummary.VPS_DISK.currentSeverity)}>
+                {capacitiesSummary.VPS_DISK.currentSeverity}
+                {capacitiesSummary.VPS_DISK.percent !== null ? ` — ${capacitiesSummary.VPS_DISK.percent}%` : ""}
               </Pill>{" "}
-              {alertState?.capacities.VPS_DISK.lastWarningSentAt
-                ? `Last warn ${fmtDate(new Date(alertState.capacities.VPS_DISK.lastWarningSentAt), "d MMM, h:mm a")}`
-                : "No active warning"}
+              <span className="mute">{formatEmailStatusText(capacitiesSummary.VPS_DISK)}</span>
             </dd>
-            <dt className="mute">Postgres DB Alert State</dt>
+            <dt className="mute">Postgres DB Severity</dt>
             <dd style={{ margin: 0 }}>
-              <Pill tone={toneForPercent(dbPct, alertConfig)}>
-                {alertState?.capacities.POSTGRES_DATABASE.activeSeverity ?? "OK"}
+              <Pill tone={pillToneForSeverity(capacitiesSummary.POSTGRES_DATABASE.currentSeverity)}>
+                {capacitiesSummary.POSTGRES_DATABASE.currentSeverity}
+                {capacitiesSummary.POSTGRES_DATABASE.percent !== null ? ` — ${capacitiesSummary.POSTGRES_DATABASE.percent}%` : ""}
               </Pill>{" "}
-              {alertState?.capacities.POSTGRES_DATABASE.lastWarningSentAt
-                ? `Last warn ${fmtDate(new Date(alertState.capacities.POSTGRES_DATABASE.lastWarningSentAt), "d MMM, h:mm a")}`
-                : "No active warning"}
+              <span className="mute">{formatEmailStatusText(capacitiesSummary.POSTGRES_DATABASE)}</span>
             </dd>
             <dt className="mute">Manual Test Cooldown</dt>
             <dd style={{ margin: 0 }}>

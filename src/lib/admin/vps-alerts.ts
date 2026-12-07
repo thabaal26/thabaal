@@ -547,23 +547,121 @@ export async function sendTestVpsAlertEmail(opts: {
   return locked;
 }
 
-export async function getVpsAlertOverview(opts: { sharedDir?: string; nodeEnv?: string } = {}) {
+export type CurrentCapacitySeverity = "OK" | "WARNING" | "CRITICAL" | "UNAVAILABLE";
+export type AlertEmailDeliveryStatus = "NOT_SENT" | "SENT" | "COOLDOWN" | "PENDING" | "FAILED";
+
+export type CapacityMonitoringSummary = {
+  capacity: MonitoredCapacity;
+  currentSeverity: CurrentCapacitySeverity;
+  percent: number | null;
+  emailStatus: AlertEmailDeliveryStatus;
+  lastSentAt: string | null;
+  lastFailureError: string | null;
+};
+
+export function deriveCurrentCapacitySeverity(opts: {
+  available: boolean;
+  percent: number | null;
+  config: VpsAlertConfig;
+}): CurrentCapacitySeverity {
+  if (!opts.available || opts.percent === null || !Number.isFinite(opts.percent)) return "UNAVAILABLE";
+  if (opts.percent >= opts.config.criticalPercent) return "CRITICAL";
+  if (opts.percent >= opts.config.warningPercent) return "WARNING";
+  return "OK";
+}
+
+export function deriveCapacitySummary(opts: {
+  capacity: MonitoredCapacity;
+  available: boolean;
+  percent: number | null;
+  episode: CapacityAlertState | null;
+  config: VpsAlertConfig;
+  now?: Date;
+}): CapacityMonitoringSummary {
+  const nowMs = (opts.now ?? new Date()).getTime();
+  const currentSeverity = deriveCurrentCapacitySeverity(opts);
+  const ep = opts.episode;
+  const lastSentAt = ep?.lastCriticalSentAt ?? ep?.lastWarningSentAt ?? null;
+  const lastFailMs = msSince(ep?.lastFailureAt ?? null, nowMs);
+  const lastSentMs = msSince(lastSentAt, nowMs);
+  const hasRecentUnresolvedFailure =
+    Boolean(ep?.lastFailureAt) && (lastSentAt === null || (lastFailMs !== null && lastSentMs !== null && lastFailMs <= lastSentMs));
+
+  let emailStatus: AlertEmailDeliveryStatus = "NOT_SENT";
+  if (hasRecentUnresolvedFailure) {
+    emailStatus = "FAILED";
+  } else if (currentSeverity === "CRITICAL") {
+    if (ep?.lastCriticalSentAt) {
+      const critAge = msSince(ep.lastCriticalSentAt, nowMs);
+      emailStatus = critAge !== null && critAge < opts.config.cooldownHours * 3_600_000 ? "COOLDOWN" : "SENT";
+    } else {
+      emailStatus = "PENDING";
+    }
+  } else if (currentSeverity === "WARNING") {
+    const sentIso = ep?.lastWarningSentAt ?? ep?.lastCriticalSentAt ?? null;
+    if (sentIso) {
+      const warnAge = msSince(sentIso, nowMs);
+      emailStatus = warnAge !== null && warnAge < opts.config.cooldownHours * 3_600_000 ? "COOLDOWN" : "SENT";
+    } else {
+      emailStatus = "PENDING";
+    }
+  }
+
+  return {
+    capacity: opts.capacity,
+    currentSeverity,
+    percent: opts.available ? opts.percent : null,
+    emailStatus,
+    lastSentAt,
+    lastFailureError: hasRecentUnresolvedFailure ? (ep?.lastFailureError ?? "Delivery failed") : null,
+  };
+}
+
+export function summarizeMonitoredCapacities(
+  metrics: VpsMetricsSnapshot,
+  state: VpsAlertState | null,
+  config: VpsAlertConfig,
+  now = new Date(),
+): Record<MonitoredCapacity, CapacityMonitoringSummary> {
+  return {
+    VPS_DISK: deriveCapacitySummary({
+      capacity: "VPS_DISK",
+      available: metrics.disk.available,
+      percent: metrics.disk.available ? metrics.disk.usedPercent : null,
+      episode: state?.capacities.VPS_DISK ?? null,
+      config,
+      now,
+    }),
+    POSTGRES_DATABASE: deriveCapacitySummary({
+      capacity: "POSTGRES_DATABASE",
+      available: metrics.postgres.available && metrics.postgres.budgetPercent !== null,
+      percent: metrics.postgres.budgetPercent,
+      episode: state?.capacities.POSTGRES_DATABASE ?? null,
+      config,
+      now,
+    }),
+  };
+}
+
+export async function getVpsAlertOverview(
+  opts: { sharedDir?: string; nodeEnv?: string; metrics?: VpsMetricsSnapshot } = {},
+) {
   const config = getVpsAlertConfig();
+  let state: VpsAlertState | null = null;
+  let stateUnavailableReason: string | null = null;
   try {
     const { stateFile } = resolveAlertStatePaths({ sharedDir: opts.sharedDir, nodeEnv: opts.nodeEnv });
-    const state = await readAlertState(stateFile);
-    return {
-      recipient: THABAAL_INBOX,
-      config,
-      state,
-      stateUnavailableReason: null as string | null,
-    };
+    state = await readAlertState(stateFile);
   } catch (error) {
-    return {
-      recipient: THABAAL_INBOX,
-      config,
-      state: null,
-      stateUnavailableReason: error instanceof Error ? error.message : "Alert state unavailable",
-    };
+    stateUnavailableReason = error instanceof Error ? error.message : "Alert state unavailable";
   }
+
+  const capacitiesSummary = opts.metrics ? summarizeMonitoredCapacities(opts.metrics, state, config) : null;
+  return {
+    recipient: THABAAL_INBOX,
+    config,
+    state,
+    capacitiesSummary,
+    stateUnavailableReason,
+  };
 }

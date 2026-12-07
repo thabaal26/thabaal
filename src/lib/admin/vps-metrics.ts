@@ -60,10 +60,13 @@ export type PostgresHealthMetrics = {
     maxConnections: number | null;
   } | null;
   topTables: PostgresTableSize[];
+  topTablesCachedAt?: string | null;
   error?: string;
 };
 
 export type VpsMetricsSnapshot = {
+  hostName: string;
+  sampledAt: string;
   capturedAt: string;
   disk: VpsDiskMetrics;
   memory: VpsMemoryMetrics;
@@ -71,6 +74,13 @@ export type VpsMetricsSnapshot = {
   uptime: VpsUptimeMetrics;
   postgres: PostgresHealthMetrics;
 };
+
+export const TOP_TABLES_CACHE_TTL_MS = 5 * 60_000;
+let topTablesCache: { fetchedAtMs: number; fetchedAtIso: string; rows: PostgresTableSize[] } | null = null;
+
+export function clearTopTablesCacheForTest() {
+  topTablesCache = null;
+}
 
 /**
  * Pure parser for Linux `/proc/meminfo` (values reported in kB).
@@ -128,7 +138,7 @@ export async function readDiskMetrics(
     const usedPercent = totalBytes > 0 ? Math.round((usedBytes / totalBytes) * 1000) / 10 : 0;
     return {
       available: true,
-      mountPath,
+      mountPath: target,
       totalBytes,
       usedBytes,
       freeBytes,
@@ -197,7 +207,10 @@ export function readUptimeMetrics(): VpsUptimeMetrics {
   };
 }
 
-export async function readPostgresMetrics(limitMb = parseDbStorageLimitMb()): Promise<PostgresHealthMetrics> {
+export async function readPostgresMetrics(
+  limitMb = parseDbStorageLimitMb(),
+  opts: { bypassTableCache?: boolean; nowMs?: number } = {},
+): Promise<PostgresHealthMetrics> {
   const configuredLimitMb = limitMb;
   const configuredLimitBytes = configuredLimitMb !== null ? Math.round(configuredLimitMb * 1024 * 1024) : null;
   const budgetLabel =
@@ -206,27 +219,35 @@ export async function readPostgresMetrics(limitMb = parseDbStorageLimitMb()): Pr
       : "Unconfigured / Unavailable";
 
   try {
+    const nowMs = opts.nowMs ?? Date.now();
+    const useCachedTables =
+      !opts.bypassTableCache &&
+      topTablesCache !== null &&
+      nowMs - topTablesCache.fetchedAtMs < TOP_TABLES_CACHE_TTL_MS;
+
     const [dbSizeRows, topTableRows, connRows, maxConnRows] = await Promise.all([
       db.$queryRaw<Array<{ size_bytes: bigint | number; db_name: string }>>`
         SELECT pg_database_size(current_database())::bigint AS size_bytes,
                current_database()::text AS db_name
       `,
-      db.$queryRaw<
-        Array<{
-          table_name: string;
-          total_bytes: bigint | number;
-          table_bytes: bigint | number;
-          index_bytes: bigint | number;
-        }>
-      >`
-        SELECT (schemaname || '.' || relname)::text AS table_name,
-               pg_total_relation_size(relid)::bigint AS total_bytes,
-               pg_relation_size(relid)::bigint AS table_bytes,
-               pg_indexes_size(relid)::bigint AS index_bytes
-        FROM pg_stat_user_tables
-        ORDER BY pg_total_relation_size(relid) DESC
-        LIMIT 10
-      `,
+      useCachedTables
+        ? Promise.resolve(null)
+        : db.$queryRaw<
+            Array<{
+              table_name: string;
+              total_bytes: bigint | number;
+              table_bytes: bigint | number;
+              index_bytes: bigint | number;
+            }>
+          >`
+            SELECT (schemaname || '.' || relname)::text AS table_name,
+                   pg_total_relation_size(relid)::bigint AS total_bytes,
+                   pg_relation_size(relid)::bigint AS table_bytes,
+                   pg_indexes_size(relid)::bigint AS index_bytes
+            FROM pg_stat_user_tables
+            ORDER BY pg_total_relation_size(relid) DESC
+            LIMIT 10
+          `,
       db.$queryRaw<Array<{ total: number; active: number; idle: number }>>`
         SELECT COUNT(*)::int AS total,
                COUNT(*) FILTER (WHERE state = 'active')::int AS active,
@@ -249,12 +270,21 @@ export async function readPostgresMetrics(limitMb = parseDbStorageLimitMb()): Pr
         ? Math.round((databaseSizeBytes / configuredLimitBytes) * 1000) / 10
         : null;
 
-    const topTables: PostgresTableSize[] = topTableRows.map((row) => ({
-      tableName: row.table_name,
-      totalBytes: Number(row.total_bytes),
-      tableBytes: Number(row.table_bytes),
-      indexBytes: Number(row.index_bytes),
-    }));
+    let topTables: PostgresTableSize[];
+    let topTablesCachedAt: string;
+    if (useCachedTables && topTablesCache) {
+      topTables = topTablesCache.rows;
+      topTablesCachedAt = topTablesCache.fetchedAtIso;
+    } else {
+      topTables = (topTableRows ?? []).map((row) => ({
+        tableName: row.table_name,
+        totalBytes: Number(row.total_bytes),
+        tableBytes: Number(row.table_bytes),
+        indexBytes: Number(row.index_bytes),
+      }));
+      topTablesCachedAt = new Date(nowMs).toISOString();
+      topTablesCache = { fetchedAtMs: nowMs, fetchedAtIso: topTablesCachedAt, rows: topTables };
+    }
 
     const conn = connRows[0];
     const maxConnections = maxConnRows[0]?.max_connections ?? null;
@@ -276,6 +306,7 @@ export async function readPostgresMetrics(limitMb = parseDbStorageLimitMb()): Pr
           }
         : null,
       topTables,
+      topTablesCachedAt,
     };
   } catch (error) {
     return {
@@ -288,19 +319,23 @@ export async function readPostgresMetrics(limitMb = parseDbStorageLimitMb()): Pr
       budgetLabel,
       connections: null,
       topTables: [],
+      topTablesCachedAt: null,
       error: error instanceof Error ? error.message.split("\n")[0] : "PostgreSQL metrics unavailable",
     };
   }
 }
 
-export async function collectVpsMetrics(): Promise<VpsMetricsSnapshot> {
+export async function collectVpsMetrics(opts: { bypassTableCache?: boolean } = {}): Promise<VpsMetricsSnapshot> {
   const [disk, memory, postgres] = await Promise.all([
     readDiskMetrics("/"),
     readMemoryMetrics(),
-    readPostgresMetrics(),
+    readPostgresMetrics(parseDbStorageLimitMb(), opts),
   ]);
+  const nowIso = new Date().toISOString();
   return {
-    capturedAt: new Date().toISOString(),
+    hostName: os.hostname(),
+    sampledAt: nowIso,
+    capturedAt: nowIso,
     disk,
     memory,
     cpu: readCpuMetrics(),

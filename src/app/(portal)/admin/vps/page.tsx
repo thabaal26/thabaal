@@ -9,11 +9,13 @@ export const dynamic = "force-dynamic";
 
 export default async function AdminVpsPage() {
   await requireAdminPage();
-  const [metrics, overview] = await Promise.all([collectVpsMetrics(), getVpsAlertOverview()]);
+  const metrics = await collectVpsMetrics({ bypassTableCache: true });
+  const overview = await getVpsAlertOverview({ metrics });
   return (
     <VpsMonitorClient
       initialMetrics={metrics}
       initialAlertState={overview.state}
+      initialCapacitiesSummary={overview.capacitiesSummary!}
       alertConfig={overview.config}
       recipient={overview.recipient}
       initialStateUnavailableReason={overview.stateUnavailableReason}

@@ -4,6 +4,8 @@ import path from "node:path";
 import { after, before, describe, test } from "node:test";
 import { db } from "../../src/lib/db";
 import { classifyOutboundMessage } from "../../src/lib/conversation/normalize";
+import { segmentOf } from "../../src/lib/engagement-segments";
+import { replyWindowEnd } from "../../src/lib/replies";
 import {
   buildAddressFormSpec,
   buildCatalogSpec,
@@ -252,5 +254,14 @@ describe("Part C: Interactive WhatsApp snapshots, legacy contracts, SKIPPED card
     assert.match(css, /\.wa-template-label\{[^}]*flex:\s*0 0 auto[^}]*min-width:\s*max-content/);
     assert.match(css, /@media\s*\(max-width:767px\)[\s\S]*\.wa-template-label\{max-width:105px\}/);
     assert.match(css, /@media\s*\(max-width:374px\)[\s\S]*\.wa-template-label\{font-size:9px;max-width:96px\}/);
+  });
+
+  test("regression guards: skipped sends never count as delivered/reached, 24h window never reopens, agent buttons are display-only", async () => {
+    assert.equal(segmentOf({ lastInteractionAt: null, delivered: 0, read: 0, sinceInteraction: 0 }, { days: 90, offers: 3 }), "new");
+    const oldInbound = new Date(Date.now() - 48 * 3_600_000);
+    assert.equal(replyWindowEnd(oldInbound), null, "Old inbound reply stays closed even after internal reopen");
+
+    const convSrc = await readFile(path.resolve("src/components/conversation.tsx"), "utf8");
+    assert.match(convSrc, /className="wa-template-action wa-template-action--display"/);
   });
 });

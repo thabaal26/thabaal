@@ -18,13 +18,15 @@ export async function GET() {
     return NextResponse.json({ error: admin.denied }, { status: 403, headers: NO_STORE_HEADERS });
   }
 
-  const [metrics, overview] = await Promise.all([collectVpsMetrics(), getVpsAlertOverview()]);
+  const metrics = await collectVpsMetrics();
+  const overview = await getVpsAlertOverview({ metrics });
   return NextResponse.json(
     {
       metrics,
       recipient: overview.recipient,
       alertConfig: overview.config,
       alertState: overview.state,
+      capacitiesSummary: overview.capacitiesSummary,
       stateUnavailableReason: overview.stateUnavailableReason,
     },
     { headers: NO_STORE_HEADERS },

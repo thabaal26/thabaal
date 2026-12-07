@@ -15,7 +15,8 @@ import "../dashboard/design.css";
 import { AdminNav } from "./nav";
 import { todayKey } from "@/lib/leads";
 import { LeaveViewButton } from "./support/support-tools";
-import { getVpsAlertOverview } from "@/lib/admin/vps-alerts";
+import { getVpsAlertOverview, deriveCurrentCapacitySeverity } from "@/lib/admin/vps-alerts";
+import { readDiskMetrics } from "@/lib/admin/vps-metrics";
 
 export const metadata: Metadata = {
   title: { default: "Admin · Thabaal", template: "%s · Admin · Thabaal" },
@@ -31,7 +32,7 @@ export default async function AdminLayout({ children }: { children: React.ReactN
   const user = await requireAdminPage();
   const picked = (await cookies()).get(CLIENT_COOKIE)?.value;
   const viewingId = picked?.startsWith(VIEW_PREFIX) ? picked.slice(VIEW_PREFIX.length) : null;
-  const [planPending, walletPending, newAccounts, businesses, viewing, settings, autoPayFailing, leadsDue, vpsOverview] = await Promise.all([
+  const [planPending, walletPending, newAccounts, businesses, viewing, settings, autoPayFailing, leadsDue, vpsOverview, liveDisk] = await Promise.all([
     db.planPurchase.count({ where: { status: "PENDING" } }),
     db.walletEntry.count({ where: { kind: "RECHARGE", status: "PENDING" } }),
     pendingSignupCount().catch(() => 0),
@@ -42,11 +43,15 @@ export default async function AdminLayout({ children }: { children: React.ReactN
     // Enquiries whose follow-up is today or late.
     db.lead.count({ where: { stage: { notIn: ["won", "lost"] }, nextOn: { lte: new Date(`${todayKey()}T00:00:00Z`) } } }).catch(() => 0),
     getVpsAlertOverview().catch(() => null),
+    readDiskMetrics("/").catch(() => null),
   ]);
-  const vpsAlerts = vpsOverview?.state
-    ? Number(vpsOverview.state.capacities.VPS_DISK.activeSeverity !== "OK") +
-      Number(vpsOverview.state.capacities.POSTGRES_DATABASE.activeSeverity !== "OK")
-    : 0;
+  const diskSeverity = vpsOverview && liveDisk
+    ? deriveCurrentCapacitySeverity({ available: liveDisk.available, percent: liveDisk.usedPercent, config: vpsOverview.config })
+    : "OK";
+  const dbSeverity = vpsOverview?.state?.capacities.POSTGRES_DATABASE.activeSeverity ?? "OK";
+  const vpsAlerts =
+    Number(diskSeverity === "WARNING" || diskSeverity === "CRITICAL") +
+    Number(dbSeverity === "WARNING" || dbSeverity === "CRITICAL");
   // The portal's icon set: the app components reused here (setup tools, light/dark switch) draw their icons from it.
   const iconset = appearanceDataset(resolveAppearance(settings.appearance, null)).iconset;
 

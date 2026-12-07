@@ -5,6 +5,8 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import type { VpsMetricsSnapshot } from "../../src/lib/admin/vps-metrics";
 import {
+  clearTopTablesCacheForTest,
+  collectVpsMetrics,
   parseDbStorageLimitMb,
   parseProcMeminfo,
   readCpuMetrics,
@@ -14,10 +16,12 @@ import {
 } from "../../src/lib/admin/vps-metrics";
 import {
   createInitialVpsAlertState,
+  deriveCurrentCapacitySeverity,
   evaluateVpsUsageAlerts,
   getVpsAlertConfig,
   resolveAlertStatePaths,
   sendTestVpsAlertEmail,
+  summarizeMonitoredCapacities,
   withVpsAlertLock,
 } from "../../src/lib/admin/vps-alerts";
 
@@ -28,6 +32,8 @@ function fakeMetrics(overrides: { diskPct?: number; diskOk?: boolean; dbPct?: nu
   const dbPct = overrides.dbPct === undefined ? 10 : overrides.dbPct;
 
   return {
+    hostName: "qa-host",
+    sampledAt: "2026-12-07T05:00:00.000Z",
     capturedAt: "2026-12-07T05:00:00.000Z",
     disk: {
       available: diskOk,
@@ -119,6 +125,36 @@ describe("Part B: Admin VPS & Postgres metrics collectors", () => {
 
     const pgBudget = await readPostgresMetrics(16384);
     assert.equal(typeof pgBudget.budgetPercent, "number");
+  });
+
+  test("top-10 tables catalog cache reuses snapshot within 5 minutes and refreshes on bypassTableCache", async () => {
+    clearTopTablesCacheForTest();
+    const first = await readPostgresMetrics(16384, { nowMs: 1_000_000 });
+    const cached = await readPostgresMetrics(16384, { nowMs: 1_030_000 });
+    const refreshed = await readPostgresMetrics(16384, { bypassTableCache: true, nowMs: 1_060_000 });
+    assert.equal(first.topTablesCachedAt, cached.topTablesCachedAt);
+    assert.notEqual(first.topTablesCachedAt, refreshed.topTablesCachedAt);
+  });
+
+  test("collectVpsMetrics attaches transparent hostName and sampledAt", async () => {
+    const snap = await collectVpsMetrics();
+    assert.ok(snap.hostName.length > 0);
+    assert.ok(Date.parse(snap.sampledAt) > 0);
+  });
+
+  test("currentSeverity derives from live usage independently of email alert state (93.3% never displays OK)", () => {
+    const cfg = getVpsAlertConfig({ NODE_ENV: "test" });
+    assert.equal(deriveCurrentCapacitySeverity({ available: true, percent: 93.3, config: cfg }), "CRITICAL");
+    assert.equal(deriveCurrentCapacitySeverity({ available: true, percent: 84.1, config: cfg }), "WARNING");
+    assert.equal(deriveCurrentCapacitySeverity({ available: true, percent: 31.4, config: cfg }), "OK");
+    assert.equal(deriveCurrentCapacitySeverity({ available: false, percent: null, config: cfg }), "UNAVAILABLE");
+
+    const emptyState = createInitialVpsAlertState();
+    const summary = summarizeMonitoredCapacities(fakeMetrics({ diskPct: 93.3, dbPct: 0.2 }), emptyState, cfg);
+    assert.equal(summary.VPS_DISK.currentSeverity, "CRITICAL");
+    assert.equal(summary.VPS_DISK.emailStatus, "PENDING");
+    assert.equal(summary.POSTGRES_DATABASE.currentSeverity, "OK");
+    assert.equal(summary.POSTGRES_DATABASE.emailStatus, "NOT_SENT");
   });
 
   test("CPU and Uptime labels follow strict semantics", () => {
