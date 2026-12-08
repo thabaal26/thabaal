@@ -504,7 +504,9 @@ async function readLiveCatalog(clientId: string): Promise<{ catalogId: string | 
 }
 
 const cachedLiveCatalog = (clientId: string) =>
-  unstable_cache(() => readLiveCatalog(clientId), ["catalog-live", clientId], { revalidate: CATALOG_TTL_S, tags: [catalogTag(clientId)] })();
+  process.env.NODE_ENV === "test"
+    ? readLiveCatalog(clientId)
+    : unstable_cache(() => readLiveCatalog(clientId), ["catalog-live", clientId], { revalidate: CATALOG_TTL_S, tags: [catalogTag(clientId)] })();
 
 /** The client's catalogue products (live, at most a minute old). The only list of products. */
 export async function catalogProducts(clientId: string): Promise<CatalogProductDetail[]> {

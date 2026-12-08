@@ -1,6 +1,6 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
+import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import { db } from "@/lib/db";
 import { normalizePhone } from "@/lib/phone";
 import { mine, requireManager } from "@/lib/session";
@@ -121,7 +121,7 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
           ...(existing.metaId && { status: "DRAFT", statusReason: "Changed in local mode. Save it again with Meta active to resubmit." }),
         },
       });
-      revalidatePath("/dashboard/templates");
+      safeRevalidatePath("/dashboard/templates");
       return { ok: true, id, message: "Saved. The local session sends the new version from the next batch." };
     }
     if (await nameTaken()) {
@@ -130,7 +130,7 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
     const created = await db.template.create({
       data: { clientId, businessAccountId, name: draft.name, language: draft.language, category: draft.category, ...contentFields(draft), status: "DRAFT" },
     });
-    revalidatePath("/dashboard/templates");
+    safeRevalidatePath("/dashboard/templates");
     return { ok: true, id: created.id, message: "Template saved. The local session can send it right away." };
   }
 
@@ -160,7 +160,7 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
           if (match) await revokeTokensForImage(match[1], { clientId: existing.clientId, reason: "Template header image replaced" });
         }
       }
-      revalidatePath("/dashboard/templates");
+      safeRevalidatePath("/dashboard/templates");
       return {
         ok: true,
         id,
@@ -182,7 +182,7 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
       where: { id },
       data: { ...contentFields(merged), status: live ? "PENDING" : "APPROVED", statusReason: null },
     });
-    revalidatePath("/dashboard/templates");
+    safeRevalidatePath("/dashboard/templates");
     return {
       ok: true,
       id,
@@ -200,7 +200,7 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
   });
   if (!live) {
     if (draft.headerMediaUrl) await markTemplateImagePublic(draft.headerMediaUrl, clientId);
-    revalidatePath("/dashboard/templates");
+    safeRevalidatePath("/dashboard/templates");
     return { ok: true, id: created.id, message: "Template created. Demo mode approves templates instantly." };
   }
   try {
@@ -215,10 +215,10 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
     }
   } catch (e) {
     await db.template.update({ where: { id: created.id }, data: { statusReason: errText(e) } });
-    revalidatePath("/dashboard/templates");
+    safeRevalidatePath("/dashboard/templates");
     return { ok: false, id: created.id, message: `Saved as a draft, but Meta rejected it: ${errText(e)}` };
   }
-  revalidatePath("/dashboard/templates");
+  safeRevalidatePath("/dashboard/templates");
   return { ok: true, id: created.id, message: "Submitted to Meta for approval." };
 }
 
@@ -293,7 +293,7 @@ export async function syncTemplates(): Promise<ActionResult> {
       failed.push(`${labels.join(", ")}: ${errText(e)}`);
     }
   }
-  revalidatePath("/dashboard/templates");
+  safeRevalidatePath("/dashboard/templates");
   const ok = accounts.length - failed.length;
   const synced = `Synced ${total} templates from ${ok} WhatsApp account${ok === 1 ? "" : "s"}${imported ? `, ${imported} new` : ""}.`;
   if (failed.length) return { ok: ok > 0, message: `${ok ? `${synced} ` : ""}Couldn't sync ${failed.join("; ")}` };
@@ -327,7 +327,7 @@ export async function deleteTemplate(id: string): Promise<ActionResult> {
     }
   }
   await db.template.delete({ where: { id } });
-  revalidatePath("/dashboard/templates");
+  safeRevalidatePath("/dashboard/templates");
   return { ok: true, message: "Template deleted." };
 }
 
@@ -376,7 +376,7 @@ export async function sendTestMessage(id: string, rawPhone: string): Promise<Act
       cfg,
       renderedText: res.text,
     });
-    revalidatePath("/dashboard/messages");
+    safeRevalidatePath("/dashboard/messages");
     return { ok: true, message: res.simulated ? "Simulated send logged (demo mode)." : `Test sent to +${phone}${number?.displayPhone ? ` from ${number.displayPhone}` : ""}.` };
   } catch (e) {
     const code = e instanceof MetaError ? (e.code ?? null) : null;
@@ -415,6 +415,6 @@ export async function setDefaultImage(url: string): Promise<ActionResult> {
   const u = url.trim();
   if (u && !/^https:\/\/\S+$/.test(u)) return { ok: false, message: "Use a public https:// image link." };
   await db.client.update({ where: { id: s.clientId }, data: { defaultImageUrl: u || null } });
-  revalidatePath("/dashboard/templates");
+  safeRevalidatePath("/dashboard/templates");
   return { ok: true, message: u ? "Default image saved. Image templates without their own picture now use it." : "Default image removed." };
 }

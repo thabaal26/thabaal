@@ -117,11 +117,12 @@ async function getCandidateAppSecrets(raw: string): Promise<CandidateSecret[]> {
           addCandidate(targetedConnection.appCredential.appSecret, targetedConnection.appCredential.appId, "database");
         }
       } else {
-        // Check legacy Client or WhatsAppNumber records
+        // Check legacy Client or WhatsAppNumber records (both by phoneNumberId and WABA ID)
         const legacyMatch = await db.client.findFirst({
           where: {
             OR: [
               ...(wabaId ? [{ waBusinessAccountId: wabaId }] : []),
+              ...(wabaId ? [{ numbers: { some: { businessAccountId: wabaId } } }] : []),
               ...(phoneNumberId ? [{ waPhoneNumberId: phoneNumberId }] : []),
               ...(phoneNumberId ? [{ numbers: { some: { phoneNumberId } } }] : []),
             ],

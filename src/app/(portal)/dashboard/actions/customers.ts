@@ -1,6 +1,5 @@
 "use server";
 
-import { revalidatePath } from "next/cache";
 import { db } from "@/lib/db";
 import { formatPhone, MAX_NUMBERS, readPhones } from "@/lib/phone";
 import { asPerson, linkCustomers, LOYALTY_ORDER_SELECT, numbersNote, otherNumbers, setOtherNumbers } from "@/lib/linked-numbers";
@@ -8,6 +7,7 @@ import { defaultRegion, homeCityOf, regionsFor } from "@/lib/regions";
 import { cleanValues, readFields, readValues } from "@/lib/custom-fields";
 import { owned, requireManager, requireUser } from "@/lib/session";
 import { revokeTokensForImages } from "@/lib/media-token";
+import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import type { ActionResult } from "./templates";
 
 const parseTags = (s: string) => [...new Set(s.split(/[,;|]/).map((t) => t.trim().toLowerCase()).filter(Boolean))];
@@ -98,13 +98,13 @@ export async function saveCustomer(id: string | null, input: CustomerInput): Pro
   let savedId = id;
   if (id) {
     await db.customer.update({ where: { id }, data });
-    revalidatePath(`/dashboard/customers/${id}`);
+    safeRevalidatePath(`/dashboard/customers/${id}`);
   } else {
     if (!input.optInSource?.trim()) return { ok: false, message: "Note how the customer agreed to WhatsApp messages; Meta requires it." };
     savedId = (await db.customer.create({ data: { ...data, clientId, optInSource: input.optInSource.trim(), optInAt: new Date() }, select: { id: true } })).id;
   }
   const note = others ? numbersNote(await setOtherNumbers(clientId, savedId!, others), formatPhone) : "";
-  revalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard/customers");
   return { ok: true, message: `${id ? "Customer details updated." : "Customer added."}${note}` };
 }
 
@@ -160,7 +160,7 @@ export async function promotePendingCustomer(
   const current = more.length ? (await otherNumbers(row.clientId, saved)).map((o) => o.phone) : [];
   if (more.length) await setOtherNumbers(row.clientId, saved.id, [...current, ...more]);
 
-  revalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard/customers");
   return {
     ok: true,
     message: `${input.name.trim()} added to customer directory${typed.phones.length > 1 ? ` with ${typed.phones.length} numbers (${typed.phones.map(formatPhone).join(", ")}); campaigns go to each` : ""}.`,
@@ -172,7 +172,7 @@ export async function deletePendingCustomer(pendingId: string): Promise<ActionRe
   if ("denied" in s) return { ok: false, message: s.denied };
   const r = await db.pendingCustomer.deleteMany({ where: { id: pendingId, ...owned(s) } });
   if (!r.count) return { ok: false, message: "Pending entry not found." };
-  revalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard/customers");
   return { ok: true, message: "Pending entry dismissed." };
 }
 
@@ -346,7 +346,7 @@ export async function importCustomers(
     const ids = new Map((await db.customer.findMany({ where: { clientId, phone: { in: people.flat() } }, select: { id: true, phone: true } })).map((c) => [c.phone, c.id]));
     for (const phones of people) if (await linkCustomers(clientId, phones.map((p) => ids.get(p)).filter((x): x is string => Boolean(x)))) linked++;
   }
-  revalidatePath("/dashboard", "layout");
+  safeRevalidatePath("/dashboard", "layout");
   return {
     ok: true,
     message: `${fresh.length} added, ${existing.length} updated${restoredCount ? ` (${restoredCount} restored from archive)` : ""}${linked ? `, ${linked} with more than one number` : ""}${invalid ? `, ${invalid} skipped (invalid number)` : ""}. Marketing consent was strictly preserved.`,
@@ -361,7 +361,7 @@ export async function setOptOut(id: string, optedOut: boolean): Promise<ActionRe
   if ("denied" in s) return { ok: false, message: s.denied };
   const r = await db.customer.updateMany({ where: { id, ...owned(s) }, data: { optedOut } });
   if (!r.count) return { ok: false, message: "Customer not found." };
-  revalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard/customers");
   return { ok: true, message: optedOut ? "Customer won't receive campaigns." : "Customer will receive campaigns again." };
 }
 
@@ -419,29 +419,21 @@ async function restoreCustomersForScope(ids: string[]): Promise<{ count: number 
   return { count: updated.count };
 }
 
-function safeRevalidate(path: string) {
-  try {
-    revalidatePath(path);
-  } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : "";
-    if (process.env.NODE_ENV === "test" && /static generation store missing/i.test(msg)) return;
-    throw err;
-  }
-}
-
 export async function deleteCustomer(id: string, reason?: string): Promise<ActionResult> {
   try {
     const res = await archiveCustomersForScope([id], reason);
     if ("denied" in res) return { ok: false, message: res.denied };
     if (!res.count) return { ok: false, message: "Customer not found." };
 
-    safeRevalidate("/dashboard/customers");
-    safeRevalidate(`/dashboard/customers/${id}`);
-    safeRevalidate("/dashboard/replies");
-    safeRevalidate("/dashboard/campaigns");
+    safeRevalidatePath("/dashboard/customers");
+    safeRevalidatePath(`/dashboard/customers/${id}`);
+    safeRevalidatePath("/dashboard/replies");
+    safeRevalidatePath("/dashboard/campaigns");
     return { ok: true, message: "Customer moved to Archived Customers." };
-  } catch (err: any) {
-    if (err?.code === "P2003" || err?.message?.includes("foreign key constraint")) {
+  } catch (err: unknown) {
+    const code = typeof err === "object" && err !== null && "code" in err ? (err as { code?: unknown }).code : undefined;
+    const message = err instanceof Error ? err.message : "";
+    if (code === "P2003" || message.includes("foreign key constraint")) {
       return { ok: false, message: "Cannot archive customer: foreign key relational constraint error." };
     }
     throw err;
@@ -454,10 +446,10 @@ export async function deleteCustomers(ids: string[], reason?: string): Promise<A
   if ("denied" in res) return { ok: false, message: res.denied };
   if (!res.count) return { ok: false, message: "No active customers found to delete." };
 
-  safeRevalidate("/dashboard/customers");
-  safeRevalidate("/dashboard/replies");
-  safeRevalidate("/dashboard/campaigns");
-  safeRevalidate("/dashboard");
+  safeRevalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard/replies");
+  safeRevalidatePath("/dashboard/campaigns");
+  safeRevalidatePath("/dashboard");
   return {
     ok: true,
     deletedCount: res.count,
@@ -471,9 +463,9 @@ export async function restoreCustomer(id: string): Promise<ActionResult> {
   if ("denied" in res) return { ok: false, message: res.denied };
   if (!res.count) return { ok: false, message: "Customer not found." };
 
-  safeRevalidate("/dashboard/customers");
-  safeRevalidate(`/dashboard/customers/${id}`);
-  safeRevalidate("/dashboard/replies");
+  safeRevalidatePath("/dashboard/customers");
+  safeRevalidatePath(`/dashboard/customers/${id}`);
+  safeRevalidatePath("/dashboard/replies");
   return { ok: true, message: "Customer restored to active directory. Marketing consent unchanged." };
 }
 
@@ -483,9 +475,9 @@ export async function restoreCustomers(ids: string[]): Promise<ActionResult & { 
   if ("denied" in res) return { ok: false, message: res.denied };
   if (!res.count) return { ok: false, message: "No archived customers found to restore." };
 
-  safeRevalidate("/dashboard/customers");
-  safeRevalidate("/dashboard/replies");
-  safeRevalidate("/dashboard");
+  safeRevalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard/replies");
+  safeRevalidatePath("/dashboard");
   return {
     ok: true,
     restoredCount: res.count,
@@ -589,8 +581,9 @@ export async function adjustLoyaltyPoints(
           idempotencyKey,
         },
       });
-    } catch (err: any) {
-      if (err?.code === "P2002" && opts.idempotencyKey) {
+    } catch (err: unknown) {
+      const code = typeof err === "object" && err !== null && "code" in err ? (err as { code?: unknown }).code : undefined;
+      if (code === "P2002" && opts.idempotencyKey) {
         const existing = await tx.loyaltyEntry.findUnique({ where: { idempotencyKey: opts.idempotencyKey } });
         if (existing) {
           const matchesIdentity =
@@ -632,9 +625,9 @@ export async function adjustLoyaltyPoints(
 
   if (!result.ok) return result;
 
-  revalidatePath(`/dashboard/customers/${result.customerId}`);
-  revalidatePath("/dashboard/customers");
-  revalidatePath("/dashboard");
+  safeRevalidatePath(`/dashboard/customers/${result.customerId}`);
+  safeRevalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard");
 
   return result;
 }
@@ -650,6 +643,6 @@ export async function tagCustomers(ids: string[], rawTag: string): Promise<Actio
   const found = await db.customer.findMany({ where: { id: { in: pick }, ...owned(s) }, select: { id: true, tags: true } });
   const todo = found.filter((c) => !c.tags.includes(tag));
   await db.$transaction(todo.map((c) => db.customer.update({ where: { id: c.id }, data: { tags: { push: tag } } })));
-  revalidatePath("/dashboard/customers");
+  safeRevalidatePath("/dashboard/customers");
   return { ok: true, tag, message: `Tag “${tag}” added to ${todo.length} customer${todo.length === 1 ? "" : "s"}${found.length > todo.length ? ` (${found.length - todo.length} already had it)` : ""}.` };
 }

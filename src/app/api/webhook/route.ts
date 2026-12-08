@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { after, NextResponse, type NextRequest } from "next/server";
+import { NextResponse, type NextRequest } from "next/server";
+import { safeAfter } from "@/lib/safe-revalidate";
 import { checkMultiAppSignature, verifyWebhookToken } from "@/lib/multi-app-webhook";
 import { kickCampaigns } from "@/lib/dispatcher";
 import { db } from "@/lib/db";
@@ -908,7 +909,7 @@ export async function POST(req: NextRequest) {
             throw e;
           }
           // Handled: noted after the answer to Meta (only a retry, which a 200 never gets, would need it sooner).
-          if (inboundId) after(() => markProcessed(inboundId).catch(() => {}));
+          if (inboundId) safeAfter(() => markProcessed(inboundId).catch(() => {}));
         }
       } else if (change.field === "calls") {
         for (const c of v.calls ?? []) await applyCall(c, v);
@@ -962,6 +963,6 @@ export async function POST(req: NextRequest) {
     }
   }
   // Campaigns due now (a start, the next batch, a limit that freed up) go out without waiting for the scheduler.
-  after(() => kickCampaigns());
+  safeAfter(() => kickCampaigns());
   return NextResponse.json({ ok: true });
 }

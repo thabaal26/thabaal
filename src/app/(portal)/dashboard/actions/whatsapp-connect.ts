@@ -395,13 +395,17 @@ export async function getClientWhatsAppConnection(
     };
   }
 
-  // Fallback to legacy client record
+  // Fallback to legacy client / number record
   const client = await db.client.findUnique({
     where: { id: targetClientId },
-    include: { numbers: true },
+    include: {
+      numbers: true,
+      metaApps: { take: 1, orderBy: { createdAt: "desc" } },
+    },
   });
 
   if (client && (client.waToken || client.numbers.length > 0 || client.waBusinessAccountId || client.waPhoneNumberId)) {
+    const appCred = client.metaApps[0];
     return {
       ok: true,
       data: {
@@ -410,8 +414,8 @@ export async function getClientWhatsAppConnection(
         status: "ACTIVE",
         wabaId: client.waBusinessAccountId ?? client.numbers[0]?.businessAccountId ?? undefined,
         maskedToken: client.waToken ? maskSecret(client.waToken) : "●●●●●●●●",
-        maskedAppSecret: maskSecret(process.env.META_APP_SECRET),
-        appId: process.env.META_APP_ID,
+        maskedAppSecret: maskSecret(appCred?.appSecret ?? process.env.META_APP_SECRET),
+        appId: appCred?.appId ?? process.env.META_APP_ID,
         webhookSubscribed: true,
         lastValidatedAt: client.createdAt.toISOString(),
         phoneNumbers: client.numbers.map((n) => ({
