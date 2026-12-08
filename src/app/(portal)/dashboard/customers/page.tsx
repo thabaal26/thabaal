@@ -251,7 +251,7 @@ export default async function CustomersPage({ searchParams }: PageProps<"/dashbo
             exportCount={total}
           />
         </div>
-        <CustomerTable rows={rows} canManage={scope.canManage} />
+        <CustomerTable rows={rows} canManage={scope.canManage} archived={tab === "archived"} />
         <ScrollReveal duration={400}>
           <details className="card more" style={{ marginTop: 14 }}>
             <summary>

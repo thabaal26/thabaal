@@ -175,6 +175,35 @@ export async function isMediaTokenRevoked(token: string): Promise<boolean> {
 }
 
 /**
+ * Revokes all capability tokens for multiple media image assets in a single round-trip (F-02).
+ */
+export async function revokeTokensForImages(
+  imageIds: string[],
+  opts?: { clientId?: string | null; reason?: string },
+): Promise<void> {
+  const keys = [...new Set(imageIds.filter(Boolean).map((id) => `img:${id}`))];
+  if (!keys.length) return;
+
+  const now = Math.floor(Date.now() / 1000);
+  const expDate = new Date((now + DEFAULT_TTL_SECONDS) * 1000);
+  for (const key of keys) {
+    revokedCache.set(key, now + DEFAULT_TTL_SECONDS);
+  }
+
+  try {
+    await ensureRevocationTable();
+    await db.$executeRaw`
+      INSERT INTO "RevokedMediaToken" ("tokenHash", "expiresAt", "clientId", "reason")
+      SELECT k, ${expDate}, ${opts?.clientId ?? null}, ${opts?.reason ?? "Image replaced or deleted"}
+      FROM unnest(${keys}::text[]) AS k
+      ON CONFLICT ("tokenHash") DO NOTHING
+    `;
+  } catch (e) {
+    console.error("Failed to revoke image tokens:", e);
+  }
+}
+
+/**
  * Revokes all capability tokens for a specific media image asset (F-02).
  */
 export async function revokeTokensForImage(
@@ -182,21 +211,7 @@ export async function revokeTokensForImage(
   opts?: { clientId?: string | null; reason?: string },
 ): Promise<void> {
   if (!imageId) return;
-  const key = `img:${imageId}`;
-  const now = Math.floor(Date.now() / 1000);
-  const expDate = new Date((now + DEFAULT_TTL_SECONDS) * 1000);
-
-  revokedCache.set(key, now + DEFAULT_TTL_SECONDS);
-  try {
-    await ensureRevocationTable();
-    await db.$executeRaw`
-      INSERT INTO "RevokedMediaToken" ("tokenHash", "expiresAt", "clientId", "reason")
-      VALUES (${key}, ${expDate}, ${opts?.clientId ?? null}, ${opts?.reason ?? "Image replaced or deleted"})
-      ON CONFLICT ("tokenHash") DO NOTHING
-    `;
-  } catch (e) {
-    console.error("Failed to revoke image tokens:", e);
-  }
+  await revokeTokensForImages([imageId], opts);
 }
 
 /**

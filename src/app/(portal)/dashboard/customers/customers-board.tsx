@@ -2,10 +2,11 @@
 
 import { useMemo, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
-import { CheckCircle2, Search, Sparkles, Trophy, Users } from "@/components/icons";
+import { CheckCircle2, RefreshCw, Search, Sparkles, Trash2, Trophy, Users } from "@/components/icons";
 import { ScrollReveal } from "@/components/motion";
 import { Stat } from "@/components/ui";
 import Link from "@/components/intent-link";
+import { confirmAction } from "@/components/confirm";
 import { safeAction, toastResult } from "@/components/toast";
 import type { CustomerRow, Status, Tier } from "@/lib/customers-data";
 import { useLanguage } from "@/lib/i18n/context";
@@ -13,7 +14,7 @@ import { formatPhone } from "@/lib/phone";
 import { ENGAGEMENT_GROUPS, SEGMENT_LABEL } from "@/lib/segment-labels";
 import type { PointEvent } from "@/lib/loyalty-history";
 import { DEFAULT_LOYALTY_RULES, type LoyaltyRules } from "@/lib/loyalty";
-import { adjustLoyaltyPoints, tagCustomers } from "../actions/customers";
+import { adjustLoyaltyPoints, deleteCustomers, restoreCustomers, tagCustomers } from "../actions/customers";
 import { replyToCustomer } from "../actions/send";
 import { inr } from "../portal-format";
 import { Chips, Pill, Seg } from "../portal-ui";
@@ -62,7 +63,7 @@ type Sel = { list: string[]; tier: string[]; stat: string[]; area: string[]; pro
 const EMPTY: Sel = { list: [], tier: [], stat: [], area: [], prod: [] };
 
 /** Customers › All customers: search, filters, select and act on many, one row per customer. */
-export function CustomerTable({ rows, canManage }: { rows: CustomerRow[]; canManage: boolean }) {
+export function CustomerTable({ rows, canManage, archived = false }: { rows: CustomerRow[]; canManage: boolean; archived?: boolean }) {
   const router = useRouter();
   const { isTamil } = useLanguage();
   const [q, setQ] = useState("");
@@ -128,6 +129,48 @@ export function CustomerTable({ rows, canManage }: { rows: CustomerRow[]; canMan
       if (r.ok && r.tag) {
         router.refresh();
         then?.(r.tag);
+      }
+    });
+  };
+  const removeSelected = async () => {
+    const n = chosen.length;
+    if (!n) return;
+    const ok = await confirmAction({
+      title: isTamil ? `${n} வாடிக்கையாளரை நீக்கவா?` : `Delete ${n} customer${n === 1 ? "" : "s"}?`,
+      message: isTamil
+        ? "தேர்வு செய்யப்பட்ட வாடிக்கையாளர்கள் Archived Customers பகுதிக்கு மாற்றப்படுவர். அவர்களின் பழைய ஆர்டர்கள், செய்திகள் மற்றும் கட்டணப் பதிவுகள் பாதுகாக்கப்படும். தேவைப்பட்டால் மீண்டும் மீட்டெடுக்கலாம்."
+        : "Selected customers will be moved to Archived Customers. Their order history, messages and payment records remain preserved and can be restored anytime.",
+      confirmLabel: isTamil ? `நீக்கு (${n})` : `Delete (${n})`,
+      danger: true,
+    });
+    if (!ok) return;
+    start(async () => {
+      const r = await safeAction(() => deleteCustomers(chosen.map((c) => c.id)));
+      toastResult(r);
+      if (r.ok) {
+        setPicked(new Set());
+        router.refresh();
+      }
+    });
+  };
+  const restoreSelected = async () => {
+    const n = chosen.length;
+    if (!n) return;
+    const ok = await confirmAction({
+      title: isTamil ? `${n} வாடிக்கையாளரை மீட்டெடுக்கவா?` : `Restore ${n} customer${n === 1 ? "" : "s"}?`,
+      message: isTamil
+        ? "தேர்வு செய்யப்பட்ட வாடிக்கையாளர்கள் மீண்டும் செயலில் உள்ள பட்டியலுக்கு கொண்டுவரப்படுவர். Marketing consent நிலை மாறாமல் பாதுகாக்கப்படும்."
+        : "Selected customers will return to your active customer list. Existing marketing opt-out settings remain preserved.",
+      confirmLabel: isTamil ? `மீட்டெடு (${n})` : `Restore (${n})`,
+      danger: false,
+    });
+    if (!ok) return;
+    start(async () => {
+      const r = await safeAction(() => restoreCustomers(chosen.map((c) => c.id)));
+      toastResult(r);
+      if (r.ok) {
+        setPicked(new Set());
+        router.refresh();
       }
     });
   };
@@ -215,7 +258,7 @@ export function CustomerTable({ rows, canManage }: { rows: CustomerRow[]; canMan
               : `${chosen.length} customer${chosen.length === 1 ? "" : "s"} selected`}
           </b>
           <div className="tools" style={{ marginLeft: "auto" }}>
-            {canManage && (
+            {canManage && !archived && (
               <>
                 <input
                   ref={tagRef}
@@ -232,9 +275,21 @@ export function CustomerTable({ rows, canManage }: { rows: CustomerRow[]; canMan
                 </button>
               </>
             )}
+            {canManage && archived && (
+              <button type="button" className="btn sm ok" disabled={pending} onClick={restoreSelected}>
+                <RefreshCw aria-hidden className="size-3.5 shrink-0" />
+                {isTamil ? "மீட்டெடு" : "Restore"}
+              </button>
+            )}
             <button type="button" className="btn sm" onClick={() => csv(chosen)}>
               {isTamil ? "ஏற்றுமதி செய்" : "Export these"}
             </button>
+            {canManage && !archived && (
+              <button type="button" className="btn sm danger" disabled={pending} onClick={removeSelected}>
+                <Trash2 aria-hidden className="size-3.5 shrink-0" />
+                {isTamil ? "நீக்கு" : "Delete"}
+              </button>
+            )}
             <button type="button" className="btn sm ghost" onClick={() => setPicked(new Set())}>
               {isTamil ? "அழிக்க" : "Clear"}
             </button>

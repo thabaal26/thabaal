@@ -20,6 +20,7 @@ import { UniversalImportModal } from "./universal-import-modal";
 /** Archives (soft-deletes) a customer from their profile after confirmation, preserving orders, messages and payments. */
 export function DeleteCustomerButton({ id, name }: { id: string; name: string }) {
   const router = useRouter();
+  const { isTamil } = useLanguage();
   const [pending, start] = useTransition();
   return (
     <Button
@@ -27,9 +28,11 @@ export function DeleteCustomerButton({ id, name }: { id: string; name: string })
       loading={pending}
       onClick={async () => {
         const ok = await confirmAction({
-          title: "Delete Customer?",
-          message: "This customer will be moved to Archived Customers. Their existing order history, messages and payment records will be retained. You can restore this customer later.",
-          confirmLabel: "Archive Customer",
+          title: isTamil ? "வாடிக்கையாளரை நீக்கவா?" : "Delete Customer?",
+          message: isTamil
+            ? "இந்த வாடிக்கையாளர் Archived Customers பகுதிக்கு மாற்றப்படுவார். இவரது பழைய ஆர்டர்கள், செய்திகள் மற்றும் கட்டணப் பதிவுகள் பாதுகாக்கப்படும். தேவைப்பட்டால் மீண்டும் மீட்டெடுக்கலாம்."
+            : "This customer will be moved to Archived Customers. Their existing order history, messages and payment records will be retained. You can restore this customer later.",
+          confirmLabel: isTamil ? "நீக்கு" : "Delete Customer",
           danger: true,
         });
         if (!ok) return;
@@ -40,7 +43,7 @@ export function DeleteCustomerButton({ id, name }: { id: string; name: string })
         });
       }}
     >
-      <Trash2 aria-hidden className="size-4 shrink-0" /> Archive customer
+      <Trash2 aria-hidden className="size-4 shrink-0" /> {isTamil ? "வாடிக்கையாளரை நீக்கு" : "Delete customer"}
     </Button>
   );
 }

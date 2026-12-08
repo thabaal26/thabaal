@@ -7,7 +7,7 @@ import { asPerson, linkCustomers, LOYALTY_ORDER_SELECT, numbersNote, otherNumber
 import { defaultRegion, homeCityOf, regionsFor } from "@/lib/regions";
 import { cleanValues, readFields, readValues } from "@/lib/custom-fields";
 import { owned, requireManager, requireUser } from "@/lib/session";
-import { revokeTokensForImage } from "@/lib/media-token";
+import { revokeTokensForImages } from "@/lib/media-token";
 import type { ActionResult } from "./templates";
 
 const parseTags = (s: string) => [...new Set(s.split(/[,;|]/).map((t) => t.trim().toLowerCase()).filter(Boolean))];
@@ -365,28 +365,80 @@ export async function setOptOut(id: string, optedOut: boolean): Promise<ActionRe
   return { ok: true, message: optedOut ? "Customer won't receive campaigns." : "Customer will receive campaigns again." };
 }
 
-export async function deleteCustomer(id: string, reason?: string): Promise<ActionResult> {
+async function archiveCustomersForScope(ids: string[], reason?: string): Promise<{ count: number } | { denied: string }> {
   const s = await requireManager();
-  if ("denied" in s) return { ok: false, message: s.denied };
-  const existing = await db.customer.findFirst({ where: { id, ...owned(s) } });
-  if (!existing) return { ok: false, message: "Customer not found." };
+  if ("denied" in s) return { denied: s.denied };
+  const pick = [...new Set(ids.filter(Boolean))].slice(0, 5000);
+  if (!pick.length) return { count: 0 };
 
+  const found = await db.customer.findMany({
+    where: { id: { in: pick }, ...owned(s), deletedAt: null },
+    select: { id: true, clientId: true },
+  });
+  if (!found.length) return { count: 0 };
+
+  const actor = await requireUser();
+  const targetIds = found.map((c) => c.id);
+  const clientIds = [...new Set(found.map((c) => c.clientId))];
+
+  // Soft delete: preserve customer record and all historical relations (orders, messages, payments, loyalty).
+  const updated = await db.customer.updateMany({
+    where: { id: { in: targetIds }, ...owned(s), deletedAt: null },
+    data: {
+      deletedAt: new Date(),
+      deletedBy: actor.id || "manager",
+      deleteReason: reason || "User archived customer",
+    },
+  });
+
+  // F-02: Revoke media access tokens for archived customer profiles in one batch.
+  await revokeTokensForImages(
+    targetIds.map((id) => `cust:${id}`),
+    { clientId: clientIds.length === 1 ? clientIds[0] : null, reason: "Customer profile archived" },
+  );
+
+  return { count: updated.count };
+}
+
+async function restoreCustomersForScope(ids: string[]): Promise<{ count: number } | { denied: string }> {
+  const s = await requireManager();
+  if ("denied" in s) return { denied: s.denied };
+  const pick = [...new Set(ids.filter(Boolean))].slice(0, 5000);
+  if (!pick.length) return { count: 0 };
+
+  // Un-archive customer profile. Existing marketing consent (optedOut) is strictly preserved.
+  const updated = await db.customer.updateMany({
+    where: { id: { in: pick }, ...owned(s), deletedAt: { not: null } },
+    data: {
+      deletedAt: null,
+      deletedBy: null,
+      deleteReason: null,
+    },
+  });
+
+  return { count: updated.count };
+}
+
+function safeRevalidate(path: string) {
   try {
-    // Soft delete: preserve customer record and all historical relations (orders, messages, payments, loyalty)
-    await db.customer.update({
-      where: { id },
-      data: {
-        deletedAt: new Date(),
-        deletedBy: (s as any).userId ?? "manager",
-        deleteReason: reason || "User archived customer",
-      },
-    });
+    revalidatePath(path);
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : "";
+    if (process.env.NODE_ENV === "test" && /static generation store missing/i.test(msg)) return;
+    throw err;
+  }
+}
 
-    // F-02: Revoke media access tokens for customer documents upon archival
-    await revokeTokensForImage(`cust:${id}`, { clientId: existing.clientId, reason: "Customer profile archived" });
+export async function deleteCustomer(id: string, reason?: string): Promise<ActionResult> {
+  try {
+    const res = await archiveCustomersForScope([id], reason);
+    if ("denied" in res) return { ok: false, message: res.denied };
+    if (!res.count) return { ok: false, message: "Customer not found." };
 
-    revalidatePath("/dashboard/customers");
-    revalidatePath(`/dashboard/customers/${id}`);
+    safeRevalidate("/dashboard/customers");
+    safeRevalidate(`/dashboard/customers/${id}`);
+    safeRevalidate("/dashboard/replies");
+    safeRevalidate("/dashboard/campaigns");
     return { ok: true, message: "Customer moved to Archived Customers." };
   } catch (err: any) {
     if (err?.code === "P2003" || err?.message?.includes("foreign key constraint")) {
@@ -396,26 +448,49 @@ export async function deleteCustomer(id: string, reason?: string): Promise<Actio
   }
 }
 
+/** Soft-deletes the chosen customers into Archived Customers while preserving order/message history. */
+export async function deleteCustomers(ids: string[], reason?: string): Promise<ActionResult & { deletedCount?: number }> {
+  const res = await archiveCustomersForScope(ids, reason);
+  if ("denied" in res) return { ok: false, message: res.denied };
+  if (!res.count) return { ok: false, message: "No active customers found to delete." };
+
+  safeRevalidate("/dashboard/customers");
+  safeRevalidate("/dashboard/replies");
+  safeRevalidate("/dashboard/campaigns");
+  safeRevalidate("/dashboard");
+  return {
+    ok: true,
+    deletedCount: res.count,
+    message: `${res.count} customer${res.count === 1 ? "" : "s"} moved to Archived Customers.`,
+  };
+}
+
 /** Restores an archived (soft-deleted) customer profile to the active customer directory. */
 export async function restoreCustomer(id: string): Promise<ActionResult> {
-  const s = await requireManager();
-  if ("denied" in s) return { ok: false, message: s.denied };
-  const existing = await db.customer.findFirst({ where: { id, ...owned(s) } });
-  if (!existing) return { ok: false, message: "Customer not found." };
+  const res = await restoreCustomersForScope([id]);
+  if ("denied" in res) return { ok: false, message: res.denied };
+  if (!res.count) return { ok: false, message: "Customer not found." };
 
-  // Un-archive customer profile. Crucially, existing marketing consent (optedOut) is strictly preserved!
-  await db.customer.update({
-    where: { id },
-    data: {
-      deletedAt: null,
-      deletedBy: null,
-      deleteReason: null,
-    },
-  });
-  revalidatePath("/dashboard/customers");
-  revalidatePath(`/dashboard/customers/${id}`);
-  revalidatePath("/dashboard/replies");
+  safeRevalidate("/dashboard/customers");
+  safeRevalidate(`/dashboard/customers/${id}`);
+  safeRevalidate("/dashboard/replies");
   return { ok: true, message: "Customer restored to active directory. Marketing consent unchanged." };
+}
+
+/** Restores multiple archived customers back to the active directory while preserving optedOut status. */
+export async function restoreCustomers(ids: string[]): Promise<ActionResult & { restoredCount?: number }> {
+  const res = await restoreCustomersForScope(ids);
+  if ("denied" in res) return { ok: false, message: res.denied };
+  if (!res.count) return { ok: false, message: "No archived customers found to restore." };
+
+  safeRevalidate("/dashboard/customers");
+  safeRevalidate("/dashboard/replies");
+  safeRevalidate("/dashboard");
+  return {
+    ok: true,
+    restoredCount: res.count,
+    message: `${res.count} customer${res.count === 1 ? "" : "s"} restored to active directory. Marketing consent unchanged.`,
+  };
 }
 
 /** Awards bonus loyalty points (positive delta) or redeems loyalty points (negative delta) for a specific customer. */
