@@ -51,6 +51,7 @@ export function UniversalImportModal({
   const [error, setError] = useState<string | null>(null);
 
   // Upload Progress
+  const [isUploading, setIsUploading] = useState(false);
   const [uploadPercent, setUploadPercent] = useState(0);
   const [uploadStatus, setUploadStatus] = useState("");
 
@@ -92,15 +93,31 @@ export function UniversalImportModal({
 
   const [isPending, startTransition] = useTransition();
 
+  function mappingFromSheet(sheet: {
+    suggestedMapping?: Record<string, number>;
+    detectedColumns?: Record<string, number>;
+  } | null | undefined): Record<string, number> {
+    const detected = sheet?.suggestedMapping ?? sheet?.detectedColumns ?? {};
+    return {
+      phone: detected.phone ?? -1,
+      name: detected.name ?? -1,
+      location: detected.location ?? -1,
+      tags: detected.tags ?? -1,
+    };
+  }
+
   function resetState() {
     setStep("UPLOAD");
     setFile(null);
     setError(null);
+    setIsUploading(false);
     setUploadPercent(0);
     setUploadStatus("");
     setBatchId(null);
     setFileId(null);
     setSheets([]);
+    setSelectedSheetIndex(0);
+    setMapping({ phone: -1, name: -1, location: -1, tags: -1 });
     setMetrics({ total: 0, valid: 0, invalid: 0, ambiguous: 0 });
     setSamples({ valid: [], invalid: [], ambiguous: [] });
   }
@@ -115,8 +132,13 @@ export function UniversalImportModal({
 
   // --- STEP 1: Upload via 2 MB Chunks ---
   async function handleStartUpload() {
-    if (!file) return;
+    if (!file || isUploading) return;
+    if (file.size <= 0) {
+      setError(ta ? "தேர்ந்தெடுக்கப்பட்ட கோப்பு காலியாக உள்ளது." : "The selected file is empty.");
+      return;
+    }
     setError(null);
+    setIsUploading(true);
     setUploadPercent(0);
     setUploadStatus(ta ? "கோப்பு துவங்குகிறது..." : "Initializing upload session...");
 
@@ -148,7 +170,6 @@ export function UniversalImportModal({
       for (let i = 0; i < totalChunks; i++) {
         const offset = i * chunkSize;
         const slice = file.slice(offset, Math.min(offset + chunkSize, file.size));
-        const arrayBuf = await slice.arrayBuffer();
 
         setUploadStatus(
           ta
@@ -156,23 +177,23 @@ export function UniversalImportModal({
             : `Uploading chunk ${i + 1} of ${totalChunks}...`
         );
 
+        const formData = new FormData();
+        formData.append("batchId", currentBatchId);
+        formData.append("fileId", targetFile.id);
+        formData.append("chunkIndex", String(i));
+        formData.append("totalChunks", String(totalChunks));
+        // Always send the fixed chunk block size so the server computes chunkIndex * chunkSize cleanly on the final chunk.
+        formData.append("chunkSize", String(chunkSize));
+        formData.append("chunk", slice, file.name);
+
         const res = await fetch("/api/import/upload/chunk", {
           method: "POST",
-          headers: {
-            "x-import-batch-id": currentBatchId,
-            "x-import-file-id": targetFile.id,
-            "x-chunk-index": String(i),
-            "x-chunk-total": String(totalChunks),
-            "x-chunk-offset": String(offset),
-            "x-chunk-size": String(slice.size),
-            "content-type": "application/octet-stream",
-          },
-          body: arrayBuf,
+          body: formData,
         });
 
         if (!res.ok) {
-          const errData = await res.json().catch(() => ({ error: "Chunk upload failed" }));
-          throw new Error(errData.error || `Chunk ${i + 1} failed`);
+          const errData = await res.json().catch(() => ({ message: "Chunk upload failed" }));
+          throw new Error(errData.message || errData.error || `Chunk ${i + 1} failed`);
         }
 
         const pct = Math.round(((i + 1) / totalChunks) * 100);
@@ -186,21 +207,22 @@ export function UniversalImportModal({
         throw new Error(inspectRes.message || "Failed to inspect spreadsheet");
       }
 
-      setSheets(inspectRes.data.sheets);
-      if (inspectRes.data.sheets.length > 0) {
-        const firstSheet = inspectRes.data.sheets[0];
-        setMapping({
-          phone: firstSheet.detectedColumns.phone ?? -1,
-          name: firstSheet.detectedColumns.name ?? -1,
-          location: firstSheet.detectedColumns.location ?? -1,
-          tags: firstSheet.detectedColumns.tags ?? -1,
-        });
+      if (inspectRes.data.sheets.length === 0) {
+        throw new Error(ta ? "இந்தக் கோப்பில் வாசிக்கக்கூடிய தாள்கள் எதுவும் இல்லை." : "No readable worksheets were found in this file.");
       }
+
+      setSheets(inspectRes.data.sheets);
+      setSelectedSheetIndex(0);
+      setMapping(mappingFromSheet(inspectRes.data.sheets[0]));
 
       setStep("MAPPING");
     } catch (err: any) {
       console.error(err);
+      setUploadPercent(0);
+      setUploadStatus("");
       setError(err.message || "An unexpected error occurred during upload.");
+    } finally {
+      setIsUploading(false);
     }
   }
 
@@ -343,7 +365,10 @@ export function UniversalImportModal({
                 accept=".xlsx,.xls,.csv,.tsv,.ods,.xlsm,.zip,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
-                  if (f) setFile(f);
+                  if (f) {
+                    setFile(f);
+                    setError(null);
+                  }
                 }}
               />
             </label>
@@ -381,7 +406,7 @@ export function UniversalImportModal({
               />
             </Field>
 
-            {uploadPercent > 0 && (
+            {(isUploading || uploadPercent > 0) && (
               <div className="space-y-1.5 rounded-card border border-line bg-panel p-3">
                 <div className="flex justify-between text-xs font-medium">
                   <span className="text-muted">{uploadStatus}</span>
@@ -402,8 +427,8 @@ export function UniversalImportModal({
               </Button>
               <Button
                 type="button"
-                disabled={!file || !consent.trim() || uploadPercent > 0}
-                loading={uploadPercent > 0}
+                disabled={!file || !consent.trim() || isUploading}
+                loading={isUploading}
                 onClick={handleStartUpload}
               >
                 <ChevronRight aria-hidden className="size-4 shrink-0" />
@@ -426,18 +451,13 @@ export function UniversalImportModal({
                     setSelectedSheetIndex(idx);
                     const s = sheets[idx];
                     if (s) {
-                      setMapping({
-                        phone: s.detectedColumns.phone ?? -1,
-                        name: s.detectedColumns.name ?? -1,
-                        location: s.detectedColumns.location ?? -1,
-                        tags: s.detectedColumns.tags ?? -1,
-                      });
+                      setMapping(mappingFromSheet(s));
                     }
                   }}
                 >
                   {sheets.map((s, idx) => (
                     <option key={idx} value={idx}>
-                      {s.sheetName} ({s.totalRows?.toLocaleString()} rows)
+                      {s.name ?? s.sheetName ?? `Sheet ${idx + 1}`} ({((s.rowCountEstimate ?? s.totalRows ?? 0) as number).toLocaleString()} rows)
                     </option>
                   ))}
                 </select>

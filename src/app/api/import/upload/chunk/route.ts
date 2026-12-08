@@ -8,6 +8,10 @@ import { verifySameOrigin, rejectCrossSite } from "@/lib/csrf";
 
 export const dynamic = "force-dynamic";
 
+function chunkError(message: string, status: number) {
+  return NextResponse.json({ ok: false, error: message, message }, { status });
+}
+
 export async function POST(req: NextRequest) {
   try {
     const originCheck = verifySameOrigin(req);
@@ -15,20 +19,36 @@ export async function POST(req: NextRequest) {
 
     const s = await requireManager(true);
     if ("denied" in s) {
-      return NextResponse.json({ ok: false, message: s.denied }, { status: 403 });
+      return chunkError(s.denied, 403);
+    }
+
+    const contentType = req.headers.get("content-type") || "";
+    if (!contentType.includes("multipart/form-data") && !contentType.includes("application/x-www-form-urlencoded")) {
+      return chunkError("Unsupported upload encoding; expected multipart/form-data chunk upload.", 400);
     }
 
     const formData = await req.formData();
     const batchId = String(formData.get("batchId") || "");
     const fileId = String(formData.get("fileId") || "");
-    const chunkIndex = parseInt(String(formData.get("chunkIndex") || "0"), 10);
-    const totalChunks = parseInt(String(formData.get("totalChunks") || "1"), 10);
-    const chunkSize = parseInt(String(formData.get("chunkSize") || "2097152"), 10);
+    const chunkIndex = Number(formData.get("chunkIndex") ?? "0");
+    const totalChunks = Number(formData.get("totalChunks") ?? "1");
+    const chunkSize = Number(formData.get("chunkSize") ?? "2097152");
     const chunkChecksum = String(formData.get("chunkChecksum") || "");
-    const chunkFile = formData.get("chunk") as File | null;
+    const chunkFile = formData.get("chunk") as Blob | null;
 
-    if (!batchId || !fileId || !chunkFile) {
-      return NextResponse.json({ ok: false, message: "Missing batchId, fileId, or chunk data" }, { status: 400 });
+    if (!batchId || !fileId || !chunkFile || typeof chunkFile.arrayBuffer !== "function") {
+      return chunkError("Missing batchId, fileId, or chunk data", 400);
+    }
+    if (
+      !Number.isInteger(chunkIndex) ||
+      !Number.isInteger(totalChunks) ||
+      !Number.isInteger(chunkSize) ||
+      chunkIndex < 0 ||
+      totalChunks < 1 ||
+      chunkIndex >= totalChunks ||
+      chunkSize <= 0
+    ) {
+      return chunkError("Invalid chunk index or size metadata", 400);
     }
 
     // Tenant Isolation Assertion
@@ -37,32 +57,38 @@ export async function POST(req: NextRequest) {
       include: { files: true },
     });
     if (!batch) {
-      return NextResponse.json({ ok: false, message: "Import batch not found or unauthorized" }, { status: 404 });
+      return chunkError("Import batch not found or unauthorized", 404);
     }
     if (batch.status !== "UPLOADING") {
-      return NextResponse.json({ ok: false, message: `Batch is not in UPLOADING state (current: ${batch.status})` }, { status: 409 });
+      return chunkError(`Batch is not in UPLOADING state (current: ${batch.status})`, 409);
     }
 
     const fileRecord = batch.files.find((f) => f.id === fileId);
     if (!fileRecord) {
-      return NextResponse.json({ ok: false, message: "Import file not found in batch" }, { status: 404 });
+      return chunkError("Import file not found in batch", 404);
     }
 
     const chunkBuffer = Buffer.from(await chunkFile.arrayBuffer());
+    if (chunkBuffer.length === 0) {
+      return chunkError(`Chunk ${chunkIndex + 1} is empty`, 400);
+    }
 
     // Validate chunk checksum
     if (chunkChecksum) {
       const actualChecksum = crypto.createHash("sha256").update(chunkBuffer).digest("hex");
       if (actualChecksum.toLowerCase() !== chunkChecksum.toLowerCase()) {
-        return NextResponse.json({ ok: false, message: `Chunk ${chunkIndex} checksum mismatch` }, { status: 400 });
+        return chunkError(`Chunk ${chunkIndex + 1} checksum mismatch`, 400);
       }
     }
 
     // Write chunk to specific byte offset on disk
     const targetPath = getSpoolFilePath(s.clientId, batch.id, fileRecord.id);
     const offset = chunkIndex * chunkSize;
+    if (offset < 0 || offset + chunkBuffer.length > fileRecord.fileSize) {
+      return chunkError(`Chunk ${chunkIndex + 1} exceeds declared file size (${fileRecord.fileSize} bytes)`, 400);
+    }
 
-    const fd = fs.openSync(targetPath, fs.existsSync(targetPath) ? "r+" : "w+");
+    const fd = fs.openSync(targetPath, chunkIndex === 0 || !fs.existsSync(targetPath) ? "w+" : "r+");
     try {
       fs.writeSync(fd, chunkBuffer, 0, chunkBuffer.length, offset);
     } finally {
@@ -107,6 +133,6 @@ export async function POST(req: NextRequest) {
     });
   } catch (error: any) {
     console.error("Chunk upload error:", error);
-    return NextResponse.json({ ok: false, message: error.message || "Failed to process upload chunk" }, { status: 500 });
+    return chunkError(error.message || "Failed to process upload chunk", 500);
   }
 }

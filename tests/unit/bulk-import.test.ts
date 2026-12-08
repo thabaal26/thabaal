@@ -1,13 +1,23 @@
 // Tests the Universal Bulk Customer Import Engine
 // Verifies format normalization, bilingual Tamil/English header matching, tenant isolation, and conflict safety.
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import os from "node:os";
+import React from "react";
+if (!React.createContext) {
+  (React as unknown as { createContext: () => { Provider: () => null; Consumer: () => null } }).createContext = () => ({
+    Provider: () => null,
+    Consumer: () => null,
+  });
+}
+import { NextRequest } from "next/server";
 import { after, before, describe, test } from "node:test";
 import Excel from "exceljs";
 import { db } from "../../src/lib/db";
-import { matchHeaderToField, cleanRawCellValue, commitImportBatch, stageImportFile } from "../../src/lib/import-engine";
+import { matchHeaderToField, cleanRawCellValue, commitImportBatch, inspectFileStructure, stageImportFile } from "../../src/lib/import-engine";
+import { getSpoolFilePath, purgeBatchDir } from "../../src/lib/import-storage";
 
 let tenantA: { id: string };
 let tenantB: { id: string };
@@ -509,6 +519,228 @@ describe("Universal Bulk Import: Tenant Isolation & Field Conflict Safety", () =
       if (fs.existsSync(tmpXlsxPath)) fs.unlinkSync(tmpXlsxPath);
       await db.importStagingRecord.deleteMany({ where: { batchId: batch.id } }).catch(() => {});
       await db.importBatch.deleteMany({ where: { id: batch.id } }).catch(() => {});
+    }
+  });
+});
+
+describe("Universal Bulk Import: Chunk Upload Route & Single-Column Phone Excel E2E", () => {
+  test("uploads 10-row Phone-only XLSX via FormData chunk, inspects, stages, and commits 10 customers", async () => {
+    const { createSession, setTestSessionToken } = await import("../../src/lib/session");
+    const { POST: uploadChunk } = await import("../../src/app/api/import/upload/chunk/route");
+
+    const manager = await db.user.create({
+      data: {
+        email: `import_mgr_${Date.now()}@test.local`,
+        name: "Import Test Manager",
+        passwordHash: "hash",
+        role: "CLIENT",
+        access: "MANAGER",
+        clientId: tenantA.id,
+      },
+    });
+    const token = await createSession(manager.id);
+    setTestSessionToken(token);
+
+    const wb = new Excel.Workbook();
+    const ws = wb.addWorksheet("Test");
+    ws.columns = [{ header: "Phone", key: "phone", width: 18 }];
+    for (let i = 1; i <= 10; i++) {
+      ws.addRow({ phone: `99999000${String(i).padStart(2, "0")}` });
+    }
+    const xlsxBuf = Buffer.from(await wb.xlsx.writeBuffer());
+    const expectedSha = crypto.createHash("sha256").update(xlsxBuf).digest("hex");
+
+    const batch = await db.importBatch.create({
+      data: {
+        clientId: tenantA.id,
+        userId: manager.id,
+        idempotencyKey: `e2e_10_${Date.now()}`,
+        optInSource: "Bought from our store / gave phone number at checkout",
+        defaultTags: ["test"],
+        totalFiles: 1,
+        status: "UPLOADING",
+        files: {
+          create: {
+            clientId: tenantA.id,
+            originalFileName: "test-customers-10.xlsx",
+            safeStoredFileName: "test-customers-10.xlsx",
+            fileFormat: "XLSX",
+            fileSize: xlsxBuf.length,
+            checksum: "",
+            storagePath: "",
+            status: "PENDING",
+          },
+        },
+      },
+      include: { files: true },
+    });
+
+    try {
+      const targetFile = batch.files[0];
+
+      // 1. Reject wrong encoding cleanly with 400 + error & message
+      const badReq = new NextRequest("http://localhost/api/import/upload/chunk", {
+        method: "POST",
+        headers: { origin: "http://localhost", "content-type": "application/octet-stream" },
+        body: xlsxBuf,
+      });
+      const badRes = await uploadChunk(badReq);
+      assert.equal(badRes.status, 400);
+      const badJson = await badRes.json();
+      assert.ok(badJson.error && badJson.message, "Error response must provide both error and message");
+
+      // 2. Upload single FormData chunk exactly as UniversalImportModal does
+      const fd = new FormData();
+      fd.append("batchId", batch.id);
+      fd.append("fileId", targetFile.id);
+      fd.append("chunkIndex", "0");
+      fd.append("totalChunks", "1");
+      fd.append("chunkSize", String(2 * 1024 * 1024));
+      fd.append("chunk", new File([xlsxBuf], "test-customers-10.xlsx", { type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" }));
+
+      const okReq = new NextRequest("http://localhost/api/import/upload/chunk", {
+        method: "POST",
+        headers: { origin: "http://localhost" },
+        body: fd,
+      });
+      const okRes = await uploadChunk(okReq);
+      assert.equal(okRes.status, 200);
+      const okJson = await okRes.json();
+      assert.equal(okJson.ok, true);
+      assert.equal(okJson.fileComplete, true);
+      assert.equal(okJson.batchComplete, true);
+
+      const updatedFile = await db.importFile.findUnique({ where: { id: targetFile.id } });
+      assert.equal(updatedFile?.status, "UPLOADED");
+      assert.equal(updatedFile?.checksum, expectedSha);
+
+      // 3. Inspect worksheet -> verify suggestedMapping matches UniversalImportModal contract
+      const spoolPath = getSpoolFilePath(tenantA.id, batch.id, targetFile.id);
+      const sheets = await inspectFileStructure(spoolPath, "XLSX");
+      assert.equal(sheets.length, 1);
+      assert.equal(sheets[0].name, "Test");
+      assert.equal(sheets[0].rowCountEstimate, 10);
+      assert.equal(sheets[0].suggestedMapping.phone, 0);
+
+      // 4. Stage + commit -> verify all 10 customers land in DB
+      const stageRes = await stageImportFile(
+        batch.id,
+        targetFile.id,
+        tenantA.id,
+        spoolPath,
+        "XLSX",
+        sheets[0].headerRowIndex,
+        { phone: sheets[0].suggestedMapping.phone, name: -1, location: -1, tags: -1 },
+        ["test"],
+        sheets[0].name
+      );
+      assert.equal(stageRes.total, 10);
+      assert.equal(stageRes.valid, 10);
+      assert.equal(stageRes.invalid, 0);
+
+      const commitRes = await commitImportBatch(batch.id, tenantA.id);
+      assert.equal(commitRes.committedNew, 10);
+
+      const expectedPhones = Array.from({ length: 10 }, (_, idx) => `9199999000${String(idx + 1).padStart(2, "0")}`);
+      const stored = await db.customer.findMany({
+        where: { clientId: tenantA.id, phone: { in: expectedPhones }, deletedAt: null },
+      });
+      assert.equal(stored.length, 10);
+      assert.ok(stored.every((c) => c.name === "Customer" && c.tags.includes("test")));
+    } finally {
+      setTestSessionToken(null);
+      purgeBatchDir(tenantA.id, batch.id);
+      await db.importStagingRecord.deleteMany({ where: { batchId: batch.id } }).catch(() => {});
+      await db.importBatch.deleteMany({ where: { id: batch.id } }).catch(() => {});
+      await db.customer.deleteMany({ where: { clientId: tenantA.id, phone: { startsWith: "9199999000" } } }).catch(() => {});
+      await db.user.deleteMany({ where: { id: manager.id } }).catch(() => {});
+    }
+  });
+
+  test("assembles multi-chunk FormData upload with smaller trailing chunk cleanly", async () => {
+    const { createSession, setTestSessionToken } = await import("../../src/lib/session");
+    const { POST: uploadChunk } = await import("../../src/app/api/import/upload/chunk/route");
+
+    const manager = await db.user.create({
+      data: {
+        email: `import_multi_${Date.now()}@test.local`,
+        name: "Multi Chunk Manager",
+        passwordHash: "hash",
+        role: "CLIENT",
+        access: "MANAGER",
+        clientId: tenantA.id,
+      },
+    });
+    setTestSessionToken(await createSession(manager.id));
+
+    const chunkSize = 2048;
+    const payload = Buffer.from(
+      "Phone,Name\n" + Array.from({ length: 160 }, (_, i) => `98888${String(i).padStart(5, "0")},User ${i}`).join("\n"),
+      "utf8"
+    );
+    assert.ok(payload.length > chunkSize, "Payload must span multiple chunks");
+    const expectedSha = crypto.createHash("sha256").update(payload).digest("hex");
+
+    const batch = await db.importBatch.create({
+      data: {
+        clientId: tenantA.id,
+        userId: manager.id,
+        idempotencyKey: `multi_chunk_${Date.now()}`,
+        optInSource: "Store POS",
+        totalFiles: 1,
+        status: "UPLOADING",
+        files: {
+          create: {
+            clientId: tenantA.id,
+            originalFileName: "multi.csv",
+            safeStoredFileName: "multi.csv",
+            fileFormat: "CSV",
+            fileSize: payload.length,
+            checksum: "",
+            storagePath: "",
+            status: "PENDING",
+          },
+        },
+      },
+      include: { files: true },
+    });
+
+    try {
+      const targetFile = batch.files[0];
+      const totalChunks = Math.ceil(payload.length / chunkSize);
+      assert.ok(totalChunks >= 2);
+
+      for (let i = 0; i < totalChunks; i++) {
+        const start = i * chunkSize;
+        const slice = payload.subarray(start, Math.min(start + chunkSize, payload.length));
+        const fd = new FormData();
+        fd.append("batchId", batch.id);
+        fd.append("fileId", targetFile.id);
+        fd.append("chunkIndex", String(i));
+        fd.append("totalChunks", String(totalChunks));
+        fd.append("chunkSize", String(chunkSize));
+        fd.append("chunk", new File([slice], "multi.csv", { type: "text/csv" }));
+
+        const res = await uploadChunk(
+          new NextRequest("http://localhost/api/import/upload/chunk", {
+            method: "POST",
+            headers: { origin: "http://localhost" },
+            body: fd,
+          })
+        );
+        assert.equal(res.status, 200);
+        const body = await res.json();
+        assert.equal(body.fileComplete, i === totalChunks - 1);
+      }
+
+      const fileRec = await db.importFile.findUnique({ where: { id: targetFile.id } });
+      assert.equal(fileRec?.status, "UPLOADED");
+      assert.equal(fileRec?.checksum, expectedSha);
+    } finally {
+      setTestSessionToken(null);
+      purgeBatchDir(tenantA.id, batch.id);
+      await db.importBatch.deleteMany({ where: { id: batch.id } }).catch(() => {});
+      await db.user.deleteMany({ where: { id: manager.id } }).catch(() => {});
     }
   });
 });
