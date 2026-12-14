@@ -2,6 +2,8 @@
 
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import Image from "next/image";
+import Link from "next/link";
+import { LEGAL_NAV_LINKS } from "@/lib/legal-links";
 
 type Lang = "en" | "ta";
 
@@ -636,9 +638,18 @@ export function HeritageFooter({ lang }: HeritageFooterProps) {
       <div className="footer-bottom-bar">
         <div className="landing-container footer-bottom-inner flex flex-wrap items-center justify-between gap-2">
           <span className="footer-copyright">
-            © 2026 Thabaal. {ta ? "வளரும் வணிகங்களுக்காக உருவாக்கப்பட்டது." : "Built for growing businesses."}
+            © 2026 CUPNSAUCER LLP · Thabaal. {ta ? "வளரும் வணிகங்களுக்காக உருவாக்கப்பட்டது." : "Built for growing businesses."}
           </span>
-          <div className="flex items-center gap-4">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5">
+            {LEGAL_NAV_LINKS.map((item) => (
+              <Link
+                key={item.href}
+                href={item.href}
+                className="text-xs text-slate-300 hover:text-white transition underline underline-offset-2"
+              >
+                {ta ? item.labelTa : item.label}
+              </Link>
+            ))}
             <a
               href="/?reset_consent=1"
               className="text-xs text-amber-300/80 hover:text-amber-200 transition underline underline-offset-2"

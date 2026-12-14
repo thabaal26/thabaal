@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { LEGAL_NAV_LINKS } from "@/lib/legal-links";
 import { ScrollReveal } from "@/components/motion";
 
 /*
@@ -214,16 +215,15 @@ export default function TermsPage() {
       </main>
 
       <footer className="border-t border-line bg-panel">
-        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-2 px-4 py-4 text-xs text-muted sm:px-6">
+        <div className="mx-auto flex max-w-3xl flex-wrap items-center justify-between gap-3 px-4 py-4 text-xs text-muted sm:px-6">
           <span>© {new Date().getFullYear()} Thabaal · A message with momentum</span>
-          <span className="flex gap-4">
-            <Link href="/privacy" className="inline-flex min-h-10 items-center sm:min-h-0 hover:text-ink">
-              Privacy
-            </Link>
-            <Link href="/login" className="inline-flex min-h-10 items-center sm:min-h-0 hover:text-ink">
-              thabaal.in
-            </Link>
-          </span>
+          <nav aria-label="Legal pages" className="flex flex-wrap gap-x-4 gap-y-2">
+            {LEGAL_NAV_LINKS.map((item) => (
+              <Link key={item.href} href={item.href} className="inline-flex min-h-10 items-center sm:min-h-0 hover:text-ink">
+                {item.label}
+              </Link>
+            ))}
+          </nav>
         </div>
       </footer>
     </div>

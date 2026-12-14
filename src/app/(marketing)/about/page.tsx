@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import type { ReactNode } from "react";
+import { LEGAL_NAV_LINKS } from "@/lib/legal-links";
 import { ScrollReveal, SectionReveal, StaggerGroup, StaggerItem } from "@/components/motion";
 
 /*
@@ -177,17 +178,16 @@ export default function AboutPage() {
       <footer className="border-t border-line bg-panel">
         <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-2 px-4 py-4 text-xs text-muted sm:px-6">
           <span>© {new Date().getFullYear()} Thabaal · A message with momentum</span>
-          <span className="flex gap-4">
-            <Link href="/privacy" className="hover:text-ink">
-              Privacy Policy
-            </Link>
-            <Link href="/terms" className="hover:text-ink">
-              Terms of Service
-            </Link>
+          <nav aria-label="Legal and support pages" className="flex flex-wrap gap-4">
+            {LEGAL_NAV_LINKS.map((item) => (
+              <Link key={item.href} href={item.href} className="hover:text-ink">
+                {item.label}
+              </Link>
+            ))}
             <Link href="/login" className="hover:text-ink">
               Sign in
             </Link>
-          </span>
+          </nav>
         </div>
         <p className="mx-auto max-w-5xl px-4 pb-4 text-xs text-muted sm:px-6">
           WhatsApp and Meta are trademarks of Meta Platforms, Inc. Google is a trademark of Google LLC. Thabaal is not affiliated with or endorsed by Meta or Google.
