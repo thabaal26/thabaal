@@ -54,11 +54,15 @@ export function Sheet({
     const opener = document.activeElement as HTMLElement | null;
     stack.push(id);
 
-    // Body scroll lock, shared by nested sheets.
-    const body = document.body;
+    // Lock scroll on <html> rather than <body> so position:sticky sidebars/headers keep their viewport position
+    // when dialogs open on a scrolled page (globals.css uses overflow-x: clip on html).
+    const root = document.documentElement;
     if (stack.length === 1) {
-      body.dataset.prevOverflow = body.style.overflow;
-      body.style.overflow = "hidden";
+      root.dataset.prevOverflow = root.style.overflow;
+      root.dataset.prevPaddingRight = root.style.paddingRight;
+      const scrollbarGap = Math.max(0, window.innerWidth - root.clientWidth);
+      root.style.overflow = "hidden";
+      if (scrollbarGap > 0) root.style.paddingRight = `${scrollbarGap}px`;
     }
 
     const onKey = (e: KeyboardEvent) => {
@@ -91,7 +95,10 @@ export function Sheet({
     return () => {
       stack.splice(stack.indexOf(id), 1);
       window.removeEventListener("keydown", onKey);
-      if (stack.length === 0) body.style.overflow = body.dataset.prevOverflow ?? "";
+      if (stack.length === 0) {
+        root.style.overflow = root.dataset.prevOverflow ?? "";
+        root.style.paddingRight = root.dataset.prevPaddingRight ?? "";
+      }
       if (opener && document.contains(opener)) opener.focus({ preventScroll: true });
     };
   }, [open, id, close]);

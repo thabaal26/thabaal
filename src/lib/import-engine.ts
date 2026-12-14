@@ -2,6 +2,7 @@ import "server-only";
 import fs from "node:fs";
 import { parse } from "csv-parse";
 import Excel from "exceljs";
+import { fieldKey, MAX_FIELDS, readFields, type CustomField } from "./custom-fields";
 import { db } from "./db";
 import { normalizePhone, readPhones } from "./phone";
 import { getSpoolFilePath } from "./import-storage";
@@ -253,6 +254,8 @@ function suggestColumnMapping(headers: string[]): Record<TargetField, number> {
 export const MAX_IMPORT_FILE_SIZE = 50 * 1024 * 1024; // 50 MB
 export const MAX_IMPORT_ROWS = 50_000; // 50,000 rows
 
+export type CustomColumnMapping = { colIndex: number; key: string; label: string };
+
 export async function stageImportFile(
   batchId: string,
   fileId: string,
@@ -262,7 +265,8 @@ export async function stageImportFile(
   headerRowIndex: number,
   mapping: Record<string, number>,
   defaultTags: string[] = [],
-  selectedSheet?: string | null
+  selectedSheet?: string | null,
+  customColumns: CustomColumnMapping[] = []
 ): Promise<{ total: number; valid: number; invalid: number; ambiguous: number }> {
   if (fs.existsSync(filePath)) {
     const fileStat = fs.statSync(filePath);
@@ -277,6 +281,18 @@ export async function stageImportFile(
   const regionIdx = mapping.region ?? -1;
   const tagIdx = mapping.tags ?? -1;
   const purchasesIdx = mapping.purchases ?? -1;
+
+  const cleanCustomCols: CustomColumnMapping[] = [];
+  const seenCustomKeys = new Set<string>();
+  for (const col of customColumns) {
+    if (!col || typeof col.colIndex !== "number" || col.colIndex < 0) continue;
+    const key = fieldKey(col.key || col.label || "");
+    const label = (col.label || "").trim().slice(0, 40);
+    if (!key || !label || seenCustomKeys.has(key)) continue;
+    seenCustomKeys.add(key);
+    cleanCustomCols.push({ colIndex: col.colIndex, key, label });
+    if (cleanCustomCols.length >= MAX_FIELDS) break;
+  }
 
   if (phoneIdx < 0) throw new Error("A phone column mapping is required.");
 
@@ -307,7 +323,8 @@ export async function stageImportFile(
     lIdx: number = locationIdx,
     rIdx: number = regionIdx,
     tIdx: number = tagIdx,
-    purIdx: number = purchasesIdx
+    purIdx: number = purchasesIdx,
+    activeCustomCols: CustomColumnMapping[] = cleanCustomCols
   ) => {
     sourceRowNumber++;
     // Skip header and above
@@ -362,13 +379,30 @@ export async function stageImportFile(
 
     const rowTags = [...new Set([...(rawTags ? rawTags.split(/[,;|]/).map((t) => t.trim()).filter(Boolean) : []), ...defaultTags])];
 
+    let rowExtra: Record<string, string> | undefined;
+    if (activeCustomCols.length > 0) {
+      const built: Record<string, string> = {};
+      for (const col of activeCustomCols) {
+        const val = (cells[col.colIndex] ?? "").trim().slice(0, 200);
+        if (val) built[col.key] = val;
+      }
+      if (Object.keys(built).length > 0) rowExtra = built;
+    }
+
     chunk.push({
       batchId,
       fileId,
       clientId,
       sourceRowNumber,
       sourceIdentity: `${fileId}:${currentSheetName}:${sourceRowNumber}`,
-      rawRowData: { name: rawName, phone: rawPhone, location: rawLocation, tags: rawTags, purchases: rawPurchases },
+      rawRowData: {
+        name: rawName,
+        phone: rawPhone,
+        location: rawLocation,
+        tags: rawTags,
+        purchases: rawPurchases,
+        ...(rowExtra ? { extra: rowExtra } : {}),
+      },
       normalizedData: { name: rawName || "Customer", phone: normalizedPhone, location: rawLocation || null },
       normalizedPhone,
       candidatePhones,
@@ -376,6 +410,7 @@ export async function stageImportFile(
       location: rawLocation || null,
       region: rawRegion || null,
       tags: rowTags,
+      ...(rowExtra ? { extra: rowExtra } : {}),
       classification,
       validationErrors,
       reviewStatus: classification === "AMBIGUOUS_MULTI_PHONE" ? "PENDING" : "APPROVED",
@@ -427,6 +462,7 @@ export async function stageImportFile(
       let activeTagIdx = tagIdx;
       let activePurchasesIdx = purchasesIdx;
       let activeHeaderRowIndex = headerRowIndex;
+      let activeSheetCustomCols = cleanCustomCols;
 
       if (targetSheets.length > 1) {
         // Collect first 25 rows to inspect this specific sheet's headers
@@ -456,6 +492,12 @@ export async function stageImportFile(
             activeTagIdx = sheetAutoMapping.tags ?? -1;
             activePurchasesIdx = sheetAutoMapping.purchases ?? -1;
             activeHeaderRowIndex = sheetHeaderRow;
+            activeSheetCustomCols = cleanCustomCols
+              .map((cc) => {
+                const idx = sheetHeaders.findIndex((h) => normalizeHeader(h) === normalizeHeader(cc.label));
+                return idx >= 0 ? { ...cc, colIndex: idx } : null;
+              })
+              .filter((x): x is CustomColumnMapping => Boolean(x));
           } else {
             throw new Error(`Worksheet "${sheet.name}" has an incompatible column layout with no valid phone column detected. Please import "${sheet.name}" individually with its own column mapping.`);
           }
@@ -476,7 +518,8 @@ export async function stageImportFile(
           activeLocationIdx,
           activeRegionIdx,
           activeTagIdx,
-          activePurchasesIdx
+          activePurchasesIdx,
+          activeSheetCustomCols
         );
       }
     }
@@ -524,6 +567,7 @@ export async function stageImportFile(
 export async function commitImportBatch(batchId: string, clientId: string): Promise<{ committedNew: number; committedUpdated: number }> {
   const batch = await db.importBatch.findFirst({
     where: { id: batchId, clientId },
+    include: { files: { select: { columnMapping: true } } },
   });
   if (!batch) throw new Error("Batch not found or unauthorized");
 
@@ -532,10 +576,10 @@ export async function commitImportBatch(batchId: string, clientId: string): Prom
     data: { status: "COMMITTING" },
   });
 
-  // Step 1: Bulk Insert Fresh Customers
+  // Step 1: Bulk Insert Fresh Customers (including region, purchases & imported custom extra columns)
   const insertResult = await db.$executeRaw`
     INSERT INTO "Customer" (
-      "id", "clientId", "name", "phone", "location", "region", "tags", "optInSource", "optInAt", "createdAt", "updatedAt"
+      "id", "clientId", "name", "phone", "location", "region", "purchases", "tags", "extra", "optInSource", "optInAt", "createdAt", "updatedAt"
     )
     SELECT 
       gen_random_uuid(),
@@ -544,7 +588,9 @@ export async function commitImportBatch(batchId: string, clientId: string): Prom
       s."normalizedPhone",
       s."location",
       s."region",
+      NULLIF(BTRIM(COALESCE(s."rawRowData"->>'purchases', '')), ''),
       s."tags",
+      s."extra",
       b."optInSource",
       NOW(),
       NOW(),
@@ -558,7 +604,7 @@ export async function commitImportBatch(batchId: string, clientId: string): Prom
     ON CONFLICT ("clientId", "phone") DO NOTHING
   `;
 
-  // Step 2: Set-Based Update for Existing Customers (Safe Tag Union, IMMUTABLE opt-out / consent)
+  // Step 2: Set-Based Update for Existing Customers (Safe Tag Union, JSONB extra merge, IMMUTABLE opt-out / consent)
   const updateResult = await db.$executeRaw`
     UPDATE "Customer" c
     SET 
@@ -566,6 +612,12 @@ export async function commitImportBatch(batchId: string, clientId: string): Prom
       "location" = CASE 
         WHEN ${batch.overwriteAreas} THEN COALESCE(s."location", c."location")
         ELSE COALESCE(c."location", s."location")
+      END,
+      "region" = COALESCE(NULLIF(BTRIM(COALESCE(s."region", '')), ''), c."region"),
+      "purchases" = COALESCE(NULLIF(BTRIM(COALESCE(s."rawRowData"->>'purchases', '')), ''), c."purchases"),
+      "extra" = CASE
+        WHEN s."extra" IS NOT NULL THEN COALESCE(c."extra", '{}'::jsonb) || s."extra"
+        ELSE c."extra"
       END,
       "name" = CASE
         WHEN ${batch.overwriteNames} AND s."name" IS NOT NULL AND s."name" != '' AND s."name" != 'Customer' THEN s."name"
@@ -581,6 +633,32 @@ export async function commitImportBatch(batchId: string, clientId: string): Prom
       AND c."clientId" = ${clientId}
       AND c."phone" = s."normalizedPhone"
   `;
+
+  // Register any newly imported extra Excel columns on Client.customFields so they show cleanly on Customer Profiles & Templates.
+  const customColsToRegister: CustomColumnMapping[] = [];
+  for (const f of batch.files) {
+    const cm = f.columnMapping as { customColumns?: CustomColumnMapping[] } | null;
+    if (Array.isArray(cm?.customColumns)) customColsToRegister.push(...cm.customColumns);
+  }
+  if (customColsToRegister.length > 0) {
+    const clientRow = await db.client.findUnique({ where: { id: clientId }, select: { customFields: true } });
+    const existingFields = readFields(clientRow?.customFields);
+    const merged: CustomField[] = [...existingFields];
+    const haveCustomerKeys = new Set(existingFields.filter((f) => f.on === "customer").map((f) => f.key));
+    let added = false;
+    for (const col of customColsToRegister) {
+      const k = fieldKey(col.key || col.label);
+      const lbl = (col.label || "").trim().slice(0, 40);
+      if (!k || !lbl || haveCustomerKeys.has(k)) continue;
+      if (merged.filter((f) => f.on === "customer").length >= MAX_FIELDS) break;
+      haveCustomerKeys.add(k);
+      merged.push({ key: k, label: lbl, type: "text", on: "customer" });
+      added = true;
+    }
+    if (added) {
+      await db.client.update({ where: { id: clientId }, data: { customFields: merged } });
+    }
+  }
 
   const committedNew = Number(insertResult);
   const committedUpdated = Number(updateResult);

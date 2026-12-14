@@ -712,7 +712,9 @@ export function ReplyInbox({
             name: selected.customer.name,
             phone: selected.customer.phone,
             location: profile?.location ?? null,
+            region: profile?.region ?? null,
             purchases: selected.customer.purchases ?? null,
+            extra: profile?.extra,
           }}
           templates={templates}
           numbers={numbers}

@@ -20,5 +20,6 @@ export async function saveCustomFields(fields: CustomField[]): Promise<ActionRes
   await db.client.update({ where: { id: s.clientId }, data: { customFields: clean } });
   revalidatePath("/dashboard/customers", "layout");
   revalidatePath("/dashboard/orders");
+  revalidatePath("/dashboard/templates");
   return { ok: true, message: "Fields saved." };
 }

@@ -13,8 +13,10 @@ export async function previewCustomer(clientId: string | null | undefined): Prom
     .findFirst({
       where: { clientId, optedOut: false, unreachable: false },
       orderBy: { updatedAt: "desc" },
-      select: { name: true, phone: true, location: true, purchases: true },
+      select: { name: true, phone: true, location: true, region: true, purchases: true, extra: true },
     })
     .catch(() => null);
-  return c?.name ? { name: c.name, phone: c.phone, location: c.location, purchases: c.purchases } : SAMPLE_CUSTOMER;
+  return c?.name
+    ? { name: c.name, phone: c.phone, location: c.location, region: c.region, purchases: c.purchases, extra: c.extra }
+    : SAMPLE_CUSTOMER;
 }

@@ -20,7 +20,9 @@ export type TemplateButton = {
 };
 
 export type VarSource = {
-  source: "name" | "first_name" | "phone" | "location" | "purchases" | "static";
+  source: "name" | "first_name" | "phone" | "location" | "region" | "purchases" | "custom" | "static";
+  /** Field key inside Customer.extra when source === "custom". */
+  key?: string;
   value?: string;
 };
 export type VarMap = Record<string, VarSource>;
@@ -46,8 +48,23 @@ export type CustomerLike = {
   name: string;
   phone: string;
   location?: string | null;
+  region?: string | null;
   purchases?: string | null;
+  extra?: unknown;
 };
+
+export type PersonalisationOption = {
+  value: string;
+  label: string;
+  hint?: string;
+};
+
+export const DEFAULT_PERSONALISATION_OPTIONS: PersonalisationOption[] = [
+  { value: "name", label: "Customer full name" },
+  { value: "first_name", label: "Customer first name" },
+  { value: "phone", label: "Customer phone" },
+  { value: "static", label: "Fixed text" },
+];
 
 export const LANGUAGES = [
   { code: "en", label: "English" },
@@ -82,16 +99,54 @@ export function placeholders(text: string) {
   return [...new Set([...text.matchAll(/\{\{\s*(\d+)\s*\}\}/g)].map((m) => Number(m[1])))].sort((a, b) => a - b);
 }
 
+function formatCustomVarValue(raw: unknown): string {
+  if (raw === null || raw === undefined) return "";
+  const s = String(raw).trim();
+  if (!s) return "";
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const d = new Date(`${s}T00:00:00`);
+    if (!Number.isNaN(d.getTime())) {
+      return d.toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
+    }
+  }
+  return s;
+}
+
+/** Encodes a VarSource cleanly for single-value Picker UI controls (`custom:<key>`). */
+export function encodeVarSource(v: VarSource | undefined): string {
+  if (!v) return "name";
+  if (v.source === "custom" && v.key) return `custom:${v.key}`;
+  return v.source;
+}
+
+/** Decodes a Picker UI option value back into structured VarSource without losing previous fallback text. */
+export function decodeVarSource(raw: string, prev?: VarSource): VarSource {
+  if (raw.startsWith("custom:")) {
+    const key = raw.slice("custom:".length).trim();
+    return { source: "custom", key, ...(prev?.value ? { value: prev.value } : {}) };
+  }
+  const source = (raw as VarSource["source"]) || "name";
+  if (source === "static") return { source: "static", value: prev?.value ?? "" };
+  return { source };
+}
+
 export function resolveVar(v: VarSource | undefined, c: CustomerLike) {
   switch (v?.source) {
     case "first_name":
       return c.name.trim().split(/\s+/)[0] || "there";
     case "phone":
-      return `+${c.phone}`;
+      return c.phone ? (c.phone.startsWith("+") ? c.phone : `+${c.phone}`) : "";
     case "location":
       return c.location?.trim() || v.value?.trim() || "your area";
+    case "region":
+      return c.region?.trim() || v.value?.trim() || "your region";
     case "purchases":
-      return c.purchases?.trim() || v.value?.trim() || "Cold-pressed oil";
+      return c.purchases?.trim() || v.value?.trim() || "your order";
+    case "custom": {
+      const extraObj = c.extra && typeof c.extra === "object" && !Array.isArray(c.extra) ? (c.extra as Record<string, unknown>) : null;
+      const val = v.key && extraObj ? formatCustomVarValue(extraObj[v.key]) : "";
+      return val || v.value?.trim() || "—";
+    }
     case "static":
       return v.value?.trim() || "—";
     default:

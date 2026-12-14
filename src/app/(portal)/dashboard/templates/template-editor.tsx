@@ -14,30 +14,25 @@ import { PhoneFrame, WhatsAppBubble } from "@/components/whatsapp-preview";
 import { cn } from "@/lib/cn";
 import {
   CATEGORY_INFO,
+  decodeVarSource,
+  DEFAULT_PERSONALISATION_OPTIONS,
+  encodeVarSource,
   LANGUAGES,
   placeholders,
   renderFor,
   SAMPLE_CUSTOMER,
   validateDraft,
   type Category,
+  type CustomerLike,
+  type PersonalisationOption,
   type TemplateButton,
   type TemplateDraft,
   type VarSource,
-  type CustomerLike,
 } from "@/lib/template";
 import { Picker } from "@/components/picker";
 import { useTr } from "@/lib/i18n/context";
 import { generateAiTemplateAction } from "../actions/ai";
 import { saveTemplate, sendTestMessage } from "../actions/templates";
-
-const SOURCES: { value: VarSource["source"]; label: string }[] = [
-  { value: "name", label: "Customer full name" },
-  { value: "first_name", label: "Customer first name" },
-  { value: "phone", label: "Customer phone" },
-  { value: "location", label: "Customer area / location" },
-  { value: "purchases", label: "What they bought" },
-  { value: "static", label: "Fixed text" },
-];
 
 const STARTERS: Record<Category, Partial<TemplateDraft>> = {
   MARKETING: {
@@ -66,6 +61,7 @@ export function TemplateEditor({
   businessName,
   accounts = [],
   previewFor = SAMPLE_CUSTOMER,
+  personalisationOptions = DEFAULT_PERSONALISATION_OPTIONS,
 }: {
   id: string | null;
   initial: TemplateDraft;
@@ -76,6 +72,8 @@ export function TemplateEditor({
   accounts?: { id: string; label: string }[];
   /** A real customer of the business to preview for (lib/preview-customer.ts). */
   previewFor?: CustomerLike;
+  /** Tenant-specific customer & uploaded Excel column choices ("What fills {{n}}"). */
+  personalisationOptions?: PersonalisationOption[];
 }) {
   const { tr, isTa } = useTr();
   const [t, setT] = useState<TemplateDraft>(initial);
@@ -459,18 +457,35 @@ export function TemplateEditor({
 
             {(bodyVars.length > 0 || headerVar) && (
               <Card className="card-3d">
-                <CardHeader tone="gold" icon={<Users3D />} title="Personalisation" description="What each variable is filled with when the message is sent." />
+                <CardHeader
+                  tone="gold"
+                  icon={<Users3D />}
+                  title="Personalisation"
+                  description="Fields are shown from this business's uploaded customer data and custom columns."
+                />
                 <div className="divide-y divide-line">
                   {[...(headerVar ? ["h1"] : []), ...bodyVars.map(String)].map((key) => {
                     const v = t.variables[key] ?? { source: "name" };
+                    const currentCode = encodeVarSource(v);
+                    const pickerOptions = personalisationOptions.some((o) => o.value === currentCode)
+                      ? personalisationOptions
+                      : [
+                          ...personalisationOptions.slice(0, -1),
+                          {
+                            value: currentCode,
+                            label: v.source === "custom" && v.key ? v.key : currentCode,
+                            hint: "Saved on this template",
+                          },
+                          ...personalisationOptions.slice(-1),
+                        ];
                     return (
                       <div key={key} className="grid items-center gap-2 px-4 py-3 @md:grid-cols-[7rem_1fr_1fr] @md:gap-3 sm:px-5">
                         <span className="font-mono text-sm font-medium text-ink-2">{key === "h1" ? (isTa ? "தலைப்பு {{1}}" : "Header {{1}}") : `{{${key}}}`}</span>
                         <Picker
                           title={isTa ? `${key === "h1" ? "தலைப்பு மாறியில்" : `{{${key}}}-ல்`} என்ன நிரப்ப வேண்டும்` : `What fills ${key === "h1" ? "the header variable" : `{{${key}}}`}`}
-                          value={v.source}
-                          onChange={(source) => setVar(key, { ...v, source: source as VarSource["source"] })}
-                          options={SOURCES.map((s) => ({ value: s.value, label: s.label }))}
+                          value={currentCode}
+                          onChange={(nextVal) => setVar(key, decodeVarSource(nextVal, v))}
+                          options={pickerOptions}
                         />
                         {v.source === "static" ? (
                           <input className="field" placeholder={tr("Text to insert")} aria-label={`Text for ${key === "h1" ? "the header variable" : `{{${key}}}`}`} value={v.value ?? ""} onChange={(e) => setVar(key, { ...v, value: e.target.value })} />

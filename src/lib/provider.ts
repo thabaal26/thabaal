@@ -49,7 +49,7 @@ export type Sendable = Pick<
 export async function deliver(
   s: Setting,
   t: Sendable,
-  customer: { name: string; phone: string; location?: string | null; purchases?: string | null },
+  customer: { name: string; phone: string; location?: string | null; region?: string | null; purchases?: string | null; extra?: unknown },
   cfg: WaConfig = waConfig(),
   otpCode?: string,
   options?: { messageId?: string | null; variableOverrides?: Record<string, string> },

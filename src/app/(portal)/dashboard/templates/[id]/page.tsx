@@ -5,6 +5,7 @@ import { WhatsAppBubble } from "@/components/whatsapp-preview";
 import { db } from "@/lib/db";
 import { fmtDate, templateDateLabel } from "@/lib/format";
 import { previewCustomer } from "@/lib/preview-customer";
+import { getTenantPersonalisationFields } from "@/lib/personalisation-fields";
 import { getScope, owned } from "@/lib/session";
 import { renderFor, type TemplateButton, type VarMap } from "@/lib/template";
 import { TemplateEditor } from "../template-editor";
@@ -33,7 +34,10 @@ export default async function EditTemplatePage({ params }: PageProps<"/dashboard
         db.engineDecision.findMany({ where: { templateId: t.id, clientId: t.clientId }, orderBy: { createdAt: "desc" }, take: 5 }),
       ])
     : [[], null, []];
-  const previewFor = await previewCustomer(t.clientId);
+  const [previewFor, personalisationOptions] = await Promise.all([
+    previewCustomer(t.clientId),
+    getTenantPersonalisationFields(t.clientId, t.variables as VarMap),
+  ]);
 
   if (!scope.canManage) {
     const r = renderFor({ ...t, headerText: t.headerText ?? "", footer: t.footer ?? "", variables: t.variables as VarMap }, previewFor);
@@ -76,6 +80,7 @@ export default async function EditTemplatePage({ params }: PageProps<"/dashboard
         statusReason={t.statusReason}
         businessName={t.client.name}
         previewFor={previewFor}
+        personalisationOptions={personalisationOptions}
         initial={{
           name: t.name,
           language: t.language,

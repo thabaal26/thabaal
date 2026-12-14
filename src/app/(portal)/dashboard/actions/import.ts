@@ -3,7 +3,7 @@
 import { db } from "@/lib/db";
 import { requireManager, requireUser } from "@/lib/session";
 import { checkTenantSpoolQuota, getSpoolFilePath, purgeBatchDir } from "@/lib/import-storage";
-import { inspectFileStructure, stageImportFile, commitImportBatch } from "@/lib/import-engine";
+import { inspectFileStructure, stageImportFile, commitImportBatch, type CustomColumnMapping } from "@/lib/import-engine";
 import { revalidatePath } from "next/cache";
 
 export type ActionResult<T = unknown> = { ok: true; data?: T; message?: string } | { ok: false; message: string };
@@ -105,7 +105,7 @@ export async function confirmMappingAndStage(
   fileId: string,
   headerRowIndex: number,
   mapping: Record<string, number>,
-  options: { overwriteNames?: boolean; overwriteAreas?: boolean; selectedSheet?: string } = {}
+  options: { overwriteNames?: boolean; overwriteAreas?: boolean; selectedSheet?: string; customColumns?: CustomColumnMapping[] } = {}
 ): Promise<ActionResult<{ total: number; valid: number; invalid: number; ambiguous: number }>> {
   const s = await requireManager(true);
   if ("denied" in s) return { ok: false, message: s.denied };
@@ -135,6 +135,15 @@ export async function confirmMappingAndStage(
     },
   });
 
+  const cleanCustomCols = Array.isArray(options.customColumns) ? options.customColumns : [];
+  await db.importFile.update({
+    where: { id: file.id },
+    data: {
+      selectedSheet: options.selectedSheet ?? null,
+      columnMapping: { ...mapping, ...(cleanCustomCols.length ? { customColumns: cleanCustomCols } : {}) },
+    },
+  });
+
   try {
     const result = await stageImportFile(
       batch.id,
@@ -145,7 +154,8 @@ export async function confirmMappingAndStage(
       headerRowIndex,
       mapping,
       batch.defaultTags,
-      options.selectedSheet
+      options.selectedSheet,
+      cleanCustomCols
     );
     return { ok: true, data: result };
   } catch (e: any) {
@@ -217,6 +227,8 @@ export async function approveAndCommitBatch(batchId: string): Promise<ActionResu
     // Purge temporary disk file upon successful commit
     purgeBatchDir(s.clientId, batchId);
     revalidatePath("/dashboard", "layout");
+    revalidatePath("/dashboard/customers");
+    revalidatePath("/dashboard/templates");
     return { ok: true, data: res, message: `Successfully imported ${res.committedNew} new customers and updated ${res.committedUpdated} existing records.` };
   } catch (e: any) {
     console.error("Commit error:", e);

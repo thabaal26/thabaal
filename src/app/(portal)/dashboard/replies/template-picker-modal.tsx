@@ -70,7 +70,9 @@ export function TemplatePickerModal({
     name: string;
     phone: string;
     location?: string | null;
+    region?: string | null;
     purchases?: string | null;
+    extra?: unknown;
   };
   templates: ChatTemplateOption[];
   numbers: ChatNumberOption[];

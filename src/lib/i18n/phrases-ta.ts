@@ -496,6 +496,12 @@ export const PHRASES_TA: Record<string, string> = {
   "What got simpler": "எளிதானவை",
   "Who runs out when": "யாருக்கு எப்போது தீரும்",
   "Due in the next two weeks": "அடுத்த இரண்டு வாரங்களில் வர வேண்டியவை",
+  "Customer region": "வாடிக்கையாளர் மண்டலம்",
+  "Custom column": "கூடுதல் நெடுவரிசை",
+  "Uploaded column": "பதிவேற்றிய நெடுவரிசை",
+  "Saved column": "சேமித்த நெடுவரிசை",
+  "Same text sent to every customer": "அனைத்து வாடிக்கையாளர்களுக்கும் ஒரே உரை அனுப்பப்படும்",
+  "Fields are shown from this business's uploaded customer data and custom columns.": "இந்த வணிகத்தின் வாடிக்கையாளர் தரவு & பதிவேற்றிய எக்ஸ்செல் நெடுவரிசைகளின் அடிப்படையில் புலங்கள் காட்டப்படுகின்றன.",
 };
 
 /** The Tamil for a fixed English phrase, or undefined when there isn't one. */

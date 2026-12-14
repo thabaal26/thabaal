@@ -248,7 +248,7 @@ export default async function CustomerPage({ params }: PageProps<"/dashboard/cus
       <div className="mt-4 grid gap-4 sm:mt-6 sm:gap-6 lg:grid-cols-[minmax(0,20rem)_minmax(0,1fr)] lg:items-start">
         <div className="min-w-0 space-y-4 sm:space-y-6 lg:col-start-2 lg:row-start-1">
           <SendPanel
-            customer={{ id: c.id, name: c.name, phone: c.phone, location: c.location, purchases: c.purchases }}
+            customer={{ id: c.id, name: c.name, phone: c.phone, location: c.location, region: c.region, purchases: c.purchases, extra: c.extra }}
             templates={templates}
             numbers={numbers}
             canSend={scope.canManage}

@@ -15,6 +15,7 @@ import {
   UsersRound,
   X,
 } from "@/components/icons";
+import { fieldKey, MAX_FIELDS } from "@/lib/custom-fields";
 import { useLanguage } from "@/lib/i18n/context";
 import {
   initImportSession,
@@ -66,8 +67,11 @@ export function UniversalImportModal({
     phone: -1,
     name: -1,
     location: -1,
+    region: -1,
     tags: -1,
+    purchases: -1,
   });
+  const [selectedExtraCols, setSelectedExtraCols] = useState<number[]>([]);
 
   // Overwrite options
   const [overwriteNames, setOverwriteNames] = useState(false);
@@ -94,6 +98,7 @@ export function UniversalImportModal({
   const [isPending, startTransition] = useTransition();
 
   function mappingFromSheet(sheet: {
+    headers?: string[];
     suggestedMapping?: Record<string, number>;
     detectedColumns?: Record<string, number>;
   } | null | undefined): Record<string, number> {
@@ -102,8 +107,27 @@ export function UniversalImportModal({
       phone: detected.phone ?? -1,
       name: detected.name ?? -1,
       location: detected.location ?? -1,
+      region: detected.region ?? -1,
       tags: detected.tags ?? -1,
+      purchases: detected.purchases ?? -1,
     };
+  }
+
+  function defaultExtraColsForSheet(
+    sheet: { headers?: string[]; suggestedMapping?: Record<string, number>; detectedColumns?: Record<string, number> } | null | undefined,
+    nextMap: Record<string, number>,
+  ): number[] {
+    const hdrs = sheet?.headers ?? [];
+    const used = new Set(Object.values(nextMap).filter((n) => n >= 0));
+    const out: number[] = [];
+    for (let idx = 0; idx < hdrs.length; idx++) {
+      if (used.has(idx)) continue;
+      const label = (hdrs[idx] ?? "").trim();
+      if (!label || /^Column \d+$/i.test(label) || !fieldKey(label)) continue;
+      out.push(idx);
+      if (out.length >= MAX_FIELDS) break;
+    }
+    return out;
   }
 
   function resetState() {
@@ -117,7 +141,8 @@ export function UniversalImportModal({
     setFileId(null);
     setSheets([]);
     setSelectedSheetIndex(0);
-    setMapping({ phone: -1, name: -1, location: -1, tags: -1 });
+    setMapping({ phone: -1, name: -1, location: -1, region: -1, tags: -1, purchases: -1 });
+    setSelectedExtraCols([]);
     setMetrics({ total: 0, valid: 0, invalid: 0, ambiguous: 0 });
     setSamples({ valid: [], invalid: [], ambiguous: [] });
   }
@@ -213,7 +238,9 @@ export function UniversalImportModal({
 
       setSheets(inspectRes.data.sheets);
       setSelectedSheetIndex(0);
-      setMapping(mappingFromSheet(inspectRes.data.sheets[0]));
+      const firstMap = mappingFromSheet(inspectRes.data.sheets[0]);
+      setMapping(firstMap);
+      setSelectedExtraCols(defaultExtraColsForSheet(inspectRes.data.sheets[0], firstMap));
 
       setStep("MAPPING");
     } catch (err: any) {
@@ -239,13 +266,22 @@ export function UniversalImportModal({
 
     startTransition(async () => {
       try {
-        const curSheet = sheets[selectedSheetIndex] || { headerRowIndex: 0 };
+        const curSheet = sheets[selectedSheetIndex] || { headerRowIndex: 0, headers: [] };
+        const hdrs: string[] = curSheet.headers || [];
+        const usedStandard = new Set(Object.values(mapping).filter((v) => v >= 0));
+        const customColumns = selectedExtraCols
+          .filter((idx) => !usedStandard.has(idx) && Boolean((hdrs[idx] ?? "").trim()))
+          .map((idx) => ({
+            colIndex: idx,
+            key: fieldKey(hdrs[idx]),
+            label: hdrs[idx].trim().slice(0, 40),
+          }));
         const stageRes = await confirmMappingAndStage(
           batchId,
           fileId,
           curSheet.headerRowIndex ?? 0,
           mapping,
-          { overwriteNames, overwriteAreas, selectedSheet: curSheet.name }
+          { overwriteNames, overwriteAreas, selectedSheet: curSheet.name, customColumns }
         );
 
         if (!stageRes.ok || !stageRes.data) {
@@ -451,7 +487,9 @@ export function UniversalImportModal({
                     setSelectedSheetIndex(idx);
                     const s = sheets[idx];
                     if (s) {
-                      setMapping(mappingFromSheet(s));
+                      const nextMap = mappingFromSheet(s);
+                      setMapping(nextMap);
+                      setSelectedExtraCols(defaultExtraColsForSheet(s, nextMap));
                     }
                   }}
                 >
@@ -530,7 +568,78 @@ export function UniversalImportModal({
                     ))}
                   </select>
                 </Field>
+
+                <Field id="map-region" label={ta ? "மண்டலம் / மாவட்டம் (Region)" : "Region / District"}>
+                  <select
+                    className="field text-xs"
+                    value={mapping.region}
+                    onChange={(e) => setMapping({ ...mapping, region: Number(e.target.value) })}
+                  >
+                    <option value={-1}>{ta ? "-- விரும்பினால் தேர்ந்தெடுக்கவும் --" : "-- Optional / None --"}</option>
+                    {colHeaders.map((col, idx) => (
+                      <option key={idx} value={idx}>
+                        Col {idx + 1}: {col || `[Empty ${idx + 1}]`}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+
+                <Field id="map-purchases" label={ta ? "வாங்கியவை / பொருட்கள் (Purchases / Items)" : "Items / Purchases"}>
+                  <select
+                    className="field text-xs"
+                    value={mapping.purchases}
+                    onChange={(e) => setMapping({ ...mapping, purchases: Number(e.target.value) })}
+                  >
+                    <option value={-1}>{ta ? "-- விரும்பினால் தேர்ந்தெடுக்கவும் --" : "-- Optional / None --"}</option>
+                    {colHeaders.map((col, idx) => (
+                      <option key={idx} value={idx}>
+                        Col {idx + 1}: {col || `[Empty ${idx + 1}]`}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
               </div>
+
+              {(() => {
+                const usedIndices = new Set(Object.values(mapping).filter((v) => v >= 0));
+                const extras = colHeaders
+                  .map((col, idx) => ({ col: col.trim(), idx }))
+                  .filter((x) => !usedIndices.has(x.idx) && x.col && !/^Column \d+$/i.test(x.col));
+                if (!extras.length) return null;
+                return (
+                  <div className="border-t border-line pt-3">
+                    <p className="mb-2 text-[11px] font-semibold text-ink-2">
+                      {ta
+                        ? "கூடுதல் எக்ஸ்செல் நெடுவரிசைகள் (வாடிக்கையாளர் சுயவிவரத்திலும் WhatsApp டெம்ப்ளேட்களிலும் பயன்படுத்தப்படும்):"
+                        : "Extra Excel Columns (Saved on Customers & available in Template Personalisation):"}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {extras.map((ex) => {
+                        const checked = selectedExtraCols.includes(ex.idx);
+                        return (
+                          <label
+                            key={ex.idx}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-sunken/60 px-2.5 py-1 text-[11px] font-medium text-ink transition hover:border-line-strong"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={(e) =>
+                                setSelectedExtraCols((prev) =>
+                                  e.target.checked
+                                    ? [...new Set([...prev, ex.idx])].slice(0, MAX_FIELDS)
+                                    : prev.filter((i) => i !== ex.idx),
+                                )
+                              }
+                            />
+                            <span>{ex.col}</span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {/* Field Conflict Safeguards */}

@@ -40,7 +40,7 @@ export function SendPanel({
   windowEndsAt,
   blocked,
 }: {
-  customer: { id: string; name: string; phone: string; location?: string | null; purchases?: string | null };
+  customer: { id: string; name: string; phone: string; location?: string | null; region?: string | null; purchases?: string | null; extra?: unknown };
   templates: PanelTemplate[];
   numbers: PanelNumber[];
   /** Admins can send templates; client logins can only reply. */
