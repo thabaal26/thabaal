@@ -34,8 +34,10 @@ export function WhatsAppBubble({
         {headerImage !== undefined && (
           <div className="p-1 pb-0">
             {headerImage ? (
-              // eslint-disable-next-line @next/next/no-img-element
-              <img src={headerImage} alt="" width={382} height={200} className="aspect-[1.91/1] w-full rounded-[calc(var(--radius-control)-4px)] object-cover" />
+              <div className="overflow-hidden rounded-[calc(var(--radius-control)-4px)] bg-sunken/60">
+                {/* eslint-disable-next-line @next/next/no-img-element -- adapts dynamically to any uploaded aspect ratio without cropping */}
+                <img src={headerImage} alt="" className="block h-auto max-h-[34rem] w-full object-contain" />
+              </div>
             ) : (
               <div className="grid aspect-[1.91/1] place-items-center rounded-[calc(var(--radius-control)-4px)] bg-sunken text-muted"><ImageIcon aria-label="Image header" className="size-8" /></div>
             )}

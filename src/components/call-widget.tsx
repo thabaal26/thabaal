@@ -1,9 +1,10 @@
 "use client";
 
-import { Mic, MicOff, Phone, PhoneOff } from "@/components/icons";
+import { Mic, MicOff, Phone, PhoneCall, PhoneIncoming, PhoneOff, PhoneOutgoing, X } from "@/components/icons";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { answerCall, hangUp, rejectCall, startCall } from "@/app/dashboard/actions/calls";
 import { cn } from "@/lib/cn";
+import { useTr } from "@/lib/i18n/context";
 import { formatPhone } from "@/lib/phone";
 
 type Ringing = { id: string; fromPhone: string; callerName: string | null; offerSdp: string; customer: { name: string } | null };
@@ -64,6 +65,7 @@ const who = (c: Ringing) => c.customer?.name || c.callerName || formatPhone(c.fr
 
 /** Rings in any open dashboard tab when a customer calls on WhatsApp, and runs the call in the browser. */
 export function CallWidget() {
+  const { L } = useTr();
   const [ringing, setRinging] = useState<Ringing[]>([]);
   const [live, setLive] = useState<Live | null>(null);
   const [busy, setBusy] = useState(false);
@@ -225,6 +227,9 @@ export function CallWidget() {
   }
 
   const secs = live?.since ? Math.max(0, Math.floor((now - live.since) / 1000)) : 0;
+  const incomingName = incoming ? who(incoming) : "";
+  const incomingPhone = incoming ? formatPhone(incoming.fromPhone) : "";
+  const incomingSub = incoming && (incoming.customer?.name || incoming.callerName) ? incomingPhone : L("WhatsApp voice call", "வாட்ஸ்அப் குரல் அழைப்பு");
 
   return (
     <>
@@ -234,46 +239,126 @@ export function CallWidget() {
           role="dialog"
           aria-live="assertive"
           aria-label={live ? "WhatsApp call" : incoming ? "Incoming WhatsApp call" : "Call problem"}
-          className="glass-dark surface-dark animate-toast fixed inset-x-3 top-[calc(4rem+env(safe-area-inset-top))] z-50 mx-auto max-w-sm p-4 ring-1 ring-white/15 lg:left-auto lg:right-6 lg:top-6 print:hidden"
+          className="fixed inset-x-3 top-[calc(4.25rem+env(safe-area-inset-top))] z-[65] mx-auto w-[calc(100vw-1.5rem)] max-w-[23.5rem] sm:left-auto sm:right-4 sm:w-[23.5rem] lg:right-6 lg:top-6 print:hidden"
         >
-          {live ? (
-            <>
-              <p className="text-xs text-glow">
-                {live.since ? <>On call · {Math.floor(secs / 60)}:{String(secs % 60).padStart(2, "0")}</> : "Ringing on WhatsApp…"}
-              </p>
-              <p className="mt-0.5 truncate text-lg font-semibold">{live.who}</p>
-              <div className="mt-4 flex gap-2">
-                <button onClick={toggleMute} aria-pressed={muted} className={cn("flex h-11 flex-1 items-center justify-center gap-2 rounded-control text-sm font-medium transition active:scale-[0.98]", muted ? "bg-warning-on-dark text-night" : "bg-white/10 hover:bg-white/15")}>
-                  {muted ? <MicOff className="size-4 shrink-0" /> : <Mic className="size-4 shrink-0" />} {muted ? "Unmute" : "Mute"}
-                </button>
-                <button disabled={busy} onClick={end} className="flex h-11 flex-1 items-center justify-center gap-2 rounded-control bg-danger-solid text-sm font-medium transition active:scale-[0.98] disabled:opacity-50">
-                  <PhoneOff className="size-4 shrink-0" /> {live.since ? "Hang up" : "Cancel"}
+          <div className="surface-dark animate-rise overflow-hidden rounded-2xl border border-white/15 bg-night/95 p-4 text-white shadow-[0_20px_50px_-12px_rgba(0,0,0,0.65),0_0_0_1px_rgba(255,255,255,0.06)] backdrop-blur-md">
+            {live ? (
+              <>
+                <div className="flex items-center gap-3.5">
+                  <div className="relative grid size-11 shrink-0 place-items-center">
+                    {!live.since && (
+                      <span aria-hidden className="absolute inset-1 animate-ping rounded-full bg-glow/35 motion-reduce:hidden" />
+                    )}
+                    <span
+                      className={cn(
+                        "relative grid size-11 place-items-center rounded-full ring-1",
+                        live.since
+                          ? "bg-call-answer/20 text-call-answer ring-call-answer/40"
+                          : "bg-glow/20 text-glow ring-glow/40",
+                      )}
+                    >
+                      {live.since ? <PhoneCall aria-hidden className="size-5" /> : <PhoneOutgoing aria-hidden className="size-5 animate-ring motion-reduce:animate-none" />}
+                    </span>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p
+                      className={cn(
+                        "tabular flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider",
+                        live.since ? "text-call-answer" : "text-glow",
+                      )}
+                    >
+                      <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", live.since ? "bg-call-answer" : "bg-glow")} />
+                      <span className="truncate">
+                        {live.since
+                          ? `${L("On call", "அழைப்பில்")} · ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`
+                          : L("Ringing on WhatsApp…", "வாட்ஸ்அப்பில் அழைக்கிறது…")}
+                      </span>
+                    </p>
+                    <p className="mt-0.5 truncate text-base font-semibold leading-snug text-white sm:text-[17px]">{live.who}</p>
+                  </div>
+                </div>
+                <div className="mt-3.5 grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={toggleMute}
+                    aria-pressed={muted}
+                    className={cn(
+                      "flex h-11 min-w-0 items-center justify-center gap-2 rounded-xl px-3 text-sm font-semibold transition active:scale-[0.98]",
+                      muted ? "bg-warning-on-dark text-night" : "bg-white/12 text-white hover:bg-white/18",
+                    )}
+                  >
+                    {muted ? <MicOff aria-hidden className="size-4 shrink-0" /> : <Mic aria-hidden className="size-4 shrink-0" />}
+                    <span className="truncate">{muted ? L("Unmute", "ஒலி இயக்கு") : L("Mute", "ஒலி நிறுத்து")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={end}
+                    className="flex h-11 min-w-0 items-center justify-center gap-2 rounded-xl bg-danger-solid px-3 text-sm font-semibold text-white shadow-xs transition hover:brightness-110 active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <PhoneOff aria-hidden className="size-4 shrink-0" />
+                    <span className="truncate">{live.since ? L("Hang up", "அழைப்பை முடி") : L("Cancel", "ரத்து")}</span>
+                  </button>
+                </div>
+              </>
+            ) : incoming ? (
+              <>
+                <div className="flex items-center gap-3.5">
+                  <div className="relative grid size-11 shrink-0 place-items-center">
+                    {!busy && (
+                      <span aria-hidden className="absolute inset-1 animate-ping rounded-full bg-call-answer/40 motion-reduce:hidden" />
+                    )}
+                    <span className="relative grid size-11 place-items-center rounded-full bg-call-answer/20 text-call-answer ring-1 ring-call-answer/40">
+                      <PhoneIncoming aria-hidden className="size-5 animate-ring motion-reduce:animate-none" />
+                    </span>
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <p className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-call-answer">
+                      <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-call-answer" />
+                      <span className="truncate">{L("Incoming WhatsApp call", "வரும் வாட்ஸ்அப் அழைப்பு")}</span>
+                    </p>
+                    <p className="mt-0.5 truncate text-base font-semibold leading-snug text-white sm:text-[17px]">{incomingName}</p>
+                    <p className="tabular mt-0.5 truncate text-xs text-white/75">{incomingSub}</p>
+                  </div>
+                </div>
+                <div className="mt-3.5 grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => decline(incoming)}
+                    className="flex h-11 min-w-0 items-center justify-center gap-2 rounded-xl bg-danger-solid px-3 text-sm font-semibold text-white shadow-xs transition hover:brightness-110 active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <PhoneOff aria-hidden className="size-4 shrink-0" />
+                    <span className="truncate">{L("Decline", "நிராகரி")}</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => answer(incoming)}
+                    className="flex h-11 min-w-0 items-center justify-center gap-2 rounded-xl bg-call-answer px-3 text-sm font-semibold text-night shadow-xs transition hover:brightness-105 active:scale-[0.98] disabled:opacity-50"
+                  >
+                    <Phone aria-hidden className="size-4 shrink-0" />
+                    <span className="truncate">{busy ? L("Connecting…", "இணைக்கிறது…") : L("Answer", "எடு")}</span>
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="flex items-center gap-3">
+                <span aria-hidden className="grid size-10 shrink-0 place-items-center rounded-full bg-danger-solid/20 text-danger-on-dark ring-1 ring-danger-solid/35">
+                  <PhoneOff className="size-4" />
+                </span>
+                <p className="min-w-0 flex-1 text-sm leading-snug text-white/95">{error}</p>
+                <button
+                  type="button"
+                  onClick={() => setError(null)}
+                  aria-label="Dismiss"
+                  className="grid size-10 shrink-0 place-items-center rounded-xl text-white/75 transition hover:bg-white/10 hover:text-white"
+                >
+                  <X className="size-4" />
                 </button>
               </div>
-            </>
-          ) : incoming ? (
-            <>
-              <p className="flex items-center gap-2 text-xs text-glow">
-                <Phone className="size-3.5 shrink-0 animate-ring" /> Incoming WhatsApp call
-              </p>
-              <p className="mt-0.5 truncate text-lg font-semibold">{who(incoming)}</p>
-              <p className="tabular text-xs text-white/70">{formatPhone(incoming.fromPhone)}</p>
-              <div className="mt-4 flex gap-2">
-                <button disabled={busy} onClick={() => decline(incoming)} className="flex h-11 flex-1 items-center justify-center gap-2 rounded-control bg-danger-solid text-sm font-medium transition active:scale-[0.98] disabled:opacity-50">
-                  <PhoneOff className="size-4 shrink-0" /> Decline
-                </button>
-                <button disabled={busy} onClick={() => answer(incoming)} className="relative flex h-11 flex-1 items-center justify-center gap-2 rounded-control bg-call-answer text-sm font-semibold text-night transition active:scale-[0.98] disabled:opacity-50">
-                  {!busy && <span aria-hidden className="absolute inset-0 animate-ping rounded-control bg-call-answer/40" />}
-                  <Phone className="size-4 shrink-0" /> {busy ? "Connecting…" : "Answer"}
-                </button>
-              </div>
-            </>
-          ) : (
-            <div className="flex items-start justify-between gap-3">
-              <p className="text-sm">{error}</p>
-              <button onClick={() => setError(null)} className="-my-2 -mr-2 min-h-11 shrink-0 rounded-control px-3 text-sm text-white/80 hover:bg-white/10">Dismiss</button>
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
     </>

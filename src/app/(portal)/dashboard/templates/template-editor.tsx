@@ -390,10 +390,10 @@ export function TemplateEditor({
                   {t.headerType === "IMAGE" && (
                     <div className="space-y-2">
                       <div className="flex items-center gap-3">
-                        <div className="grid size-16 shrink-0 place-items-center overflow-hidden rounded-control bg-sunken ring-1 ring-line">
+                        <div className="flex size-16 shrink-0 items-center justify-center overflow-hidden rounded-control bg-sunken ring-1 ring-line">
                           {t.headerMediaUrl ? (
                             // eslint-disable-next-line @next/next/no-img-element -- any URL the admin enters
-                            <img src={t.headerMediaUrl} alt="Header image" className="size-full object-cover" />
+                            <img src={t.headerMediaUrl} alt="Header image" className="max-h-full max-w-full object-contain" />
                           ) : (
                             <ImageIcon aria-label="No image yet" className="size-5 text-muted" />
                           )}
