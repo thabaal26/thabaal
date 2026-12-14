@@ -292,7 +292,7 @@ export function validateDraft(t: TemplateDraft): string[] {
     const hv = placeholders(t.headerText);
     if (hv.length > 1 || (hv.length && hv[0] !== 1)) errors.push("Header can have one variable, written {{1}}.");
   }
-  if (t.headerType === "IMAGE" && !/^https:\/\/.+/.test(t.headerMediaUrl))
+  if (t.headerType === "IMAGE" && !/^(https:\/\/.+|http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/api\/upload\/.+|\/api\/upload\/.+)/.test(t.headerMediaUrl.trim()))
     errors.push("Header image needs a public https:// URL (JPG or PNG).");
   if (t.footer.length > 60) errors.push("Footer must be 60 characters or fewer.");
   if (t.buttons.length > 10) errors.push("A template can have at most 10 buttons.");

@@ -5,6 +5,7 @@ import { db } from "@/lib/db";
 import { createCatalogProductItem, deleteCatalogProductItem, sendCatalogueTo, updateCatalogProductItem } from "@/lib/catalog";
 import { getScope, owned, PLAN_LOCKED_MESSAGE } from "@/lib/session";
 import { storePublicImage } from "@/lib/uploaded-image";
+import { MAX_UPLOAD_BYTES, resolveVerifiedUploadType } from "@/lib/image-upload";
 import type { ActionResult } from "./templates";
 import { trackPress } from "@/lib/usage";
 
@@ -31,15 +32,21 @@ export async function uploadProductImage(formData: FormData): Promise<{ ok: bool
   if (!scope.canOperate) return { ok: false, message: "Your login can view but not upload files." };
   const file = formData.get("file") as File | null;
   if (!file) return { ok: false, message: "No file provided." };
-  if (!["image/jpeg", "image/png", "image/webp", "application/pdf"].includes(file.type)) {
-    return { ok: false, message: "Only JPG, PNG, WebP images or PDF files can be used." };
-  }
-  if (file.size > 4 * 1024 * 1024) return { ok: false, message: "File must be under 4 MB." };
+  if (file.size === 0) return { ok: false, message: "The selected file is empty." };
+  if (file.size > MAX_UPLOAD_BYTES) return { ok: false, message: "File must be under 4 MB." };
 
   try {
+    const bytes = await file.arrayBuffer();
+    const verifiedType = resolveVerifiedUploadType(
+      file.type,
+      new Uint8Array(bytes, 0, Math.min(16, bytes.byteLength)),
+    );
+    if (!verifiedType) {
+      return { ok: false, message: "Only JPG, JPEG, PNG, WebP images or PDF files can be used." };
+    }
     const url = await storePublicImage({
-      bytes: await file.arrayBuffer(),
-      contentType: file.type,
+      bytes,
+      contentType: verifiedType,
       filename: file.name,
     });
     return { ok: true, url };

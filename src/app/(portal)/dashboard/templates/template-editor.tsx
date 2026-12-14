@@ -12,6 +12,8 @@ import { Badge, Button, Callout, Card, CardHeader, CheckRow, Field, Label, Segme
 import { buttonClass } from "@/components/ui-classes";
 import { PhoneFrame, WhatsAppBubble } from "@/components/whatsapp-preview";
 import { cn } from "@/lib/cn";
+import { shrinkImage } from "@/lib/shrink-image";
+import { ANY_IMAGE_ACCEPT, isImageFileCandidate, MAX_UPLOAD_BYTES } from "@/lib/image-upload";
 import {
   CATEGORY_INFO,
   decodeVarSource,
@@ -127,14 +129,20 @@ export function TemplateEditor({
   const [uploading, setUploading] = useState(false);
   async function uploadImage(file?: File) {
     if (!file) return;
-    if (file.size > 4 * 1024 * 1024) return toastResult({ ok: false, message: "That image is over 4 MB. Use a smaller JPG or PNG." });
+    if (!isImageFileCandidate(file)) {
+      return toastResult({ ok: false, message: "Please select an image file (JPG, JPEG, PNG, WebP, GIF, etc.)." });
+    }
     setUploading(true);
     const timeout = AbortSignal.timeout(60_000);
     try {
-      const res = await fetch(`/api/upload?filename=${encodeURIComponent(file.name)}`, {
+      const prepared = await shrinkImage(file, { forceMetaCompatible: true });
+      if (prepared.size > MAX_UPLOAD_BYTES) {
+        return toastResult({ ok: false, message: "That image is still over 4 MB after resizing. Use a smaller image." });
+      }
+      const res = await fetch(`/api/upload?filename=${encodeURIComponent(prepared.name)}`, {
         method: "POST",
-        headers: { "Content-Type": file.type },
-        body: file,
+        headers: { "Content-Type": prepared.type || "image/jpeg" },
+        body: prepared,
         signal: timeout,
       });
       const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
@@ -400,7 +408,7 @@ export function TemplateEditor({
                           <label className={cn(buttonClass("secondary", "sm"), "cursor-pointer has-focus-visible:outline-2 has-focus-visible:outline-offset-2 has-focus-visible:outline-brand-deep", uploading && "pointer-events-none opacity-60")}>
                             {uploading ? <Spinner /> : <Upload aria-hidden className="size-4 shrink-0" />}
                             {tr(uploading ? "Uploading…" : t.headerMediaUrl ? "Replace image" : "Upload image")}
-                            <input type="file" accept="image/jpeg,image/png" className="sr-only" onChange={(e) => { uploadImage(e.target.files?.[0]); e.target.value = ""; }} />
+                            <input type="file" accept={ANY_IMAGE_ACCEPT} className="sr-only" onChange={(e) => { uploadImage(e.target.files?.[0]); e.target.value = ""; }} />
                           </label>
                           {t.headerMediaUrl && !uploading && (
                             <button type="button" className={buttonClass("ghost", "sm")} onClick={() => set({ headerMediaUrl: "" })}>{tr("Remove")}</button>
@@ -413,7 +421,7 @@ export function TemplateEditor({
                         </p>
                       )}
                       <input className="field sm:text-xs" inputMode="url" value={t.headerMediaUrl} placeholder={isTa ? "…அல்லது பட இணைப்பை ஒட்டவும்: https://yourdomain.com/offer.jpg" : "…or paste an image link: https://yourdomain.com/offer.jpg"} onChange={(e) => set({ headerMediaUrl: e.target.value })} aria-label="Image link" />
-                      <p className="text-xs text-muted">{tr("JPG or PNG, up to 4 MB. A wide image (about 1200×628) reads best in the chat.")}</p>
+                      <p className="text-xs text-muted">{tr("JPG, JPEG, PNG, WebP or any image format (auto-optimised to WhatsApp JPG/PNG up to 4 MB). A wide image (~1200×628) reads best.")}</p>
                     </div>
                   )}
                 </div>

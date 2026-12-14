@@ -10,6 +10,7 @@ import { useLanguage } from "@/lib/i18n/context";
 import { getAiSmartRepliesAction } from "../actions/ai";
 import { uploadProductImage } from "../actions/catalog";
 import { shrinkImage } from "@/lib/shrink-image";
+import { ANY_MEDIA_OR_PDF_ACCEPT } from "@/lib/image-upload";
 import { setReplyHandled } from "../actions/replies";
 import { replyToCustomer } from "../actions/send";
 
@@ -309,7 +310,7 @@ export function InlineReplyBox({
                 {uploading ? (isTamil ? "ஏற்றப்படுகிறது…" : "Uploading…") : isTamil ? "படம்/PDF பதிவேற்றுக" : "Upload photo/PDF"}
                 <input
                   type="file"
-                  accept="image/jpeg,image/png,image/webp,application/pdf"
+                  accept={ANY_MEDIA_OR_PDF_ACCEPT}
                   className="hx"
                   disabled={uploading}
                   onChange={(e) => {

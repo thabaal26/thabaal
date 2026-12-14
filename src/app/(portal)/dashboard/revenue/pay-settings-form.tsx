@@ -5,6 +5,8 @@ import { useRef, useState, useTransition } from "react";
 import { safeAction, toastResult } from "@/components/toast";
 import { useLanguage } from "@/lib/i18n/context";
 import { SETTLEMENTS, type PaySettings } from "@/lib/pay-settings";
+import { shrinkImage } from "@/lib/shrink-image";
+import { ANY_IMAGE_ACCEPT, isImageFileCandidate, MAX_UPLOAD_BYTES } from "@/lib/image-upload";
 import Link from "@/components/intent-link";
 import { saveAssistantSettings, saveBankDetails, savePaySettings, saveReminderRule, saveUpiQr, sendUpiTestLink, type AssistantInput, type HowPayInput } from "../actions/pay-settings";
 import { T } from "../portal-ui";
@@ -69,11 +71,16 @@ export function HowCustomersPay({
 
   async function uploadQr(fl?: File) {
     if (!fl) return;
-    if (!fl.type.startsWith("image/")) return toastResult({ ok: false, message: isTa ? "படக் கோப்பைத் தேர்ந்தெடுக்கவும்." : "Pick a picture of your QR code." });
-    if (fl.size > 4 * 1024 * 1024) return toastResult({ ok: false, message: isTa ? "படம் 4 MB-க்கு மேல் உள்ளது." : "That picture is over 4 MB." });
+    if (!isImageFileCandidate(fl)) return toastResult({ ok: false, message: isTa ? "படக் கோப்பைத் தேர்ந்தெடுக்கவும்." : "Pick a picture of your QR code." });
     setBusy("qr");
     try {
-      const res = await fetch(`/api/upload?filename=${encodeURIComponent(fl.name)}`, { method: "POST", headers: { "Content-Type": fl.type }, body: fl });
+      const prepared = await shrinkImage(fl);
+      if (prepared.size > MAX_UPLOAD_BYTES) return toastResult({ ok: false, message: isTa ? "படம் 4 MB-க்கு மேல் உள்ளது." : "That picture is over 4 MB." });
+      const res = await fetch(`/api/upload?filename=${encodeURIComponent(prepared.name)}`, {
+        method: "POST",
+        headers: { "Content-Type": prepared.type || "image/jpeg" },
+        body: prepared,
+      });
       const data = (await res.json().catch(() => ({}))) as { url?: string; error?: string };
       if (!res.ok || !data.url) throw new Error(data.error ?? `Server returned ${res.status}`);
       const r = await safeAction(() => saveUpiQr(data.url!));
@@ -172,7 +179,7 @@ export function HowCustomersPay({
               </div>
             </div>
             <div className="tools" style={{ marginTop: 10 }}>
-              <input ref={file} type="file" accept="image/*" hidden onChange={(e) => uploadQr(e.target.files?.[0])} />
+              <input ref={file} type="file" accept={ANY_IMAGE_ACCEPT} hidden onChange={(e) => uploadQr(e.target.files?.[0])} />
               {qr && (
                 // eslint-disable-next-line @next/next/no-img-element -- the shop's own uploaded QR picture
                 <img src={qr} alt={isTa ? "உங்கள் UPI QR" : "Your UPI QR"} width={44} height={44} style={{ borderRadius: 8, border: "1px solid var(--line)", objectFit: "cover" }} />

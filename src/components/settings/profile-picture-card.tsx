@@ -20,6 +20,7 @@ import {
 import { Store3D } from "@/components/icons-3d";
 import { safeAction, toastResult } from "@/components/toast";
 import { Badge, Button, Card, CardHeader } from "@/components/ui";
+import { ANY_IMAGE_ACCEPT, isImageFileCandidate } from "@/lib/image-upload";
 import { cn } from "@/lib/cn";
 import { useLanguage } from "@/lib/i18n/context";
 import {
@@ -34,7 +35,6 @@ import { T } from "@/app/(portal)/dashboard/portal-ui";
 
 const CROP_BOX = 224;
 const EXPORT_SIZE = 640;
-const ACCEPTED_TYPES = ["image/jpeg", "image/png", "image/webp"];
 const MAX_INPUT_BYTES = 15 * 1024 * 1024; // Allow larger originals cleanly because browser exports a crisp <=1 MB 640x640 JPEG.
 
 type FitMode = "cover" | "contain";
@@ -182,11 +182,11 @@ export function ProfilePictureCard({ data }: { data: ProfilePictureWorkspace }) 
     setErrorMsg(null);
     setLastOutcomes(null);
     if (!file) return;
-    if (!ACCEPTED_TYPES.includes(file.type)) {
+    if (!isImageFileCandidate(file)) {
       setErrorMsg(
         isTa
-          ? "JPG, PNG அல்லது WebP படத்தை மட்டும் தேர்ந்தெடுக்கவும்."
-          : "Please choose a JPG, PNG, or WebP image file.",
+          ? "செல்லுபடியாகும் படக் கோப்பைத் தேர்ந்தெடுக்கவும் (JPG, PNG, WebP, GIF போன்றவை)."
+          : "Please choose a valid image file (JPG, JPEG, PNG, WebP, GIF, etc.).",
       );
       return;
     }
@@ -387,7 +387,7 @@ export function ProfilePictureCard({ data }: { data: ProfilePictureWorkspace }) 
       <input
         ref={fileInputRef}
         type="file"
-        accept="image/jpeg,image/png,image/webp"
+        accept={ANY_IMAGE_ACCEPT}
         className="hidden"
         aria-label="Choose profile picture file"
         data-testid="dp-file-input"

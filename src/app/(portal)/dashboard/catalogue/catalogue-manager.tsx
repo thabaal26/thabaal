@@ -14,6 +14,7 @@ import type { ProductDemandStats } from "@/lib/catalog-demand";
 import { useLanguage } from "@/lib/i18n/context";
 import { createProduct, deleteProduct, updateProduct, uploadProductImage } from "../actions/catalog";
 import { shrinkImage } from "@/lib/shrink-image";
+import { ANY_IMAGE_ACCEPT } from "@/lib/image-upload";
 
 type StockFilter = "ALL" | "IN_STOCK" | "OUT_OF_STOCK";
 type StatusFilter = "ALL" | "APPROVED" | "REVIEW" | "REJECTED";
@@ -71,7 +72,7 @@ function PhotoField({ value, onChange, removable, isTa = false }: { value: strin
           )}
         </div>
         <div className="min-w-0 flex-1 space-y-2">
-          <input ref={fileInputRef} type="file" accept="image/png,image/jpeg,image/webp" onChange={upload} className="hidden" />
+          <input ref={fileInputRef} type="file" accept={ANY_IMAGE_ACCEPT} onChange={upload} className="hidden" />
           <div className="flex flex-wrap items-center gap-2">
             <Button type="button" variant="secondary" size="sm" disabled={uploading} onClick={() => fileInputRef.current?.click()}>
               {uploading ? <Loader2 aria-hidden className="shrink-0 animate-spin" /> : <Upload aria-hidden className="shrink-0" />}

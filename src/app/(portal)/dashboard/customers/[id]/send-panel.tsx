@@ -10,6 +10,7 @@ import { renderFor, type TemplateButton, type VarMap } from "@/lib/template";
 import { generateCustomerFollowUpAction } from "../../actions/ai";
 import { uploadProductImage } from "../../actions/catalog";
 import { shrinkImage } from "@/lib/shrink-image";
+import { ANY_MEDIA_OR_PDF_ACCEPT } from "@/lib/image-upload";
 import { replyToCustomer, sendToCustomer } from "../../actions/send";
 import { templateLabel } from "@/lib/plain-error";
 import { useTr } from "@/lib/i18n/context";
@@ -235,7 +236,7 @@ export function SendPanel({
                       {tr(uploading ? "Uploading…" : "Choose file")}
                       <input
                         type="file"
-                        accept="image/jpeg,image/png,image/webp,application/pdf"
+                        accept={ANY_MEDIA_OR_PDF_ACCEPT}
                         className="sr-only"
                         disabled={uploading}
                         onChange={(e) => {
