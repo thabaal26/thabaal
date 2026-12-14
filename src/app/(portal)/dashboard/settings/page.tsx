@@ -24,6 +24,8 @@ import { StaffLogins } from "./staff-logins";
 import { inr } from "../portal-format";
 import { LangChoice, PortalPage, T } from "../portal-ui";
 import { MetaBusinessConnectionCard, type MetaBusinessConnectionData } from "@/components/settings/MetaBusinessConnectionCard";
+import { ProfilePictureCard } from "@/components/settings/profile-picture-card";
+import { getProfilePictureWorkspace } from "../actions/profile-picture";
 
 /** The order update templates the shop's order steps need, each with its best status (any plain or picture version). */
 async function orderTemplateRows(clientId: string, flow: OrderFlowKey) {
@@ -74,7 +76,7 @@ export default async function SettingsPage() {
     const cid = user.clientId;
     const scope = await getScope();
     // Everything the page needs is read in one round (staff logins and order templates used to wait their turn).
-    const [[numbers, customers, products, ordersCount, client, spend, ownPayTemplate, payTemplate], [teamLogins, teamUsage, teamPlan], tmplRows] = await Promise.all([
+    const [[numbers, customers, products, ordersCount, client, spend, ownPayTemplate, payTemplate], [teamLogins, teamUsage, teamPlan], tmplRows, profilePicWorkspace] = await Promise.all([
       cid
       ? Promise.all([
           numberHealth(cid).catch(() => []),
@@ -101,6 +103,7 @@ export default async function SettingsPage() {
       cid
         ? db.client.findUnique({ where: { id: cid }, select: { orderFlow: true } }).then((c) => orderTemplateRows(cid, readFlow(c?.orderFlow)))
         : [],
+      cid ? getProfilePictureWorkspace(cid).catch(() => null) : Promise.resolve(null),
     ]);
     const quality = (r: string | null | undefined) => (
       r === "GREEN" ? { tone: "ok", label: "High quality", labelTa: "உயர்ந்த தரம்" }
@@ -137,6 +140,12 @@ export default async function SettingsPage() {
               data={metaCardData}
               canManageIntegration={scope.manager}
             />
+          </ScrollReveal>
+        )}
+
+        {profilePicWorkspace && (
+          <ScrollReveal>
+            <ProfilePictureCard data={profilePicWorkspace} />
           </ScrollReveal>
         )}
 
@@ -341,7 +350,12 @@ export default async function SettingsPage() {
 
   // An admin looking at one client can set that client's order steps here too.
   const adminScope = await getScope();
-  const pickedFlow = adminScope.clientId ? (await db.client.findUnique({ where: { id: adminScope.clientId }, select: { orderFlow: true } }))?.orderFlow : undefined;
+  const [pickedFlow, adminProfilePic] = adminScope.clientId
+    ? await Promise.all([
+        db.client.findUnique({ where: { id: adminScope.clientId }, select: { orderFlow: true } }).then((c) => c?.orderFlow),
+        getProfilePictureWorkspace(adminScope.clientId).catch(() => null),
+      ])
+    : [undefined, null];
   return frame(
     <>
       <ScrollReveal>
@@ -354,6 +368,11 @@ export default async function SettingsPage() {
         {langCard}
         {lookCard}
       </div>
+      {adminProfilePic && (
+        <ScrollReveal className="mt-4 sm:mt-6">
+          <ProfilePictureCard data={adminProfilePic} />
+        </ScrollReveal>
+      )}
       {adminScope.clientId && pickedFlow !== undefined && (
         <ScrollReveal className="mt-4 sm:mt-6">
           <OrderStepsForm current={readFlow(pickedFlow)} canChange />

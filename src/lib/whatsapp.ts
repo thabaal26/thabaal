@@ -1,8 +1,8 @@
 import "server-only";
-import { absoluteUrl, isEphemeralCdnUrl, resolveImageBytes } from "./media";
+import { absoluteUrl, isEphemeralCdnUrl, resolveImageBytes, validateProfilePictureAsset } from "./media";
 import { signMediaUrlIfNeeded } from "./media-token";
 import type { MetaComponent } from "./template";
-import { canSendLiveOutbound } from "./workspace-guard";
+import { canSendLiveOutbound, getTenantWorkspaceMode } from "./workspace-guard";
 
 // WhatsApp Cloud API client. When the Meta variables are missing the portal runs in
 // demo mode: sends are simulated and templates are approved locally.
@@ -689,6 +689,126 @@ export type MetaPhoneNumber = { id: string; display_phone_number: string; verifi
 export async function listPhoneNumbers(cfg: WaConfig, businessAccountId: string) {
   const res = await graph<{ data: MetaPhoneNumber[] }>(cfg, `${businessAccountId}/phone_numbers?fields=id,display_phone_number,verified_name,quality_rating`);
   return res.data;
+}
+
+export type MetaBusinessProfile = {
+  about?: string;
+  address?: string;
+  description?: string;
+  email?: string;
+  profile_picture_url?: string;
+  websites?: string[];
+  vertical?: string;
+  messaging_product?: string;
+};
+
+export type MetaBusinessProfileResult =
+  | { ok: true; profile: MetaBusinessProfile }
+  | { ok: false; simulated?: boolean; notConnected?: boolean; code?: number; message: string };
+
+export type MetaProfilePhotoUpdateResult =
+  | { ok: true; simulated?: boolean; profilePictureUrl?: string }
+  | { ok: false; notConnected?: boolean; code?: number; message: string };
+
+function friendlyMetaProfileError(err: unknown): { code?: number; message: string } {
+  if (err instanceof MetaError) {
+    if (err.code === 10 || err.code === 200) {
+      return {
+        code: err.code,
+        message: "Meta blocked profile edits for this number (missing whatsapp_business_management permission on this connection).",
+      };
+    }
+    if (err.code === 100) {
+      return {
+        code: err.code,
+        message: "Meta does not allow updating the WhatsApp profile picture on this phone number ID.",
+      };
+    }
+    if (err.code === 190) {
+      return {
+        code: err.code,
+        message: "Meta access token expired or invalid. Reconnect WhatsApp Integration to update this number's DP.",
+      };
+    }
+    return { code: err.code, message: err.message };
+  }
+  return { message: err instanceof Error ? err.message : "Could not reach Meta Graph API." };
+}
+
+/**
+ * Fetches live WhatsApp Business Profile metadata (including `profile_picture_url`) for one connected phone number.
+ * Never mutates remote state and skips remote HTTP calls in DEMO or disconnected workspaces.
+ */
+export async function getMetaBusinessProfile(cfg: WaConfig): Promise<MetaBusinessProfileResult> {
+  if (cfg.clientId) {
+    const mode = await getTenantWorkspaceMode(cfg.clientId);
+    if (mode === "DEMO") {
+      return { ok: false, simulated: true, notConnected: true, message: "Demo workspace: live Meta profile fetch skipped." };
+    }
+    if (mode === "SUSPENDED") {
+      return { ok: false, message: "Workspace is suspended." };
+    }
+  }
+  if (!cfg.live || cfg.notConnected || !cfg.token || !cfg.phoneNumberId) {
+    return { ok: false, notConnected: true, message: "WhatsApp Cloud API is not connected for this number." };
+  }
+  try {
+    const res = await graph<{ data?: MetaBusinessProfile[] }>(
+      cfg,
+      `${cfg.phoneNumberId}/whatsapp_business_profile?fields=about,description,email,profile_picture_url,websites,vertical`,
+    );
+    const profile = Array.isArray(res?.data) ? (res.data[0] ?? {}) : {};
+    return { ok: true, profile };
+  } catch (err) {
+    return { ok: false, ...friendlyMetaProfileError(err) };
+  }
+}
+
+/**
+ * Validates a 1:1 square JPEG/PNG (>=192x192, <=5 MB), uploads it via Meta's Resumable Upload API
+ * to obtain `profile_picture_handle`, and sets the WhatsApp Business profile picture for `cfg.phoneNumberId`.
+ */
+export async function updateMetaBusinessProfilePicture(
+  cfg: WaConfig,
+  imageUrl: string,
+): Promise<MetaProfilePhotoUpdateResult> {
+  const check = await validateProfilePictureAsset(imageUrl, cfg.clientId);
+  if (!check.ok) {
+    return { ok: false, message: check.reason };
+  }
+
+  if (cfg.clientId) {
+    const mode = await getTenantWorkspaceMode(cfg.clientId);
+    if (mode === "DEMO") {
+      return { ok: true, simulated: true };
+    }
+    if (mode === "SUSPENDED") {
+      return { ok: false, message: "Workspace is suspended. Profile updates are disabled." };
+    }
+  }
+
+  if (!cfg.live || cfg.notConnected || !cfg.token || !cfg.phoneNumberId) {
+    return { ok: false, notConnected: true, message: "WhatsApp Cloud API is not connected for this number." };
+  }
+
+  try {
+    const handle = await uploadHeaderSample(cfg, imageUrl);
+    await graph<{ success?: boolean }>(cfg, `${cfg.phoneNumberId}/whatsapp_business_profile`, {
+      method: "POST",
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        profile_picture_handle: handle,
+      }),
+    });
+    const refreshed = await getMetaBusinessProfile(cfg);
+    return {
+      ok: true,
+      simulated: false,
+      profilePictureUrl: refreshed.ok ? refreshed.profile.profile_picture_url : undefined,
+    };
+  } catch (err) {
+    return { ok: false, ...friendlyMetaProfileError(err) };
+  }
 }
 
 export async function listMetaTemplates(cfg: WaConfig) {

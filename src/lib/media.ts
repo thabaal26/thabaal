@@ -794,4 +794,127 @@ export async function validateMediaAsset(
   return { ok: true, bytes: resolved.bytes, mimeType: resolved.mimeType, filename: resolved.filename };
 }
 
+export type ImageDimensions = {
+  width: number;
+  height: number;
+  mimeType: "image/jpeg" | "image/png";
+};
+
+/**
+ * Extracts width and height from verified JPEG or PNG headers for Meta compliance checks.
+ * Meta WhatsApp Business Profile photos must be 1:1 square JPEG or PNG at least 192x192 px.
+ */
+export function parseImageDimensions(buf: Buffer): ImageDimensions | null {
+  if (!buf || buf.length < 24) return null;
+
+  const isPng =
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a &&
+    buf.toString("ascii", 12, 16) === "IHDR";
+
+  if (isPng) {
+    const width = buf.readUInt32BE(16);
+    const height = buf.readUInt32BE(20);
+    if (width > 0 && height > 0) {
+      return { width, height, mimeType: "image/png" };
+    }
+    return null;
+  }
+
+  const isJpeg = buf[0] === 0xff && buf[1] === 0xd8;
+  if (!isJpeg) return null;
+
+  let i = 2;
+  while (i + 1 < buf.length) {
+    if (buf[i] !== 0xff) break;
+    while (i < buf.length && buf[i] === 0xff) i++;
+    if (i >= buf.length) break;
+    const marker = buf[i++];
+    if (marker === 0xd9 || marker === 0xda) break; // EOI or SOS
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+    if (i + 2 > buf.length) break;
+    const segLen = buf.readUInt16BE(i);
+    if (segLen < 2 || i + segLen > buf.length) break;
+    const isSof =
+      (marker >= 0xc0 && marker <= 0xc3) ||
+      (marker >= 0xc5 && marker <= 0xc7) ||
+      (marker >= 0xc9 && marker <= 0xcb) ||
+      (marker >= 0xcd && marker <= 0xcf);
+    if (isSof && segLen >= 7 && i + 7 <= buf.length) {
+      const height = buf.readUInt16BE(i + 3);
+      const width = buf.readUInt16BE(i + 5);
+      if (width > 0 && height > 0) {
+        return { width, height, mimeType: "image/jpeg" };
+      }
+      return null;
+    }
+    i += segLen;
+  }
+
+  return null;
+}
+
+export type ProfilePictureValidationResult =
+  | { ok: true; bytes: Buffer; mimeType: "image/jpeg" | "image/png"; filename: string; width: number; height: number }
+  | { ok: false; reason: string };
+
+/**
+ * Validates that a portal image satisfies Meta WhatsApp Business Profile picture rules:
+ * - Owned by the requesting tenant (or public), non-ephemeral
+ * - PNG or JPEG binary (WebP is not accepted by WhatsApp profile photos)
+ * - <= 5 MB file size
+ * - At least 192x192 px and 1:1 square aspect ratio
+ */
+export async function validateProfilePictureAsset(
+  urlOrPath: string | null | undefined,
+  clientId?: string | null,
+): Promise<ProfilePictureValidationResult> {
+  const base = await validateMediaAsset(urlOrPath, "IMAGE", clientId);
+  if (!base.ok) return base;
+
+  if (base.mimeType !== "image/jpeg" && base.mimeType !== "image/png") {
+    return {
+      ok: false,
+      reason: `Unsupported format (${base.mimeType}). WhatsApp profile pictures require JPEG or PNG — please use the crop uploader to convert cleanly.`,
+    };
+  }
+
+  const dims = parseImageDimensions(base.bytes);
+  if (!dims) {
+    return {
+      ok: false,
+      reason: "Could not read image dimensions from file header. Please re-upload a standard JPEG or PNG.",
+    };
+  }
+
+  if (dims.width < 192 || dims.height < 192) {
+    return {
+      ok: false,
+      reason: `Image is too small (${dims.width}×${dims.height} px). WhatsApp profile pictures must be at least 192×192 px.`,
+    };
+  }
+
+  if (Math.abs(dims.width - dims.height) > 2) {
+    return {
+      ok: false,
+      reason: `WhatsApp profile picture must be 1:1 square (uploaded ${dims.width}×${dims.height} px). Please crop it to a square before syncing.`,
+    };
+  }
+
+  return {
+    ok: true,
+    bytes: base.bytes,
+    mimeType: dims.mimeType,
+    filename: base.filename,
+    width: dims.width,
+    height: dims.height,
+  };
+}
+
 export { signMediaUrlIfNeeded } from "./media-token";

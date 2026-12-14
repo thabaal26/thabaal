@@ -1,5 +1,7 @@
 import { requireUser } from "@/lib/session";
+import { getProfilePictureWorkspace } from "@/app/dashboard/actions/profile-picture";
 import { getClientWhatsAppConnection } from "@/app/dashboard/actions/whatsapp-connect";
+import { ProfilePictureCard } from "@/components/settings/profile-picture-card";
 import { PortalPage } from "@/app/dashboard/portal-ui";
 import Link from "@/components/intent-link";
 
@@ -7,7 +9,10 @@ export const dynamic = "force-dynamic";
 
 export default async function WhatsAppSettingsPage() {
   const user = await requireUser();
-  const res = await getClientWhatsAppConnection(user.clientId ?? undefined);
+  const [res, profilePicWorkspace] = await Promise.all([
+    getClientWhatsAppConnection(user.clientId ?? undefined),
+    getProfilePictureWorkspace(user.clientId ?? undefined).catch(() => null),
+  ]);
   const data = res.ok && res.data ? res.data : null;
 
   return (
@@ -120,6 +125,8 @@ export default async function WhatsAppSettingsPage() {
             </div>
           </section>
         )}
+
+        {profilePicWorkspace && <ProfilePictureCard data={profilePicWorkspace} />}
       </div>
     </PortalPage>
   );

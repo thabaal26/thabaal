@@ -103,10 +103,11 @@ function Logo({ size }: { size: "sm" | "md" }) {
 }
 
 /** The client's own logo (white-label), or its initials. */
-function ClientMark({ logoUrl, name }: { logoUrl?: string | null; name: string }) {
+function ClientMark({ logoUrl, name, size = "md" }: { logoUrl?: string | null; name: string; size?: "sm" | "md" }) {
+  const sz = size === "sm" ? "size-7" : "size-8";
   if (logoUrl) {
     // eslint-disable-next-line @next/next/no-img-element -- admin-supplied path or URL of any size
-    return <img src={logoUrl} alt="" data-keep className="size-8 shrink-0 rounded-control object-cover ring-1 ring-line" />;
+    return <img src={logoUrl} alt="" data-keep className={`${sz} shrink-0 rounded-control object-cover ring-1 ring-line`} />;
   }
   const initials =
     name
@@ -115,7 +116,7 @@ function ClientMark({ logoUrl, name }: { logoUrl?: string | null; name: string }
       .join("")
       .slice(0, 2)
       .toUpperCase() || "?";
-  return <span className="grid size-8 shrink-0 place-items-center rounded-control bg-brand-soft text-xs font-bold text-ink ring-1 ring-line">{initials}</span>;
+  return <span className={`grid ${sz} shrink-0 place-items-center rounded-control bg-brand-soft text-xs font-bold text-ink ring-1 ring-line`}>{initials}</span>;
 }
 
 export default async function DashboardLayout({ children }: LayoutProps<"/dashboard">) {
@@ -278,10 +279,20 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
                 </HeaderClientSwitcher>
               ) : (
                 // Under 360px there's no room for a readable name next to the controls; the page title has it.
-                <div className="min-w-0 flex-1 text-right [@media(max-width:359px)]:invisible">
-                  <p className="truncate text-xs font-semibold leading-tight text-ink">{name}</p>
-                  {status && <div className="flex justify-end text-2xs leading-tight">{status}</div>}
-                </div>
+                <Link
+                  href="/dashboard/settings#profile-picture"
+                  className="flex min-w-0 flex-1 items-center justify-end gap-2 rounded-lg px-1 py-0.5 transition hover:bg-sunken [@media(max-width:359px)]:invisible"
+                >
+                  <div className="min-w-0 text-right">
+                    <p className="truncate text-xs font-semibold leading-tight text-ink">{name}</p>
+                    {status && <div className="flex justify-end text-2xs leading-tight">{status}</div>}
+                  </div>
+                  {client && (
+                    <span className="hidden shrink-0 sm:inline-flex">
+                      <ClientMark logoUrl={client.logoUrl} name={name} size="sm" />
+                    </span>
+                  )}
+                </Link>
               )}
               {/* 40px tap targets on phones; the light/dark switch lives in Settings there, to leave room for the name. */}
               <LanguageSwitch size="sm" className="h-11 shrink-0 max-sm:hidden [&>button]:min-h-10 [&>button]:min-w-10" />
