@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useTransition } from "react";
+import { useEffect, useRef, useState, useTransition } from "react";
 import { useRouter } from "next/navigation";
 import { AlertTriangle, CheckCircle2, Copy, ExternalLink, FileText, Phone, Reply, Search, Send, ShoppingBag, X } from "@/components/icons";
 import Link from "@/components/intent-link";
@@ -86,6 +86,9 @@ export function TemplatePickerModal({
   const [senderId, setSenderId] = useState<string>(numbers[0]?.id ?? "");
   const [otpCode, setOtpCode] = useState("");
   const [varOverridesByTpl, setVarOverridesByTpl] = useState<Record<string, Record<string, string>>>({});
+  const [expandedPreviewTplId, setExpandedPreviewTplId] = useState<string | null>(null);
+  const [previewRatio, setPreviewRatio] = useState<number | null>(null);
+  const previewImgRef = useRef<HTMLImageElement | null>(null);
   const [sending, startSend] = useTransition();
 
   useEffect(() => {
@@ -94,6 +97,15 @@ export function TemplatePickerModal({
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [open, onClose]);
+
+  useEffect(() => {
+    setPreviewRatio(null);
+    if (!open) return;
+    const img = previewImgRef.current;
+    if (img?.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setPreviewRatio(img.naturalWidth / img.naturalHeight);
+    }
+  }, [open, selectedId, cat, search]);
 
   if (!open) return null;
 
@@ -186,7 +198,7 @@ export function TemplatePickerModal({
   return (
     <div className="wa-tpl-backdrop" role="dialog" aria-modal="true" aria-label="Send WhatsApp Template" onClick={onClose}>
       <div className="wa-tpl-modal" onClick={(e) => e.stopPropagation()}>
-        <header className="flex items-center justify-between gap-3 border-b border-line px-4 py-3">
+        <header className="flex items-center justify-between gap-3 border-b border-line px-3 py-2 sm:px-4 sm:py-3">
           <div>
             <h3 className="text-base font-bold text-ink">
               {isTamil ? "WhatsApp டெம்ப்ளேட் அனுப்பு" : "Send WhatsApp Template"}
@@ -232,7 +244,7 @@ export function TemplatePickerModal({
                     type="button"
                     onClick={() => setCat(k)}
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold transition ${
-                      cat === k ? "bg-mango text-[#10283B]" : "bg-sunken text-muted hover:text-ink"
+                      cat === k ? "bg-[#FFC329] text-[#10283B]" : "bg-sunken text-muted hover:text-ink"
                     }`}
                   >
                     {k === "ALL" ? (isTamil ? "அனைத்தும்" : "All") : k.charAt(0) + k.slice(1).toLowerCase()}
@@ -275,44 +287,95 @@ export function TemplatePickerModal({
           <div className="flex flex-col min-h-0">
             <div className="wa-tpl-preview-wall flex-1">
               {activeTemplate && rendered ? (
-                <div className="mx-auto w-full max-w-[400px]">
-                  <div className="rounded-[10px] bg-[#D9FDD3] dark:bg-[#005C4B] text-[#111B21] dark:text-[#E9EDEF] shadow-sm overflow-hidden">
-                    {activeTemplate.headerType === "IMAGE" && (
-                      headerImg ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={headerImg} alt="Template header" className="w-full max-h-52 object-cover" />
-                      ) : (
-                        <div className="flex items-center gap-2 bg-black/5 px-3 py-3 text-xs text-muted">
-                          <FileText className="size-4" /> Image header required (set in Templates or Branding)
-                        </div>
-                      )
-                    )}
-                    <div className="px-3 py-2.5 space-y-1.5">
-                      <p className="text-[10.5px] font-semibold uppercase tracking-wide opacity-65">
-                        {templateLabel(activeTemplate.name)} · {activeTemplate.language}
-                      </p>
-                      {activeTemplate.headerType === "TEXT" && rendered.header && (
-                        <p className="font-bold text-sm leading-snug">{rendered.header}</p>
-                      )}
-                      <p className="whitespace-pre-wrap text-[13.5px] leading-relaxed">{rendered.body}</p>
-                      {rendered.footer && <p className="text-[11px] opacity-75">{rendered.footer}</p>}
-                      <p className="text-right text-[10.5px] opacity-70">Now · ✓✓</p>
-                    </div>
-                    {buttons.length > 0 && (
-                      <div className="border-t border-black/10 dark:border-white/10 divide-y divide-black/10 dark:divide-white/10">
-                        {buttons.map((b, idx) => {
-                          const Icon = BTN_IC[b.type] ?? ExternalLink;
-                          return (
-                            <div key={idx} className="flex items-center justify-center gap-1.5 py-2 px-3 text-xs font-semibold text-[#008069] dark:text-[#25d366]">
-                              <Icon className="size-3.5 shrink-0" />
-                              <span>{b.text}</span>
+                (() => {
+                  const compactBody = rendered.body.trim().replace(/\r?\n\s*\r?\n+/g, "\n");
+                  const previewBodyLong =
+                    compactBody.length > (headerImg ? 135 : 260) ||
+                    compactBody.split(/\r?\n/).length > (headerImg ? 3 : 6);
+                  const previewExpanded = expandedPreviewTplId === activeTemplate.id;
+                  const displayBody = previewBodyLong && !previewExpanded ? compactBody : rendered.body;
+                  const ratioClamped = previewRatio !== null ? Math.max(0.6, Math.min(2.2, previewRatio)) : 1.15;
+                  const bubbleStyle = headerImg
+                    ? { width: `min(290px, max(164px, ${Math.round(164 * ratioClamped)}px))`, maxWidth: "100%" }
+                    : { width: "min(340px, 100%)", maxWidth: "100%" };
+                  return (
+                    <div className="mx-auto" style={bubbleStyle}>
+                      <div className="rounded-[10px] bg-[#D9FDD3] dark:bg-[#005C4B] text-[#111B21] dark:text-[#E9EDEF] shadow-sm overflow-hidden">
+                        {activeTemplate.headerType === "IMAGE" && (
+                          headerImg ? (
+                            // eslint-disable-next-line @next/next/no-img-element
+                            <img
+                              ref={previewImgRef}
+                              src={headerImg}
+                              alt="Template header"
+                              onLoad={(e) => {
+                                if (e.currentTarget.naturalWidth && e.currentTarget.naturalHeight) {
+                                  setPreviewRatio(e.currentTarget.naturalWidth / e.currentTarget.naturalHeight);
+                                }
+                              }}
+                              className="block w-full h-auto"
+                            />
+                          ) : (
+                            <div className="flex items-center gap-2 bg-black/5 px-3 py-3 text-xs text-muted">
+                              <FileText className="size-4" /> Image header required (set in Templates or Branding)
                             </div>
-                          );
-                        })}
+                          )
+                        )}
+                        <div className="px-2.5 py-1.5 space-y-1">
+                          <p className="text-[10px] font-semibold uppercase tracking-wide opacity-65">
+                            {templateLabel(activeTemplate.name)} · {activeTemplate.language}
+                          </p>
+                          {activeTemplate.headerType === "TEXT" && rendered.header && (
+                            <p className="font-bold text-[13px] leading-snug">{rendered.header}</p>
+                          )}
+                          <p
+                            className={`whitespace-pre-wrap text-[12.5px] leading-[1.33] ${
+                              previewBodyLong && !previewExpanded
+                                ? headerImg
+                                  ? "line-clamp-3"
+                                  : "line-clamp-6"
+                                : ""
+                            }`}
+                          >
+                            {displayBody}
+                          </p>
+                          {previewBodyLong && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedPreviewTplId(previewExpanded ? null : activeTemplate.id)
+                              }
+                              className="text-left text-[11.8px] font-semibold text-[#008069] dark:text-[#25d366] hover:underline"
+                            >
+                              {previewExpanded
+                                ? isTamil
+                                  ? "சுருக்கு"
+                                  : "Show less"
+                                : isTamil
+                                  ? "மேலும் படிக்க"
+                                  : "Read more"}
+                            </button>
+                          )}
+                          {rendered.footer && <p className="text-[11px] opacity-75">{rendered.footer}</p>}
+                          <p className="text-right text-[10.5px] opacity-70">Now · ✓✓</p>
+                        </div>
+                        {buttons.length > 0 && (
+                          <div className="border-t border-black/10 dark:border-white/10 divide-y divide-black/10 dark:divide-white/10">
+                            {buttons.map((b, idx) => {
+                              const Icon = BTN_IC[b.type] ?? ExternalLink;
+                              return (
+                                <div key={idx} className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-[12px] font-semibold text-[#008069] dark:text-[#25d366]">
+                                  <Icon className="size-3.5 shrink-0" />
+                                  <span>{b.text}</span>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
-                    )}
-                  </div>
-                </div>
+                    </div>
+                  );
+                })()
               ) : (
                 <div className="m-auto text-xs text-muted">Select a template to preview</div>
               )}
@@ -367,7 +430,7 @@ export function TemplatePickerModal({
             )}
 
             {activeTemplate && (
-              <div className="border-t border-line bg-panel p-3 flex flex-wrap items-end gap-3">
+              <div className="border-t border-line bg-panel p-2.5 sm:p-3 flex flex-wrap items-end gap-2 sm:gap-3">
                 {usableNumbers.length > 0 && (
                   <div className="min-w-[160px] flex-1">
                     <label className="block text-[11px] font-semibold text-muted mb-1">

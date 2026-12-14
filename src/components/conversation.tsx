@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Check,
   CheckCheck,
@@ -144,6 +144,85 @@ function formatWa(text: string): ReactNode[] {
   });
 }
 
+function compactBlankLines(text: string): string {
+  return text.trim().replace(/\r?\n\s*\r?\n+/g, "\n");
+}
+
+function shouldCollapseTemplateBody(text: string, hasMedia: boolean): boolean {
+  const normalized = compactBlankLines(text);
+  if (!normalized) return false;
+  const maxChars = hasMedia ? 135 : 260;
+  const maxLines = hasMedia ? 3 : 6;
+  if (normalized.length > maxChars) return true;
+  return normalized.split(/\r?\n/).length > maxLines;
+}
+
+/** Keeps tall promotional & text template messages compact in chat view while letting agents toggle exact full copy inline. */
+function ExpandableTemplateBody({
+  text,
+  hasMedia,
+}: {
+  text: string;
+  hasMedia: boolean;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const collapsible = shouldCollapseTemplateBody(text, hasMedia);
+  const clamped = collapsible && !expanded;
+  const displayBody = clamped ? compactBlankLines(text) : text;
+
+  return (
+    <>
+      <div
+        className={cn(
+          "wa-template-body",
+          clamped && "wa-template-body--clamped",
+          clamped && !hasMedia && "wa-template-body--clamped-text",
+        )}
+      >
+        {formatWa(displayBody)}
+      </div>
+      {collapsible && (
+        <button
+          type="button"
+          className="wa-template-toggle"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {expanded ? <T ta="சுருக்கு">Show less</T> : <T ta="மேலும் படிக்க">Read more</T>}
+        </button>
+      )}
+    </>
+  );
+}
+
+/** Measures loaded header flyer aspect ratio so marketing template bubbles scale proportionally while keeping full-width top images uncropped. */
+function useTemplateMediaAspect(mediaKey?: string | null) {
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const [ratio, setRatio] = useState<number | null>(null);
+
+  useEffect(() => {
+    setRatio(null);
+    const img = cardRef.current?.querySelector(".wa-template-media img") as HTMLImageElement | null;
+    if (img?.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      setRatio(img.naturalWidth / img.naturalHeight);
+    }
+  }, [mediaKey]);
+
+  const handleLoadCapture = (e: React.SyntheticEvent<HTMLDivElement>) => {
+    const target = e.target;
+    if (target instanceof HTMLImageElement && target.naturalWidth > 0 && target.naturalHeight > 0) {
+      setRatio(target.naturalWidth / target.naturalHeight);
+    }
+  };
+
+  const cardStyle =
+    ratio !== null
+      ? ({ "--tpl-img-ratio": String(Math.max(0.6, Math.min(2.2, ratio))) } as CSSProperties)
+      : undefined;
+
+  return { cardRef, cardStyle, handleLoadCapture };
+}
+
 const BTN_ICON: Record<string, React.ComponentType<{ className?: string }>> = {
   QUICK_REPLY: Reply,
   URL: ExternalLink,
@@ -280,6 +359,7 @@ function HistoricalTemplateCard({
 }) {
   const header = snapshot.header;
   const mediaUrl = safeHistoricalUrl(header?.media?.storageKey || header?.media?.filename);
+  const { cardRef, cardStyle, handleLoadCapture } = useTemplateMediaAspect(mediaUrl);
   const isLegacy = integritySource === "LEGACY_BACKFILL" || integritySource === "LEGACY_CAPTURE";
   const provenanceText =
     integritySource === "LEGACY_BACKFILL"
@@ -289,7 +369,12 @@ function HistoricalTemplateCard({
   const hasQuotedMediaFallback = snapshot.provenance?.mediaDisposition === "MISSING_AT_BACKFILL";
 
   return (
-    <div className={cn("wa-template-card", isLegacy && "wa-template-card-legacy")}>
+    <div
+      ref={cardRef}
+      onLoadCapture={handleLoadCapture}
+      style={cardStyle}
+      className={cn("wa-template-card", isLegacy && "wa-template-card-legacy")}
+    >
       {header?.kind === "IMAGE" && (
         <HistoricalTemplateImage
           src={mediaUrl}
@@ -316,7 +401,10 @@ function HistoricalTemplateCard({
         <div className="wa-template-header-text">{formatWa(header.text)}</div>
       )}
       <div className="wa-template-content">
-        <div className="wa-template-body">{formatWa(snapshot.body.text)}</div>
+        <ExpandableTemplateBody
+          text={snapshot.body.text}
+          hasMedia={header?.kind === "IMAGE" || header?.kind === "VIDEO"}
+        />
         {snapshot.footer?.text && <div className="wa-template-footer">{snapshot.footer.text}</div>}
         <div className="wa-meta wa-meta--template">
           <span className="wa-template-label" title={templateTitle}>
@@ -411,7 +499,9 @@ function InteractiveMessageCard({
   const legacyNote = "Button layout inferred from fixed WhatsApp interactive message type; original interactive payload was not stored.";
 
   return (
-    <div className={cn("wa-template-card", isLegacyStatic && "wa-template-card-legacy")}>
+    <div
+      className={cn("wa-template-card", isLegacyStatic && "wa-template-card-legacy")}
+    >
       {snapshot.header?.kind === "TEXT" && snapshot.header.text && (
         <div className="wa-template-header-text">{formatWa(snapshot.header.text)}</div>
       )}
@@ -431,7 +521,10 @@ function InteractiveMessageCard({
             </button>
           )}
         </p>
-        <div className="wa-template-body">{formatWa(snapshot.body.text)}</div>
+        <ExpandableTemplateBody
+          text={snapshot.body.text}
+          hasMedia={snapshot.header?.kind === "IMAGE" || snapshot.header?.kind === "VIDEO"}
+        />
         {snapshot.footer?.text && <div className="wa-template-footer">{snapshot.footer.text}</div>}
         <div className="wa-meta wa-meta--template">
           <span className="wa-meta-time">

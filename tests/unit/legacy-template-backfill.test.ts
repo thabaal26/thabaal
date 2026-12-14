@@ -287,7 +287,7 @@ test("Historical template backfill integrity", async (t) => {
     assert.ok(convSource.includes("LEGACY_TEMPLATE_BACKFILL"));
   });
 
-  await t.test("12. CSS provides flush promotional card rules and multi-viewport rules without truncating flyers", () => {
+  await t.test("12. CSS provides flush promotional card rules and multi-viewport ratio-adaptive sizing without empty bars or cropping", () => {
     const cssSource = fs.readFileSync(
       path.resolve(process.cwd(), "src/app/(portal)/dashboard/replies/chats.css"),
       "utf8",
@@ -295,7 +295,8 @@ test("Historical template backfill integrity", async (t) => {
     assert.ok(cssSource.includes(".wa-b--template"));
     assert.ok(cssSource.includes(".wa-template-media-fallback"));
     assert.ok(cssSource.includes(".wa-history-info"));
-    assert.ok(cssSource.includes("max-height:none"));
+    assert.ok(cssSource.includes(".wa-template-media img{display:block;width:100%;height:auto"));
+    assert.ok(cssSource.includes("--tpl-img-ratio"));
     assert.ok(cssSource.includes("@media (min-width:1800px)"));
     assert.ok(cssSource.includes("@media (max-width:374px)"));
   });
