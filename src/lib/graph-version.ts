@@ -20,7 +20,8 @@ export function normalizeGraphVersion(raw?: string | null): SupportedGraphVersio
   if (trimmed && (SUPPORTED_GRAPH_VERSIONS as readonly string[]).includes(trimmed)) {
     return trimmed as SupportedGraphVersion;
   }
-  const envVersion = process.env.META_GRAPH_VERSION?.trim();
+  const envVersion =
+    process.env.META_PLATFORM_GRAPH_API_VERSION?.trim() || process.env.META_GRAPH_VERSION?.trim();
   if (envVersion && (SUPPORTED_GRAPH_VERSIONS as readonly string[]).includes(envVersion)) {
     return envVersion as SupportedGraphVersion;
   }
@@ -102,5 +103,40 @@ export const META_ENDPOINTS: Record<string, MetaEndpointMeta> = {
     requiredPermission: "whatsapp_business_messaging",
     requiredAssetAccess: "Phone Number Asset",
     description: "Uploads binary media payloads directly to WhatsApp media storage",
+  },
+  BUSINESS_PORTFOLIO_DETAILS: {
+    method: "GET",
+    pathPattern: "{business_id}?fields=id,name,verification_status",
+    requiredPermission: "business_management",
+    requiredAssetAccess: "Meta Business Portfolio",
+    description: "Reads authorized Business Portfolio identity and Meta business verification status",
+  },
+  BUSINESS_OWNED_WABAS: {
+    method: "GET",
+    pathPattern: "{business_id}/owned_whatsapp_business_accounts?fields=id,name,currency,timezone_id,account_review_status",
+    requiredPermission: "business_management",
+    requiredAssetAccess: "Meta Business Portfolio",
+    description: "Lists WhatsApp Business Accounts owned by the authorized Business Portfolio",
+  },
+  BUSINESS_CLIENT_WABAS: {
+    method: "GET",
+    pathPattern: "{business_id}/client_whatsapp_business_accounts?fields=id,name,currency,timezone_id,account_review_status",
+    requiredPermission: "business_management",
+    requiredAssetAccess: "Meta Business Portfolio",
+    description: "Lists client-shared WhatsApp Business Accounts managed under the Business Portfolio",
+  },
+  BUSINESS_OWNED_CATALOGS: {
+    method: "GET",
+    pathPattern: "{business_id}/owned_product_catalogs?fields=id,name,vertical",
+    requiredPermission: "business_management",
+    requiredAssetAccess: "Meta Business Portfolio",
+    description: "Lists product catalogs owned by the authorized Meta Business Portfolio",
+  },
+  WABA_CONNECTED_CATALOGS: {
+    method: "GET",
+    pathPattern: "{waba_id}/product_catalogs?fields=id,name,vertical",
+    requiredPermission: "catalog_management",
+    requiredAssetAccess: "WhatsApp Business Account (WABA)",
+    description: "Lists product catalogs currently linked to a WhatsApp Business Account",
   },
 };

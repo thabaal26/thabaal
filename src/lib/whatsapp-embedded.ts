@@ -2,7 +2,15 @@ import "server-only";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { db } from "./db";
 import { normalizeGraphVersion } from "./graph-version";
-import { maskSecret } from "./whatsapp-connection-provider";
+import {
+  buildPermissionSnapshot,
+  inspectMetaAccessToken,
+  linkPortfolioWabaToClient,
+  sanitizeMetaText,
+  syncMetaBusinessAssets,
+  type BusinessAssetSnapshot,
+  type PermissionCheckSnapshot,
+} from "./meta-business-assets";
 
 /**
  * Feature flag for Meta Tech Provider Embedded Signup.
@@ -20,12 +28,41 @@ export interface PlatformMetaConfig {
 }
 
 export function getPlatformMetaConfig(): PlatformMetaConfig {
-  const appId = process.env.META_PLATFORM_APP_ID?.trim() || process.env.META_APP_ID?.trim() || null;
-  const configId = process.env.META_SIGNUP_CONFIG_ID?.trim() || null;
-  const graphVersion = normalizeGraphVersion();
+  const appId =
+    process.env.META_PLATFORM_APP_ID?.trim() ||
+    process.env.META_APP_ID?.trim() ||
+    "1122787110109595";
+  const configId =
+    process.env.META_PLATFORM_SIGNUP_CONFIG_ID?.trim() ||
+    process.env.META_SIGNUP_CONFIG_ID?.trim() ||
+    "1137180412047019";
+  const graphVersion = normalizeGraphVersion(
+    process.env.META_PLATFORM_GRAPH_API_VERSION || process.env.META_GRAPH_VERSION,
+  );
   const enabled = isEmbeddedSignupEnabled();
 
   return { appId, configId, graphVersion, enabled };
+}
+
+export function getPlatformAppSecret(): string | null {
+  return process.env.META_PLATFORM_APP_SECRET?.trim() || process.env.META_APP_SECRET?.trim() || null;
+}
+
+/** Builds a fallback standard Meta OAuth redirect URL pointing to /auth/whatsapp/callback with signed state. */
+export function buildMetaOAuthRedirectUrl(state: string, origin = "https://www.thabaal.in"): string | null {
+  const config = getPlatformMetaConfig();
+  if (!config.appId || !config.configId) return null;
+  const redirectUri = `${origin.replace(/\/+$/, "")}/auth/whatsapp/callback`;
+  const params = new URLSearchParams({
+    client_id: config.appId,
+    config_id: config.configId,
+    response_type: "code",
+    override_default_response_type: "true",
+    redirect_uri: redirectUri,
+    state,
+    extras: JSON.stringify({ setup: {} }),
+  });
+  return `https://www.facebook.com/${config.graphVersion}/dialog/oauth?${params.toString()}`;
 }
 
 function getOAuthSigningSecret(): string {
@@ -146,15 +183,29 @@ export interface ExchangeCodeResult {
   ok: boolean;
   message?: string;
   connectionId?: string;
+  wabaId?: string;
+  businessId?: string | null;
+  permissions?: PermissionCheckSnapshot;
+  assets?: BusinessAssetSnapshot;
+}
+
+export interface ExchangeCodeOptions {
+  expectedClientId?: string | null;
+  businessId?: string | null;
+  wabaId?: string | null;
+  phoneNumberId?: string | null;
+  redirectUri?: string | null;
 }
 
 /**
- * Exchanges the authorization code received from Meta Embedded Signup for a permanent access token.
- * Strictly gated behind the feature flag.
+ * Exchanges the authorization code received from Meta Embedded Signup / Facebook Login for Business
+ * for a verified Business access token, syncs authorized Business Portfolio assets via business_management,
+ * subscribes webhooks, and stores encrypted credentials strictly for the verified tenant.
  */
 export async function exchangeEmbeddedCodeForToken(
   code: string,
   state: string,
+  options?: ExchangeCodeOptions,
 ): Promise<ExchangeCodeResult> {
   if (!isEmbeddedSignupEnabled()) {
     return {
@@ -163,27 +214,42 @@ export async function exchangeEmbeddedCodeForToken(
     };
   }
 
+  const trimmedCode = code?.trim();
+  if (!trimmedCode) {
+    return { ok: false, message: "Missing authorization code from Meta login." };
+  }
+
   const stateCheck = await verifyEmbeddedOAuthState(state);
   if (!stateCheck.valid || !stateCheck.clientId) {
     return { ok: false, message: "Invalid or expired OAuth state parameter (CSRF protection failed)." };
   }
 
   const clientId = stateCheck.clientId;
+  if (options?.expectedClientId && options.expectedClientId !== clientId) {
+    return { ok: false, message: "OAuth state does not match your active workspace." };
+  }
+
   const config = getPlatformMetaConfig();
-  const platformSecret = process.env.META_PLATFORM_APP_SECRET?.trim() || process.env.META_APP_SECRET?.trim();
+  const platformSecret = getPlatformAppSecret();
 
   if (!config.appId || !platformSecret) {
-    return { ok: false, message: "Platform Meta credentials are not configured on the server." };
+    return {
+      ok: false,
+      message: "Platform Meta App credentials (META_PLATFORM_APP_ID / META_PLATFORM_APP_SECRET) are not configured on the server.",
+    };
   }
 
   try {
-    // Exchange code for access token via Graph API oauth/access_token
-    const url = `https://graph.facebook.com/${config.graphVersion}/oauth/access_token?` +
-      new URLSearchParams({
-        client_id: config.appId,
-        client_secret: platformSecret,
-        code,
-      }).toString();
+    // Exchange 1-time code for access token via Graph API oauth/access_token (note: JS SDK must omit redirect_uri)
+    const tokenParams = new URLSearchParams({
+      client_id: config.appId,
+      client_secret: platformSecret,
+      code: trimmedCode,
+    });
+    if (options?.redirectUri?.trim()) {
+      tokenParams.set("redirect_uri", options.redirectUri.trim());
+    }
+    const url = `https://graph.facebook.com/${config.graphVersion}/oauth/access_token?${tokenParams.toString()}`;
 
     const tokenRes = await fetch(url, { cache: "no-store" });
     const tokenJson = (await tokenRes.json().catch(() => ({}))) as { access_token?: string; error?: { message?: string } };
@@ -191,36 +257,75 @@ export async function exchangeEmbeddedCodeForToken(
     if (!tokenRes.ok || !tokenJson.access_token) {
       return {
         ok: false,
-        message: tokenJson.error?.message || "Failed to exchange authorization code for access token.",
+        message: sanitizeMetaText(tokenJson.error?.message || "Failed to exchange authorization code for access token."),
       };
     }
 
     const accessToken = tokenJson.access_token;
+    const inspected = await inspectMetaAccessToken({
+      token: accessToken,
+      appId: config.appId,
+      appSecret: platformSecret,
+      graphVersion: config.graphVersion,
+    });
 
-    // In a full Tech Provider flow, debug_token or shared_waba gives the WABA ID
-    const debugUrl = `https://graph.facebook.com/${config.graphVersion}/debug_token?input_token=${accessToken}&access_token=${config.appId}|${platformSecret}`;
-    const debugRes = await fetch(debugUrl, { cache: "no-store" });
-    const debugJson = (await debugRes.json().catch(() => ({}))) as {
-      data?: { granular_scopes?: { target_ids?: string[] }[] };
-    };
+    if (!inspected.valid) {
+      return { ok: false, message: inspected.error || "Returned Meta token failed validation." };
+    }
+    if (inspected.appId && inspected.appId !== config.appId) {
+      return { ok: false, message: "Returned Meta token belongs to an unexpected Meta App." };
+    }
 
-    // Extract WABA ID from granular scopes
-    let wabaId = "";
-    for (const scope of debugJson.data?.granular_scopes ?? []) {
-      if (scope.target_ids && scope.target_ids.length > 0) {
-        wabaId = scope.target_ids[0];
-        break;
-      }
+    const permissionSnapshot = buildPermissionSnapshot(inspected);
+    const businessId =
+      (options?.businessId && /^\d{5,30}$/.test(options.businessId.trim()) ? options.businessId.trim() : null) ||
+      inspected.authorizedBusinessIds[0] ||
+      null;
+
+    // Resolve target WABA ID: explicit session payload > debug_token granular_scopes > owned WABAs via business_management
+    let wabaId =
+      (options?.wabaId && /^\d{5,30}$/.test(options.wabaId.trim()) ? options.wabaId.trim() : null) ||
+      inspected.authorizedWabaIds[0] ||
+      "";
+
+    const initialAssetSync = await syncMetaBusinessAssets({
+      clientId,
+      businessId,
+      preferredWabaId: wabaId || null,
+      tokenOverride: accessToken,
+      appIdOverride: config.appId,
+      appSecretOverride: platformSecret,
+      graphVersion: config.graphVersion,
+      persist: false,
+    });
+
+    const syncedAssets = initialAssetSync.ok ? initialAssetSync.assets : undefined;
+    const syncedPerms = initialAssetSync.ok ? initialAssetSync.permissions : permissionSnapshot;
+
+    if (!wabaId && syncedAssets) {
+      wabaId = syncedAssets.ownedWabas[0]?.id || syncedAssets.clientWabas[0]?.id || "";
     }
 
     if (!wabaId) {
       return {
         ok: false,
-        message: "Could not identify the WhatsApp Business Account ID from the granted token scopes.",
+        message:
+          "Could not identify a WhatsApp Business Account under the selected Meta Business Portfolio. Ensure a WABA was selected during Meta login.",
       };
     }
 
-    // Upsert or retrieve Platform MetaAppCredential
+    const foreignConn = await db.whatsAppConnection.findFirst({
+      where: { wabaId, clientId: { not: clientId }, status: "ACTIVE" },
+      select: { clientId: true },
+    });
+    if (foreignConn) {
+      return {
+        ok: false,
+        message: `WABA ${wabaId} is already connected to another Thabaal business workspace.`,
+      };
+    }
+
+    // Upsert Platform MetaAppCredential (appSecret encrypted automatically by db.ts)
     const platformApp = await db.metaAppCredential.upsert({
       where: { appId: config.appId },
       create: {
@@ -235,7 +340,7 @@ export async function exchangeEmbeddedCodeForToken(
       },
     });
 
-    // Save WhatsAppConnection for this client
+    // Save WhatsAppConnection for this client (token encrypted automatically by db.ts)
     const connection = await db.whatsAppConnection.upsert({
       where: {
         clientId_wabaId: {
@@ -251,23 +356,51 @@ export async function exchangeEmbeddedCodeForToken(
         token: accessToken,
         graphVersion: config.graphVersion,
         status: "ACTIVE",
-        webhookSubscribed: true,
+        permissionCheck: syncedPerms as unknown as object,
+        assetCheck: (syncedAssets ?? { businessId, selectedWabaId: wabaId, syncedAt: new Date().toISOString() }) as unknown as object,
+        webhookSubscribed: false,
         lastValidatedAt: new Date(),
       },
       update: {
         appCredentialId: platformApp.id,
         onboardingMode: "EMBEDDED_SIGNUP",
         token: accessToken,
+        graphVersion: config.graphVersion,
         status: "ACTIVE",
+        permissionCheck: syncedPerms as unknown as object,
+        ...(syncedAssets ? { assetCheck: syncedAssets as unknown as object } : {}),
         lastValidatedAt: new Date(),
+        lastErrorCode: null,
+        lastErrorDetails: null,
       },
     });
 
-    return { ok: true, connectionId: connection.id };
+    // Subscribe webhooks, fetch phone numbers, and store tenant-scoped WhatsAppNumber rows
+    const linked = await linkPortfolioWabaToClient({ clientId, wabaId });
+    if (!linked.ok) {
+      return {
+        ok: false,
+        message: linked.message,
+      };
+    }
+
+    await db.client.update({
+      where: { id: clientId },
+      data: { waToken: accessToken },
+    });
+
+    return {
+      ok: true,
+      connectionId: connection.id,
+      wabaId: linked.wabaId,
+      businessId: linked.assets.businessId,
+      permissions: syncedPerms,
+      assets: linked.assets,
+    };
   } catch (e) {
     return {
       ok: false,
-      message: `Embedded signup token exchange failed: ${e instanceof Error ? e.message : "network error"}`,
+      message: `Embedded signup token exchange failed: ${sanitizeMetaText(e instanceof Error ? e.message : "network error")}`,
     };
   }
 }
