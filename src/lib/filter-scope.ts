@@ -1,7 +1,10 @@
 import "server-only";
 import { cache } from "react";
+import { Prisma } from "@prisma/client";
 import { db } from "./db";
 import type { FilterState } from "./filters";
+import { isInternalCustomerTag, normalizeExtraFilters } from "./customer-tags";
+import { readFields, readValues } from "./custom-fields";
 import { catalogFor, catalogOrders, customerProducts, customersWithProducts, ordersWithProducts } from "./product-scope";
 import { SALE_WHERE } from "@/lib/sale";
 import { saleSql } from "@/lib/sale-sql";
@@ -23,6 +26,15 @@ export async function scopedCustomerIds(clientId: string, f: FilterState): Promi
     const rows = await db.customer.findMany({ where: { clientId, tags: { hasSome: f.tags } }, select: { id: true } });
     sets.push(new Set(rows.map((r) => r.id)));
   }
+  const extra = normalizeExtraFilters(f.extra);
+  for (const [key, vals] of Object.entries(extra)) {
+    const matched = await db.$queryRaw<{ id: string }[]>`
+      SELECT id FROM "Customer"
+      WHERE "clientId" = ${clientId} AND "deletedAt" IS NULL
+        AND ("extra"->>${key}) IN (${Prisma.join(vals)})
+    `;
+    sets.push(new Set(matched.map((r) => r.id)));
+  }
   if (f.area) {
     const where =
       f.area === "none" ? { location: null } : f.area.startsWith("region:") ? { region: f.area.slice(7) } : f.area.startsWith("loc:") ? { location: f.area.slice(4) } : {};
@@ -43,31 +55,82 @@ export async function scopedCustomerIds(clientId: string, f: FilterState): Promi
 }
 
 export type FilterOption = { value: string; label: string; hint?: string };
+export type CustomFieldFilterGroup = { key: string; label: string; values: FilterOption[] };
 export type FilterOptions = {
   products: FilterOption[];
   customers: FilterOption[];
   tags: FilterOption[];
   areas: FilterOption[];
   campaigns: FilterOption[];
+  customFields?: CustomFieldFilterGroup[];
 };
+
+const plainTag = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, "");
 
 /** The choices the filter panel offers for this client, most used first. */
 export const filterOptions = cache(async (clientId: string): Promise<FilterOptions> => {
-  const [products, regions, locations] = await Promise.all([
+  const [products, regions, locations, clientRow, rawTags, rawExtra] = await Promise.all([
     productChoices(clientId),
-    db.customer.groupBy({ by: ["region"], where: { clientId, region: { not: null } }, _count: true }),
-    db.customer.groupBy({ by: ["location"], where: { clientId, location: { not: null } }, _count: true, orderBy: { _count: { location: "desc" } }, take: 60 }),
+    db.customer.groupBy({ by: ["region"], where: { clientId, region: { not: null }, deletedAt: null }, _count: true }),
+    db.customer.groupBy({ by: ["location"], where: { clientId, location: { not: null }, deletedAt: null }, _count: true, orderBy: { _count: { location: "desc" } }, take: 60 }),
+    db.client.findUnique({ where: { id: clientId }, select: { name: true, customFields: true } }),
+    db.$queryRaw<{ tag: string; cnt: bigint }[]>`
+      SELECT t AS tag, count(*)::bigint AS cnt
+      FROM "Customer" c, unnest(c.tags) AS t
+      WHERE c."clientId" = ${clientId} AND c."deletedAt" IS NULL
+      GROUP BY t
+      ORDER BY cnt DESC, t ASC
+      LIMIT 150
+    `,
+    db.$queryRaw<{ extra: unknown }[]>`
+      SELECT "extra" FROM "Customer"
+      WHERE "clientId" = ${clientId} AND "deletedAt" IS NULL AND "extra" IS NOT NULL
+      LIMIT 3000
+    `,
   ]);
+  const clientTagKey = clientRow?.name ? plainTag(clientRow.name) : "";
+  const tagRows: FilterOption[] = rawTags
+    .filter((r) => {
+      const t = r.tag.trim();
+      return t && !isInternalCustomerTag(t) && plainTag(t) !== clientTagKey;
+    })
+    .map((r) => {
+      const n = Number(r.cnt);
+      return { value: r.tag.trim(), label: r.tag.trim(), hint: `${n} customer${n === 1 ? "" : "s"}` };
+    });
+
+  const defs = readFields(clientRow?.customFields, "customer");
+  const labelByKey = new Map(defs.map((d) => [d.key, d.label]));
+  const countsByKey = new Map<string, Map<string, number>>();
+  for (const r of rawExtra) {
+    for (const [k, v] of Object.entries(readValues(r.extra))) {
+      if (!v) continue;
+      if (!countsByKey.has(k)) countsByKey.set(k, new Map());
+      const m = countsByKey.get(k)!;
+      m.set(v, (m.get(v) ?? 0) + 1);
+    }
+  }
+  const customFields: CustomFieldFilterGroup[] = [...countsByKey.entries()]
+    .map(([key, valCounts]) => {
+      const values = [...valCounts.entries()]
+        .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+        .slice(0, 60)
+        .map(([v, cnt]) => ({ value: v, label: v, hint: `${cnt} customer${cnt === 1 ? "" : "s"}` }));
+      return { key, label: labelByKey.get(key) ?? key.replace(/_/g, " "), values };
+    })
+    .filter((g) => g.values.length > 0);
+
   return {
     products,
     customers: [],
-    tags: [],
+    tags: tagRows,
     areas: [
       ...regions.map((r) => ({ value: `region:${r.region}`, label: r.region!, hint: `${r._count} customers · region` })),
       ...locations.map((l) => ({ value: `loc:${l.location}`, label: l.location!, hint: `${l._count} customers` })),
       { value: "none", label: "No location noted" },
     ],
     campaigns: [],
+    customFields,
   };
 });
 

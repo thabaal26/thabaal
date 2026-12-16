@@ -16,7 +16,7 @@ import { isShopClosed, opensAtText } from "./pay-settings";
 import { paySettingsFor } from "./pay-settings-server";
 import { replyContext } from "./payments";
 import { getSettings } from "./provider";
-import { senderFor } from "./senders";
+import { clientNumbers, numberConfig, senderFor } from "./senders";
 import { missingUploadedImages, uploadedImageId } from "./uploaded-image";
 import { bold, nameOf } from "./wa-text";
 import { sendCatalogMessage, sendTextMessage, type WaConfig } from "./whatsapp";
@@ -98,14 +98,14 @@ async function orderHistory(customerId: string) {
  * by the shop's name, or welcomes them back; "asked" (they asked for it) just shows the range.
  * `failed` is true only when WhatsApp itself refused the catalogue (e.g. no catalogue connected).
  */
-export async function sendCatalogueTo(customerId: string, mode: "asked" | "welcome" = "asked"): Promise<{ ok: boolean; message: string; failed?: boolean }> {
+export async function sendCatalogueTo(customerId: string, mode: "asked" | "welcome" = "asked", senderId?: string | null): Promise<{ ok: boolean; message: string; failed?: boolean }> {
   const c = await db.customer.findUnique({ where: { id: customerId }, select: { id: true, name: true, phone: true, clientId: true, optedOut: true, client: { select: { id: true, name: true, appearance: true } } } });
   if (!c) return { ok: false, message: "Customer not found." };
   if (c.optedOut) return { ok: false, message: "This customer opted out of messages." };
   // What the message needs, read together: the provider, their 24-hour window and our number, the shop's details.
   const [settings, { open, number, cfg }, pay, shop, history] = await Promise.all([
     getSettings(),
-    replyContext(c),
+    replyContext(c, senderId),
     paySettingsFor(c.clientId),
     mode === "welcome" ? shopInfoFor(c.clientId) : null,
     mode === "welcome" ? orderHistory(c.id) : null,
@@ -483,8 +483,8 @@ function forgetCatalog(clientId: string) {
 }
 
 /** The live catalogue from Meta: null in demo mode, a null catalogId when no catalogue is connected. Throws on Meta errors. */
-async function readLiveCatalog(clientId: string): Promise<{ catalogId: string | null; products: CatalogProductDetail[] } | null> {
-  const { cfg } = await senderFor(clientId);
+async function readLiveCatalog(clientId: string, senderId?: string | null): Promise<{ catalogId: string | null; products: CatalogProductDetail[] } | null> {
+  const { cfg } = await senderFor(clientId, senderId);
   if (!cfg.live) return null;
   const catalogId = await catalogIdFor(cfg);
   if (!catalogId) return { catalogId: null, products: [] };
@@ -503,18 +503,18 @@ async function readLiveCatalog(clientId: string): Promise<{ catalogId: string | 
   return { catalogId, products: out };
 }
 
-const cachedLiveCatalog = (clientId: string) =>
+const cachedLiveCatalog = (clientId: string, senderId?: string | null) =>
   process.env.NODE_ENV === "test"
-    ? readLiveCatalog(clientId)
-    : unstable_cache(() => readLiveCatalog(clientId), ["catalog-live", clientId], { revalidate: CATALOG_TTL_S, tags: [catalogTag(clientId)] })();
+    ? readLiveCatalog(clientId, senderId)
+    : unstable_cache(() => readLiveCatalog(clientId, senderId), ["catalog-live", clientId, senderId ?? "default"], { revalidate: CATALOG_TTL_S, tags: [catalogTag(clientId)] })();
 
 /** The client's catalogue products (live, at most a minute old). The only list of products. */
-export async function catalogProducts(clientId: string): Promise<CatalogProductDetail[]> {
-  return (await getCatalogWithProducts(clientId)).products;
+export async function catalogProducts(clientId: string, senderId?: string | null): Promise<CatalogProductDetail[]> {
+  return (await getCatalogWithProducts(clientId, senderId)).products;
 }
 
 /** Full catalogue products with stock, price, category and descriptions for the client (once per request). */
-export const getCatalogWithProducts = cache(async (clientId: string): Promise<{
+export const getCatalogWithProducts = cache(async (clientId: string, senderId?: string | null): Promise<{
   catalogId: string | null;
   products: CatalogProductDetail[];
   commerceManagerUrl: string | null;
@@ -522,13 +522,13 @@ export const getCatalogWithProducts = cache(async (clientId: string): Promise<{
   /** Meta couldn't be read just now (the list is empty for this request). */
   readError?: boolean;
 }> => {
-  const { cfg } = await senderFor(clientId);
+  const { cfg } = await senderFor(clientId, senderId);
   if (!cfg.live) {
     return { catalogId: null, products: demoProducts(clientId), commerceManagerUrl: "https://business.facebook.com/commerce_manager", isLive: false };
   }
 
   try {
-    const live = await cachedLiveCatalog(clientId);
+    const live = await cachedLiveCatalog(clientId, senderId);
     // Live: Meta is the only source of truth. Local demo edits are never layered on top.
     if (live?.catalogId) return { catalogId: live.catalogId, products: live.products, commerceManagerUrl: `https://business.facebook.com/commerce_manager/${live.catalogId}/products`, isLive: true };
     // A live account with no catalogue connected has no products; the demo list is only for demo mode.
@@ -541,9 +541,51 @@ export const getCatalogWithProducts = cache(async (clientId: string): Promise<{
   return { catalogId: null, products: demoProducts(clientId), commerceManagerUrl: "https://business.facebook.com/commerce_manager", isLive: false };
 });
 
+type CatalogTarget = { catalogId: string; cfg: WaConfig; businessAccountId: string; label: string };
+
+/** Distinct live Meta catalogues linked across all WABAs / phone numbers belonging to this client. */
+async function clientCatalogTargets(clientId: string): Promise<CatalogTarget[]> {
+  const [client, numbers] = await Promise.all([
+    db.client.findUnique({ where: { id: clientId }, select: { waToken: true } }),
+    clientNumbers(clientId),
+  ]);
+  const byWaba = new Map<string, { cfg: WaConfig; label: string }>();
+  for (const n of numbers) {
+    if (!byWaba.has(n.businessAccountId)) {
+      byWaba.set(n.businessAccountId, { cfg: numberConfig(n, client?.waToken ?? null), label: n.label });
+    }
+  }
+  const resolved = await Promise.all(
+    [...byWaba.entries()].map(async ([businessAccountId, entry]) => {
+      if (!entry.cfg.live) return null;
+      const catalogId = await catalogIdFor(entry.cfg).catch(() => null);
+      return catalogId ? { catalogId, cfg: entry.cfg, businessAccountId, label: entry.label } : null;
+    }),
+  );
+  const deduped = new Map<string, CatalogTarget>();
+  for (const item of resolved) {
+    if (item && !deduped.has(item.catalogId)) deduped.set(item.catalogId, item);
+  }
+  return [...deduped.values()];
+}
+
+async function applyAcrossCatalogTargets<T>(
+  items: T[],
+  fn: (item: T) => Promise<{ ok: boolean; pending?: boolean; message?: string; label: string }>,
+): Promise<{ total: number; succeeded: number; anyPending: boolean; errors: string[] }> {
+  let anyPending = false;
+  const errors: string[] = [];
+  for (const item of items) {
+    const r = await fn(item);
+    if (!r.ok) errors.push(`${r.label}: ${r.message ?? "Meta error"}`);
+    else if (r.pending) anyPending = true;
+  }
+  return { total: items.length, succeeded: items.length - errors.length, anyPending, errors };
+}
+
 type Result = { ok: boolean; message: string; metaUpdated: boolean };
 
-/** Updates a product's price, stock, name, description or photo, identified by its SKU. */
+/** Updates a product's price, stock, name, description or photo across every connected Meta catalogue for the client. */
 export async function updateCatalogProductItem(
   clientId: string,
   params: {
@@ -580,40 +622,54 @@ export async function updateCatalogProductItem(
   if (params.priceAmount !== undefined && !(params.priceAmount > 0)) return { ok: false, metaUpdated: false, message: "Enter a price above ₹0." };
 
   try {
-    const catalogId = await catalogIdFor(cfg);
-    if (!catalogId) return { ok: false, metaUpdated: false, message: "No catalogue is connected to this WhatsApp account in Meta." };
-    const current = await findByRetailerId(cfg, catalogId, params.retailerId);
-    if (!current) return { ok: false, metaUpdated: false, message: `${params.retailerId} is no longer in the catalogue. Refresh the page.` };
+    const targets = await clientCatalogTargets(clientId);
+    if (!targets.length) return { ok: false, metaUpdated: false, message: "No catalogue is connected to this WhatsApp account in Meta." };
 
-    const data: Record<string, unknown> = { id: params.retailerId };
-    if (params.priceAmount !== undefined) data.price = `${params.priceAmount.toFixed(2)} INR`;
-    if (params.inStock !== undefined) data.availability = params.inStock ? "in stock" : "out of stock";
-    if (params.name?.trim()) data.title = params.name.trim().slice(0, 100);
-    if (params.description !== undefined) data.description = (params.description.trim() || params.name?.trim() || current.name || params.retailerId).slice(0, 5000);
-    // The client sends imageUrl only when the user picked a different photo.
     const image = publicImage(params.imageUrl);
     const changedImage = params.imageUrl !== undefined;
-    if (image) data.image_link = image;
 
-    const r = await runBatch(cfg, catalogId, { method: "UPDATE", data });
-    if (!r.ok) return { ok: false, metaUpdated: false, message: r.message };
+    const sku = params.retailerId;
+    const existing = await Promise.all(
+      targets.map(async (target) => ({ target, current: await findByRetailerId(target.cfg, target.catalogId, sku) })),
+    );
+    const matching = existing.filter((x) => x.current !== null);
+    if (!matching.length) return { ok: false, metaUpdated: false, message: `${sku} is no longer in the catalogue. Refresh the page.` };
+
+    const summary = await applyAcrossCatalogTargets(matching, async ({ target, current }) => {
+      const data: Record<string, unknown> = { id: sku };
+      if (params.priceAmount !== undefined) data.price = `${params.priceAmount.toFixed(2)} INR`;
+      if (params.inStock !== undefined) data.availability = params.inStock ? "in stock" : "out of stock";
+      if (params.name?.trim()) data.title = params.name.trim().slice(0, 100);
+      if (params.description !== undefined) data.description = (params.description.trim() || params.name?.trim() || current?.name || sku).slice(0, 5000);
+      // The client sends imageUrl only when the user picked a different photo.
+      if (image) data.image_link = image;
+      const r = await runBatch(target.cfg, target.catalogId, { method: "UPDATE", data });
+      return { ...r, label: target.label };
+    });
+
+    if (summary.succeeded === 0) return { ok: false, metaUpdated: false, message: summary.errors[0] };
     forgetCatalog(clientId);
     const photoNote = !changedImage || image
       ? ""
       : params.imageUrl
         ? " The photo wasn't changed: Meta can only use a public https:// image link."
         : " The photo wasn't changed: Meta needs a photo, so replace it with another one instead of removing it.";
+    const syncNote = summary.total > 1
+      ? summary.errors.length
+        ? ` (Synced ${summary.succeeded}/${summary.total} catalogues; ${summary.errors.join("; ")})`
+        : ` Updated across all ${summary.total} connected catalogues.`
+      : "";
     return {
       ok: true,
       metaUpdated: true,
-      message: (r.pending ? "Sent to Meta. It can take a minute to show in WhatsApp." : "Updated in your WhatsApp catalogue.") + photoNote,
+      message: (summary.anyPending ? "Sent to Meta. It can take a minute to show in WhatsApp." : "Updated in your WhatsApp catalogue.") + photoNote + syncNote,
     };
   } catch (e) {
     return { ok: false, metaUpdated: false, message: `Couldn't update the catalogue: ${e instanceof Error ? e.message : "Meta API error"}` };
   }
 }
 
-/** Adds a product to the live catalogue. Meta needs a SKU, title, price, description and a public photo. */
+/** Adds a product to every live catalogue connected to this client. Meta needs a SKU, title, price, description and a public photo. */
 export async function createCatalogProductItem(
   clientId: string,
   p: { retailerId: string; name: string; priceAmount: number; inStock: boolean; description: string; imageUrl: string | null; brand: string; link: string },
@@ -649,33 +705,49 @@ export async function createCatalogProductItem(
   if (!image) return { ok: false, metaUpdated: false, message: "Upload a photo: WhatsApp shows every product with one." };
 
   try {
-    const catalogId = await catalogIdFor(cfg);
-    if (!catalogId) return { ok: false, metaUpdated: false, message: "No catalogue is connected to this WhatsApp account in Meta." };
-    if (await findByRetailerId(cfg, catalogId, retailerId)) return { ok: false, metaUpdated: false, message: `SKU ${retailerId} is already used by another product.` };
+    const targets = await clientCatalogTargets(clientId);
+    if (!targets.length) return { ok: false, metaUpdated: false, message: "No catalogue is connected to this WhatsApp account in Meta." };
 
-    const r = await runBatch(cfg, catalogId, {
-      method: "CREATE",
-      data: {
-        id: retailerId,
-        title: p.name.trim().slice(0, 100),
-        description: (p.description.trim() || p.name.trim()).slice(0, 5000),
-        price: `${p.priceAmount.toFixed(2)} INR`,
-        availability: p.inStock ? "in stock" : "out of stock",
-        condition: "new",
-        brand: p.brand.slice(0, 100),
-        link: p.link,
-        image_link: image,
-      },
+    const existing = await Promise.all(
+      targets.map(async (target) => ({ target, found: await findByRetailerId(target.cfg, target.catalogId, retailerId) })),
+    );
+    if (existing[0]?.found) return { ok: false, metaUpdated: false, message: `SKU ${retailerId} is already used by another product.` };
+
+    const data = {
+      id: retailerId,
+      title: p.name.trim().slice(0, 100),
+      description: (p.description.trim() || p.name.trim()).slice(0, 5000),
+      price: `${p.priceAmount.toFixed(2)} INR`,
+      availability: p.inStock ? "in stock" : "out of stock",
+      condition: "new",
+      brand: p.brand.slice(0, 100),
+      link: p.link,
+      image_link: image,
+    };
+
+    const summary = await applyAcrossCatalogTargets(existing, async ({ target, found }) => {
+      const r = await runBatch(target.cfg, target.catalogId, { method: found ? "UPDATE" : "CREATE", data });
+      return { ...r, label: target.label };
     });
-    if (!r.ok) return { ok: false, metaUpdated: false, message: r.message };
+
+    if (summary.succeeded === 0) return { ok: false, metaUpdated: false, message: summary.errors[0] };
     forgetCatalog(clientId);
-    return { ok: true, metaUpdated: true, message: r.pending ? "Sent to Meta. The new product can take a minute to appear." : "Product added to your WhatsApp catalogue." };
+    const syncNote = summary.total > 1
+      ? summary.errors.length
+        ? ` (Synced ${summary.succeeded}/${summary.total} catalogues; ${summary.errors.join("; ")})`
+        : ` Added across all ${summary.total} connected catalogues.`
+      : "";
+    return {
+      ok: true,
+      metaUpdated: true,
+      message: (summary.anyPending ? "Sent to Meta. The new product can take a minute to appear." : "Product added to your WhatsApp catalogue.") + syncNote,
+    };
   } catch (e) {
     return { ok: false, metaUpdated: false, message: `Couldn't add the product: ${e instanceof Error ? e.message : "Meta API error"}` };
   }
 }
 
-/** Removes a product (by SKU) from the live catalogue. Past orders keep their item names. */
+/** Removes a product (by SKU) from all connected live catalogues. Past orders keep their item names. */
 export async function deleteCatalogProductItem(clientId: string, retailerId: string): Promise<Result> {
   forgetCatalog(clientId);
   const { cfg } = await senderFor(clientId);
@@ -686,13 +758,31 @@ export async function deleteCatalogProductItem(clientId: string, retailerId: str
   }
 
   try {
-    const catalogId = await catalogIdFor(cfg);
-    if (!catalogId) return { ok: false, metaUpdated: false, message: "No catalogue is connected to this WhatsApp account in Meta." };
-    if (!(await findByRetailerId(cfg, catalogId, retailerId))) return { ok: false, metaUpdated: false, message: `${retailerId} is not in the catalogue any more. Refresh the page.` };
-    const r = await runBatch(cfg, catalogId, { method: "DELETE", data: { id: retailerId } });
-    if (!r.ok) return { ok: false, metaUpdated: false, message: r.message };
+    const targets = await clientCatalogTargets(clientId);
+    if (!targets.length) return { ok: false, metaUpdated: false, message: "No catalogue is connected to this WhatsApp account in Meta." };
+    const existing = await Promise.all(
+      targets.map(async (target) => ({ target, found: await findByRetailerId(target.cfg, target.catalogId, retailerId) })),
+    );
+    const matching = existing.filter((x) => x.found !== null);
+    if (!matching.length) return { ok: false, metaUpdated: false, message: `${retailerId} is not in the catalogue any more. Refresh the page.` };
+
+    const summary = await applyAcrossCatalogTargets(matching, async ({ target }) => {
+      const r = await runBatch(target.cfg, target.catalogId, { method: "DELETE", data: { id: retailerId } });
+      return { ...r, label: target.label };
+    });
+
+    if (summary.succeeded === 0) return { ok: false, metaUpdated: false, message: summary.errors[0] };
     forgetCatalog(clientId);
-    return { ok: true, metaUpdated: true, message: r.pending ? "Sent to Meta. It can take a minute to disappear from WhatsApp." : "Product deleted from your WhatsApp catalogue." };
+    const syncNote = summary.total > 1
+      ? summary.errors.length
+        ? ` (Removed from ${summary.succeeded}/${summary.total} catalogues; ${summary.errors.join("; ")})`
+        : ` Removed from all ${summary.total} connected catalogues.`
+      : "";
+    return {
+      ok: true,
+      metaUpdated: true,
+      message: (summary.anyPending ? "Sent to Meta. It can take a minute to disappear from WhatsApp." : "Product deleted from your WhatsApp catalogue.") + syncNote,
+    };
   } catch (e) {
     return { ok: false, metaUpdated: false, message: `Couldn't delete the product: ${e instanceof Error ? e.message : "Meta API error"}` };
   }
@@ -742,11 +832,11 @@ export function formatPriceList(business: string, products: CatalogProduct[], fo
 }
 
 /** Sends today's prices, read live from the catalogue so they always match it. */
-async function sendPriceList(customerId: string) {
+async function sendPriceList(customerId: string, senderId?: string | null) {
   const c = await db.customer.findUnique({ where: { id: customerId }, select: { id: true, phone: true, clientId: true, optedOut: true, client: { select: { name: true } } } });
   if (!c || c.optedOut) return;
-  const last = await db.reply.findFirst({ where: { customerId }, orderBy: { receivedAt: "desc" }, select: { senderId: true } });
-  const { number, cfg } = await senderFor(c.clientId, last?.senderId);
+  const last = await db.reply.findFirst({ where: { customerId, ...(senderId ? { senderId } : {}) }, orderBy: { receivedAt: "desc" }, select: { senderId: true } });
+  const { number, cfg } = await senderFor(c.clientId, senderId ?? last?.senderId);
   const products = await listCatalogProducts(cfg);
   if (!products.length) return;
   const body = formatPriceList(c.client.name, products).slice(0, 4096);

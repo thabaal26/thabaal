@@ -108,6 +108,8 @@ export function CatalogueManager({
   isLive,
   canManage,
   demandBySku = {},
+  catalogAccounts = [],
+  selectedSenderId = null,
 }: {
   products: CatalogProductDetail[];
   catalogId: string | null;
@@ -116,6 +118,8 @@ export function CatalogueManager({
   isLive: boolean;
   canManage: boolean;
   demandBySku?: Record<string, ProductDemandStats>;
+  catalogAccounts?: { senderId: string; label: string; catalogId: string | null; count: number; isLive: boolean }[];
+  selectedSenderId?: string | null;
 }) {
   const router = useRouter();
   const { isTa } = useLanguage();
@@ -319,6 +323,34 @@ export function CatalogueManager({
 
   return (
     <div>
+      {catalogAccounts.length > 1 && (
+        <div className="row" style={{ marginBottom: 14, flexWrap: "wrap", gap: 8, padding: "10px 14px", background: "var(--soft)", borderRadius: 12 }}>
+          <span className="small muted" style={{ fontWeight: 600 }}>
+            {isTa ? "WhatsApp பட்டியல்கள்:" : "WhatsApp catalogues:"}
+          </span>
+          <div className="chips" style={{ margin: 0 }}>
+            {catalogAccounts.map((acc) => {
+              const active = acc.senderId === selectedSenderId;
+              return (
+                <Link
+                  key={acc.senderId}
+                  href={`/dashboard/catalogue?sender=${encodeURIComponent(acc.senderId)}`}
+                  className="chip"
+                  aria-current={active ? "page" : undefined}
+                  aria-pressed={active}
+                >
+                  {acc.label} <small>{acc.count}</small>
+                </Link>
+              );
+            })}
+          </div>
+          <span className="muted small" style={{ marginLeft: "auto" }}>
+            {isTa
+              ? `எல்லா ${catalogAccounts.length} பட்டியல்களும் தானாக ஒத்திசைக்கப்படுகின்றன`
+              : `Portal edits auto-sync across all ${catalogAccounts.length} catalogues`}
+          </span>
+        </div>
+      )}
       <div className="toolbar">
         <div className="search">
           <Search aria-hidden />

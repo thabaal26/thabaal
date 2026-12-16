@@ -45,7 +45,7 @@ export async function GET(req: NextRequest) {
 
   const params: Record<string, string | string[]> = {};
   for (const [k, v] of req.nextUrl.searchParams) params[k] = k in params ? [...[params[k]].flat(), v] : v;
-  const filters = keepFilters(readFilters(params, "all"), ["period", "products"]);
+  const filters = keepFilters(readFilters(params, "all"), ["period", "products", "tags", "extra"]);
   const period = resolvePeriod(filters);
   const stage = typeof params.stage === "string" ? params.stage : "";
   const act = typeof params.act === "string" ? params.act : "";

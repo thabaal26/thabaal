@@ -21,6 +21,7 @@ export type ChatListItem = {
   openCount: number;
   handled: boolean;
   unpaidLabel: string | null;
+  senderLabel?: string | null;
   href: string;
 };
 
@@ -84,6 +85,7 @@ export function ChatList({
   loadingMore = false,
   remainingCount = 0,
   onLoadMore,
+  showSenderBadge = false,
 }: {
   items: ChatListItem[];
   selectedCustomerId?: string;
@@ -96,6 +98,7 @@ export function ChatList({
   loadingMore?: boolean;
   remainingCount?: number;
   onLoadMore?: () => void;
+  showSenderBadge?: boolean;
 }) {
   const { isTamil } = useLanguage();
   const [localSearch, setLocalSearch] = useState("");
@@ -148,6 +151,11 @@ export function ChatList({
                     <span>{item.previewText}</span>
                   </span>
                   {item.unpaidLabel && <span className="wa-tag">{item.unpaidLabel}</span>}
+                  {showSenderBadge && item.senderLabel && (
+                    <span className="wa-tag wa-num-tag" title={item.senderLabel}>
+                      {item.senderLabel}
+                    </span>
+                  )}
                   {item.handled && !item.isSent && <span className="sr-only">✓ Handled</span>}
                   {unread && (
                     <span className="wa-badge" aria-label={`${item.openCount} new`}>

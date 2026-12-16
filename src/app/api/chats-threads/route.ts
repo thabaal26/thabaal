@@ -1,8 +1,10 @@
 import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
+import { db } from "@/lib/db";
 import { getScope, readSessionUserId, SESSION_COOKIE } from "@/lib/session";
 import {
   CHAT_THREADS_DEFAULT_LIMIT,
+  chatNumberCounts,
   clampChatThreadsLimit,
   listQualifyingChatThreads,
   parseChatThreadCursor,
@@ -24,6 +26,7 @@ export async function GET(req: Request) {
   const { searchParams } = new URL(req.url);
   const group = searchParams.get("group") ?? "";
   const q = searchParams.get("q") ?? "";
+  const rawSender = searchParams.get("sender")?.trim() || null;
   const rawLimit = searchParams.get("limit");
   const rawCursorAt = searchParams.get("cursorLastActivityAt");
   const rawCursorId = searchParams.get("cursorCustomerId");
@@ -45,15 +48,31 @@ export async function GET(req: Request) {
     }
   }
 
-  const page = await listQualifyingChatThreads({
-    clientId: scope.clientId,
-    group,
-    q,
-    cursor,
-    limit,
-  });
+  let senderId: string | null = null;
+  if (rawSender) {
+    const ownedNum = await db.whatsAppNumber.findFirst({
+      where: { id: rawSender, ...(scope.clientId ? { clientId: scope.clientId } : {}) },
+      select: { id: true },
+    });
+    if (!ownedNum) {
+      return NextResponse.json({ error: "Invalid WhatsApp number filter" }, { status: 403 });
+    }
+    senderId = ownedNum.id;
+  }
 
-  return NextResponse.json(page, {
+  const [page, numberCounts] = await Promise.all([
+    listQualifyingChatThreads({
+      clientId: scope.clientId,
+      senderId,
+      group,
+      q,
+      cursor,
+      limit,
+    }),
+    chatNumberCounts(scope.clientId),
+  ]);
+
+  return NextResponse.json({ ...page, numberCounts }, {
     headers: {
       "Cache-Control": "private, no-store, max-age=0",
     },

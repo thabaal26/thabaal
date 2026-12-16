@@ -14,6 +14,7 @@ export type ChatThreadCursor = {
 
 export type ChatThreadQuery = {
   clientId: string | null;
+  senderId?: string | null;
   group?: string;
   q?: string;
   cursor?: ChatThreadCursor | null;
@@ -57,6 +58,7 @@ export type ChatThreadItem = {
     client: { name: string };
     orders: ChatThreadOrderPreview[];
   };
+  senderId: string | null;
   sender: { label: string } | null;
 };
 
@@ -101,14 +103,81 @@ type RawThreadRow = {
   reply_at: Date | null;
   media_id: string | null;
   media_type: string | null;
+  reply_sender_id: string | null;
   reply_sender_label: string | null;
   msg_id: string | null;
   template_name: string | null;
   msg_status: string | null;
   outbound_at: Date | null;
+  msg_sender_id: string | null;
   msg_sender_label: string | null;
   filtered_count: number;
 };
+
+export type ChatNumberSummary = {
+  id: string;
+  label: string;
+  displayPhone: string | null;
+  openReplies: number;
+  openThreads: number;
+  threadCount: number;
+  lastInboundAt: string | null;
+};
+
+/** Per-number thread and unread notification counts for multi-number clients. */
+export async function chatNumberCounts(clientId: string | null): Promise<ChatNumberSummary[]> {
+  if (!clientId) return [];
+  const numbers = await db.whatsAppNumber.findMany({
+    where: { clientId },
+    orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
+    select: { id: true, label: true, displayPhone: true },
+  });
+  if (!numbers.length) return [];
+
+  const [replyStats, threadStats] = await Promise.all([
+    db.$queryRaw<{ sender_id: string; open_replies: number; open_threads: number; last_inbound_at: Date | null }[]>`
+      SELECT
+        r."senderId" AS sender_id,
+        COUNT(*) FILTER (WHERE r.handled = false)::int AS open_replies,
+        COUNT(DISTINCT r."customerId") FILTER (WHERE r.handled = false)::int AS open_threads,
+        MAX(r."receivedAt") AS last_inbound_at
+      FROM "Reply" r
+      JOIN "Customer" c ON c.id = r."customerId"
+      WHERE c."clientId" = ${clientId} AND r."senderId" IS NOT NULL
+      GROUP BY r."senderId"
+    `,
+    db.$queryRaw<{ sender_id: string; thread_count: number }[]>`
+      SELECT sender_id, COUNT(DISTINCT customer_id)::int AS thread_count
+      FROM (
+        SELECT r."senderId" AS sender_id, r."customerId" AS customer_id
+        FROM "Reply" r
+        JOIN "Customer" c ON c.id = r."customerId"
+        WHERE c."clientId" = ${clientId} AND r."senderId" IS NOT NULL
+        UNION
+        SELECT m."senderId" AS sender_id, m."customerId" AS customer_id
+        FROM "Message" m
+        JOIN "Customer" c ON c.id = m."customerId"
+        WHERE c."clientId" = ${clientId} AND m."senderId" IS NOT NULL AND m.status NOT IN ('QUEUED', 'SKIPPED')
+      ) pairs
+      GROUP BY sender_id
+    `,
+  ]);
+
+  const replyMap = new Map(replyStats.map((r) => [r.sender_id, r]));
+  const threadMap = new Map(threadStats.map((t) => [t.sender_id, t.thread_count]));
+  return numbers.map((n) => {
+    const r = replyMap.get(n.id);
+    return {
+      id: n.id,
+      label: n.label,
+      displayPhone: n.displayPhone,
+      openReplies: Number(r?.open_replies ?? 0),
+      openThreads: Number(r?.open_threads ?? 0),
+      threadCount: Number(threadMap.get(n.id) ?? 0),
+      lastInboundAt: r?.last_inbound_at ? new Date(r.last_inbound_at).toISOString() : null,
+    };
+  });
+}
 
 export function clampChatThreadsLimit(limit?: number | null): number {
   if (typeof limit !== "number" || !Number.isFinite(limit)) return CHAT_THREADS_DEFAULT_LIMIT;
@@ -128,8 +197,10 @@ export function parseChatThreadCursor(
   return { lastActivityAt: trimmedAt, customerId: trimmedId };
 }
 
-function threadQualifyingCte(clientId: string | null): Prisma.Sql {
+function threadQualifyingCte(clientId: string | null, senderId?: string | null): Prisma.Sql {
   const clientFilter = clientId ? Prisma.sql`WHERE c."clientId" = ${clientId}` : Prisma.empty;
+  const replySenderCond = senderId ? Prisma.sql`WHERE r."senderId" = ${senderId}` : Prisma.empty;
+  const msgSenderCond = senderId ? Prisma.sql`AND m."senderId" = ${senderId}` : Prisma.empty;
   return Prisma.sql`
     WITH scoped_customers AS (
       SELECT c.id, c."clientId"
@@ -146,6 +217,7 @@ function threadQualifyingCte(clientId: string | null): Prisma.Sql {
         BOOL_OR(r.kind IN ('button', 'order') OR r.text ~* '(order|buy|need|want|send|price|rate|available|venum|vendum)|வேண்டும்|ஆர்டர்') AS has_order_inquiry
       FROM "Reply" r
       JOIN scoped_customers sc ON sc.id = r."customerId"
+      ${replySenderCond}
       GROUP BY r."customerId"
     ),
     latest_inbound AS (
@@ -157,10 +229,12 @@ function threadQualifyingCte(clientId: string | null): Prisma.Sql {
         r."receivedAt" AS reply_at,
         r."mediaId" AS media_id,
         r."mediaType" AS media_type,
+        r."senderId" AS reply_sender_id,
         wn.label AS reply_sender_label
       FROM "Reply" r
       JOIN scoped_customers sc ON sc.id = r."customerId"
       LEFT JOIN "WhatsAppNumber" wn ON wn.id = r."senderId"
+      ${replySenderCond}
       ORDER BY r."customerId", r."receivedAt" DESC, r.id DESC
     ),
     outbound_agg AS (
@@ -170,6 +244,7 @@ function threadQualifyingCte(clientId: string | null): Prisma.Sql {
       FROM "Message" m
       JOIN scoped_customers sc ON sc.id = m."customerId"
       WHERE m.status NOT IN ('QUEUED', 'SKIPPED')
+      ${msgSenderCond}
       GROUP BY m."customerId"
     ),
     latest_outbound AS (
@@ -179,11 +254,13 @@ function threadQualifyingCte(clientId: string | null): Prisma.Sql {
         m."templateName" AS template_name,
         m.status::text AS msg_status,
         COALESCE(m."sentAt", m."createdAt") AS outbound_at,
+        m."senderId" AS msg_sender_id,
         wn.label AS msg_sender_label
       FROM "Message" m
       JOIN scoped_customers sc ON sc.id = m."customerId"
       LEFT JOIN "WhatsAppNumber" wn ON wn.id = m."senderId"
       WHERE m.status NOT IN ('QUEUED', 'SKIPPED')
+      ${msgSenderCond}
       ORDER BY m."customerId", COALESCE(m."sentAt", m."createdAt") DESC, m.id DESC
     ),
     qualifying AS (
@@ -209,11 +286,13 @@ function threadQualifyingCte(clientId: string | null): Prisma.Sql {
         li.reply_at,
         li.media_id,
         li.media_type,
+        li.reply_sender_id,
         li.reply_sender_label,
         lo.msg_id,
         lo.template_name,
         lo.msg_status,
         lo.outbound_at,
+        lo.msg_sender_id,
         lo.msg_sender_label
       FROM scoped_customers sc
       JOIN "Customer" c ON c.id = sc.id
@@ -266,6 +345,7 @@ function toChatThreadItem(row: RawThreadRow, ordersByCustomer: Map<string, ChatT
       client: { name: row.client_name },
       orders: unpaid ? [unpaid] : [],
     },
+    senderId: (showOutboundPreview ? row.msg_sender_id : row.reply_sender_id) ?? null,
     sender: showOutboundPreview
       ? row.msg_sender_label
         ? { label: row.msg_sender_label }
@@ -329,7 +409,7 @@ export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise
   const normalizedGroup = groupKey(query.group ?? "");
   const search = (query.q ?? "").trim();
   const digits = /^[\d\s+()-]+$/.test(search) ? search.replace(/\D/g, "") : "";
-  const cte = threadQualifyingCte(query.clientId);
+  const cte = threadQualifyingCte(query.clientId, query.senderId);
 
   const [historyRead, summaryRows] = await Promise.all([
     query.clientId ? hasCampaignHistory(query.clientId).catch(() => false) : Promise.resolve(false),
@@ -464,7 +544,7 @@ export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise
  * Resolves a deep-linked customer (`?r=<customerId | replyId | messageId>`) even when older than page 1.
  * Strictly tenant-scoped to `clientId` when non-null.
  */
-export async function getChatThreadByPick(clientId: string | null, pick: string): Promise<ChatThreadItem | null> {
+export async function getChatThreadByPick(clientId: string | null, pick: string, senderId?: string | null): Promise<ChatThreadItem | null> {
   const trimmed = pick.trim();
   if (!trimmed) return null;
 
@@ -489,7 +569,7 @@ export async function getChatThreadByPick(clientId: string | null, pick: string)
     customerId = resolved;
   }
 
-  const cte = threadQualifyingCte(clientId);
+  const cte = threadQualifyingCte(clientId, senderId);
   const rows = await db.$queryRaw<RawThreadRow[]>`
     ${cte}
     SELECT

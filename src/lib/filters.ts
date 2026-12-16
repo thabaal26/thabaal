@@ -35,6 +35,8 @@ export type FilterState = {
   customers: string[];
   /** Customer groups (tags); a customer in any of them counts. */
   tags: string[];
+  /** Custom imported Excel column filters (`cf_<key>=val`). */
+  extra?: Record<string, string[]>;
   /** "region:Madurai city", "loc:Sellur" or "none". */
   area: string;
   /** Campaign id: only people that campaign messaged. */
@@ -52,6 +54,12 @@ export function readFilters(sp: SP, defaultRange: RangeKey = "7d"): FilterState 
   const raw = one(sp.range);
   const custom = DATE_RE.test(from) || DATE_RE.test(to);
   const range: RangeKey = custom ? "custom" : (PRESETS.some((p) => p.key === raw) ? (raw as PresetKey) : defaultRange);
+  const extra: Record<string, string[]> = {};
+  for (const [k, rawVal] of Object.entries(sp)) {
+    if (!k.startsWith("cf_") || k.length <= 3) continue;
+    const vals = list(rawVal);
+    if (vals.length) extra[k.slice(3)] = vals;
+  }
   return {
     range,
     from: DATE_RE.test(from) ? from : "",
@@ -59,13 +67,20 @@ export function readFilters(sp: SP, defaultRange: RangeKey = "7d"): FilterState 
     products: list(sp.product),
     customers: list(sp.cust),
     tags: list(sp.tag).filter((t) => !t.startsWith("product:") && t !== "__optout"),
+    ...(Object.keys(extra).length ? { extra } : {}),
     area: one(sp.area),
     campaign: one(sp.campaign),
   };
 }
 
 /** How many "who/what" filters are on (not counting the period). */
-export const activeCount = (f: FilterState) => f.products.length + f.customers.length + f.tags.length + (f.area ? 1 : 0) + (f.campaign ? 1 : 0);
+export const activeCount = (f: FilterState) =>
+  f.products.length +
+  f.customers.length +
+  f.tags.length +
+  Object.values(f.extra ?? {}).reduce((n, xs) => n + xs.length, 0) +
+  (f.area ? 1 : 0) +
+  (f.campaign ? 1 : 0);
 
 /** The query string for these filters, leaving out defaults; `extra` adds page params (view, show…). */
 export function filterQuery(f: FilterState, extra: Record<string, string | undefined> = {}, defaultRange: RangeKey = "7d") {
@@ -78,6 +93,9 @@ export function filterQuery(f: FilterState, extra: Record<string, string | undef
   for (const p of f.products) q.append("product", p);
   for (const c of f.customers) q.append("cust", c);
   for (const t of f.tags) q.append("tag", t);
+  for (const [k, vals] of Object.entries(f.extra ?? {})) {
+    for (const v of vals) if (v) q.append(`cf_${k}`, v);
+  }
   if (f.area) q.set("area", f.area);
   if (f.campaign) q.set("campaign", f.campaign);
   return q.toString();
@@ -86,7 +104,7 @@ export function filterQuery(f: FilterState, extra: Record<string, string | undef
 export const withQuery = (path: string, qs: string) => (qs ? `${path}?${qs}` : path);
 
 /** The parts of the filter a page or tab can offer. The period is always there. */
-export type FilterSection = "period" | "products" | "customers" | "tags" | "area" | "campaign";
+export type FilterSection = "period" | "products" | "customers" | "tags" | "area" | "campaign" | "extra";
 export const ALL_SECTIONS: FilterSection[] = ["period", "products", "area"];
 
 /** Drops filters a page or tab doesn't use, so a filter carried over from elsewhere can't change figures silently. */
@@ -97,6 +115,7 @@ export function keepFilters(f: FilterState, sections: FilterSection[]): FilterSt
     products: has("products") ? f.products : [],
     customers: has("customers") || f.customers.length > 0 ? f.customers : [],
     tags: has("tags") ? f.tags : [],
+    extra: has("tags") || has("extra") ? (f.extra ?? {}) : {},
     area: has("area") ? f.area : "",
     campaign: has("campaign") ? f.campaign : "",
   };

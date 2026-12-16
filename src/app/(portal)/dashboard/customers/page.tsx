@@ -28,6 +28,11 @@ export default async function CustomersPage({ searchParams }: PageProps<"/dashbo
   const locked = await planGate();
   if (locked) return locked;
   const sp = await searchParams;
+  const tagParam = typeof sp.tag === "string"
+    ? sp.tag.split(",").map((s: string) => s.trim()).filter(Boolean)
+    : Array.isArray(sp.tag)
+      ? sp.tag.map((s: string) => s.trim()).filter(Boolean)
+      : [];
   const tab = sp.tab === "archived" ? "archived" : sp.tab === "groups" || sp.tag === "lapsed" ? "groups" : sp.tab === "loyalty" || sp.tag === "loyalty" ? "loyalty" : "all";
   const scope = await getScope();
 
@@ -251,7 +256,7 @@ export default async function CustomersPage({ searchParams }: PageProps<"/dashbo
             exportCount={total}
           />
         </div>
-        <CustomerTable rows={rows} canManage={scope.canManage} archived={tab === "archived"} />
+        <CustomerTable rows={rows} canManage={scope.canManage} archived={tab === "archived"} fields={readFields(client?.customFields, "customer")} initialTags={tagParam} />
         <ScrollReveal duration={400}>
           <details className="card more" style={{ marginTop: 14 }}>
             <summary>

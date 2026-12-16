@@ -4,8 +4,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
+  BellRing,
+  Check,
   CheckCheck,
   CheckCircle2,
+  ChevronDown,
   Info,
   MessageCircle,
   MoreVertical,
@@ -20,6 +23,7 @@ import {
 } from "@/components/icons";
 import Link from "@/components/intent-link";
 import { Conversation, type ConversationEntry } from "@/components/conversation";
+import type { ChatNumberSummary } from "@/lib/chat-threads";
 import { cn } from "@/lib/cn";
 import type { CustomField } from "@/lib/custom-fields";
 import { fmtDate, fmtNumber } from "@/lib/format";
@@ -70,6 +74,7 @@ export type InboxReply = {
       paymentTxnId?: string | null;
     }[];
   };
+  senderId?: string | null;
   sender: { label: string } | null;
 };
 
@@ -193,6 +198,8 @@ export function ReplyInbox({
   canManage = false,
   templates = [],
   numbers = [],
+  initialSender = "",
+  initialNumberCounts = [],
   regions = [],
   customFields = [],
   defaultImageUrl = null,
@@ -214,6 +221,8 @@ export function ReplyInbox({
   showClient?: boolean;
   templates?: ChatTemplateOption[];
   numbers?: ChatNumberOption[];
+  initialSender?: string;
+  initialNumberCounts?: ChatNumberSummary[];
   regions?: string[];
   customFields?: CustomField[];
   defaultImageUrl?: string | null;
@@ -229,55 +238,78 @@ export function ReplyInbox({
   const [quoteTarget, setQuoteTarget] = useState<QuoteReplyTarget | null>(null);
   const [menuOpen, setMenuOpen] = useState(false);
   const [listMenuOpen, setListMenuOpen] = useState(false);
+  const [numMenuOpen, setNumMenuOpen] = useState(false);
+  const [senderFilter, setSenderFilter] = useState(initialSender);
+  const [numberCounts, setNumberCounts] = useState<ChatNumberSummary[]>(initialNumberCounts);
   const [items, setItems] = useState<InboxReply[]>(replies);
   const [cursor, setCursor] = useState<{ lastActivityAt: string; customerId: string } | null>(initialNextCursor);
+  const [totalAllState, setTotalAllState] = useState(total);
+  const [groupsState, setGroupsState] = useState<ChatFilter[] | null>(groups);
+  const [openCountState, setOpenCountState] = useState(openCount);
   const [totalMatching, setTotalMatching] = useState<number>(totalFiltered ?? replies.length);
   const [loadingMore, setLoadingMore] = useState(false);
   const [searchQuery, setSearchQuery] = useState(initialSearch);
   const menuRef = useRef<HTMLDivElement>(null);
   const groupRowRef = useRef<HTMLDivElement>(null);
   const listMenuRef = useRef<HTMLDivElement>(null);
+  const numMenuRef = useRef<HTMLDivElement>(null);
   const searchReqRef = useRef(0);
   const closeMenu = useCallback(() => setMenuOpen(false), []);
   const closeListMenu = useCallback(() => setListMenuOpen(false), []);
+  const closeNumMenu = useCallback(() => setNumMenuOpen(false), []);
   useDismiss(menuOpen, closeMenu, menuRef);
   useDismiss(listMenuOpen, closeListMenu, listMenuRef);
+  useDismiss(numMenuOpen, closeNumMenu, numMenuRef);
 
   useEffect(() => {
     setItems(replies);
     setCursor(initialNextCursor ?? null);
     setTotalMatching(totalFiltered ?? replies.length);
-  }, [replies, initialNextCursor, totalFiltered]);
+    setTotalAllState(total);
+    setGroupsState(groups);
+    setOpenCountState(openCount);
+    setSenderFilter(initialSender);
+    setNumberCounts(initialNumberCounts);
+  }, [replies, initialNextCursor, totalFiltered, total, groups, openCount, initialSender, initialNumberCounts]);
 
   useEffect(() => {
     const trimmed = searchQuery.trim();
     const initialTrimmed = initialSearch.trim();
-    if (!cursor && items.length >= totalMatching && trimmed === initialTrimmed) return;
-    if (trimmed === initialTrimmed && items === replies) return;
+    if (!cursor && items.length >= totalMatching && trimmed === initialTrimmed && senderFilter === initialSender) return;
+    if (trimmed === initialTrimmed && senderFilter === initialSender && items === replies) return;
     const reqId = ++searchReqRef.current;
     const timer = setTimeout(async () => {
       try {
         const params = new URLSearchParams();
         if (group) params.set("group", group);
         if (trimmed) params.set("q", trimmed);
+        if (senderFilter) params.set("sender", senderFilter);
         const res = await fetch(`/api/chats-threads?${params.toString()}`, { cache: "no-store" });
         if (!res.ok || reqId !== searchReqRef.current) return;
         const data = (await res.json()) as {
           items: InboxReply[];
           nextCursor: { lastActivityAt: string; customerId: string } | null;
           totalFiltered: number;
+          totalAll: number;
+          openCount: number;
+          groups: ChatFilter[] | null;
+          numberCounts?: ChatNumberSummary[];
         };
         if (reqId !== searchReqRef.current) return;
         setItems(data.items);
         setCursor(data.nextCursor);
         setTotalMatching(data.totalFiltered);
+        if (typeof data.totalAll === "number") setTotalAllState(data.totalAll);
+        if (typeof data.openCount === "number") setOpenCountState(data.openCount);
+        if (data.groups !== undefined) setGroupsState(data.groups);
+        if (data.numberCounts) setNumberCounts(data.numberCounts);
       } catch {
         // Keep currently loaded rows on transient failure
       }
     }, 220);
     return () => clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [searchQuery, group]);
+  }, [searchQuery, group, senderFilter]);
 
   const handleLoadMore = useCallback(async () => {
     if (!cursor || loadingMore) return;
@@ -289,6 +321,7 @@ export function ReplyInbox({
       });
       if (group) params.set("group", group);
       if (searchQuery.trim()) params.set("q", searchQuery.trim());
+      if (senderFilter) params.set("sender", senderFilter);
       const res = await fetch(`/api/chats-threads?${params.toString()}`, { cache: "no-store" });
       if (!res.ok) return;
       const data = (await res.json()) as {
@@ -312,7 +345,7 @@ export function ReplyInbox({
     } finally {
       setLoadingMore(false);
     }
-  }, [cursor, loadingMore, group, searchQuery]);
+  }, [cursor, loadingMore, group, searchQuery, senderFilter]);
 
   const selected =
     items.find((x) => x.id === selectedId || x.customer.id === selectedId) ??
@@ -328,8 +361,48 @@ export function ReplyInbox({
   const latestInboundAt = thread.find((e) => e.type === "in")?.at ?? (selected?.kind === "sent" ? undefined : selected?.receivedAt);
   const windowTimeRemaining = useWindowCountdown(latestInboundAt, isTamil);
   const windowOpen = Boolean(replyWindowEnd(latestInboundAt));
-  const listHref = (g: string) => (g ? `/dashboard/replies?group=${g}` : "/dashboard/replies");
-  const hrefFor = (customerId: string) => `/dashboard/replies?${new URLSearchParams({ ...(group && { group }), r: customerId })}`;
+  const buildReplyUrl = useCallback(
+    (opts: { group?: string; customerId?: string; sender?: string }) => {
+      const sp = new URLSearchParams();
+      if (opts.group) sp.set("group", opts.group);
+      if (opts.sender) sp.set("sender", opts.sender);
+      if (searchQuery.trim()) sp.set("q", searchQuery.trim());
+      if (opts.customerId) sp.set("r", opts.customerId);
+      const qs = sp.toString();
+      return qs ? `/dashboard/replies?${qs}` : "/dashboard/replies";
+    },
+    [searchQuery],
+  );
+  const listHref = (g: string) => buildReplyUrl({ group: g, sender: senderFilter });
+  const hrefFor = (customerId: string) => buildReplyUrl({ group, customerId, sender: senderFilter });
+  const handleSelectNumber = (nextSenderId: string) => {
+    setNumMenuOpen(false);
+    if (nextSenderId === senderFilter) return;
+    setSenderFilter(nextSenderId);
+    router.push(buildReplyUrl({ group, sender: nextSenderId }), { scroll: false });
+  };
+
+  const numberChoices = numberCounts.length > 0
+    ? numberCounts
+    : numbers.map((n) => ({
+        id: n.id,
+        label: n.label,
+        displayPhone: n.displayPhone ?? null,
+        openReplies: 0,
+        openThreads: 0,
+        threadCount: 0,
+        lastInboundAt: null,
+      }));
+  const activeNumberSummary = senderFilter ? numberChoices.find((n) => n.id === senderFilter) ?? null : null;
+  const otherUnread = senderFilter ? numberChoices.filter((n) => n.id !== senderFilter && n.openReplies > 0) : [];
+  const totalOpenAcrossNumbers = numberChoices.reduce((s, n) => s + n.openReplies, 0);
+  const selectedSenderSummary = selected
+    ? numberChoices.find((n) => n.id === (senderFilter || selected.senderId || numberChoices[0]?.id)) ?? null
+    : null;
+  const activeSenderId = selectedSenderSummary?.id ?? (senderFilter || null);
+  const activeSenderLabel = numberChoices.length > 1 && selectedSenderSummary
+    ? `${selectedSenderSummary.label}${selectedSenderSummary.displayPhone ? ` · ${selectedSenderSummary.displayPhone}` : ""}`
+    : null;
   const unpaidOrder = (r: InboxReply) => r.customer.orders?.[0] ?? null;
 
   const currentUnpaid = selected ? unpaidOrder(selected) : null;
@@ -412,6 +485,7 @@ export function ReplyInbox({
       openCount: r.openCount ?? (r.handled ? 0 : 1),
       handled: r.handled,
       unpaidLabel: uo ? (isTamil ? `நிலுவை ${money(uo.total, uo.currency)}` : `Unpaid ${money(uo.total, uo.currency)}`) : null,
+      senderLabel: r.sender?.label ?? null,
       href: hrefFor(r.customer.id),
     };
   });
@@ -438,14 +512,14 @@ export function ReplyInbox({
       row.removeEventListener("scroll", mark);
       ro.disconnect();
     };
-  }, [group, groups]);
+  }, [group, groupsState]);
 
-  const groupChips = groups && (
+  const groupChips = groupsState && (
     <div ref={groupRowRef} className="wa-filters wa-groups" role="group" aria-label={isTamil ? "குழு வாரியாக" : "By group"} data-testid="chat-groups">
       <Link href={listHref("")} className="wa-f" data-group="all" aria-current={!group ? "true" : undefined} scroll={false}>
-        {isTamil ? "அனைத்தும்" : "All"} <small>{fmtNumber(total)}</small>
+        {isTamil ? "அனைத்தும்" : "All"} <small>{fmtNumber(totalAllState)}</small>
       </Link>
-      {groups.map((g) => (
+      {groupsState.map((g) => (
         <Link
           key={g.key}
           href={listHref(group === g.key ? "" : g.key)}
@@ -494,7 +568,7 @@ export function ReplyInbox({
           <button type="button" className="wa-ib" onClick={refreshChats} disabled={isSyncing} aria-label={isTamil ? "புதுப்பிக்க" : "Refresh chats"} title={isTamil ? "புதுப்பிக்க" : "Refresh chats"}>
             <RotateCw aria-hidden className="ic" />
           </button>
-          {canOperate && openCount > 0 && (
+          {canOperate && openCountState > 0 && (
             <div ref={listMenuRef} style={{ position: "relative" }}>
               <button type="button" className="wa-ib" aria-label={isTamil ? "மேலும்" : "More chat list options"} aria-haspopup="menu" aria-expanded={listMenuOpen} onClick={() => setListMenuOpen((v) => !v)}>
                 <MoreVertical aria-hidden className="ic" />
@@ -507,6 +581,96 @@ export function ReplyInbox({
             </div>
           )}
         </div>
+        {numberChoices.length > 1 && (
+          <div className="wa-numbar" data-testid="chat-number-bar">
+            <div ref={numMenuRef} className="wa-numdd">
+              <button
+                type="button"
+                className="wa-numbtn"
+                data-testid="chat-number-dropdown"
+                aria-haspopup="listbox"
+                aria-expanded={numMenuOpen}
+                aria-label={isTamil ? "WhatsApp எண்ணை தேர்வு செய்க" : "Filter chats by WhatsApp number"}
+                onClick={() => setNumMenuOpen((v) => !v)}
+              >
+                <Phone aria-hidden className="ic" style={{ width: 15, height: 15, color: "var(--muted)", flex: "none" }} />
+                <span className="wa-numbtn-label">
+                  {activeNumberSummary
+                    ? `${activeNumberSummary.label}${activeNumberSummary.displayPhone ? ` · ${activeNumberSummary.displayPhone}` : ""}`
+                    : isTamil
+                      ? `அனைத்து எண்களும் (${numberChoices.length})`
+                      : `All numbers (${numberChoices.length})`}
+                </span>
+                {(activeNumberSummary ? activeNumberSummary.openReplies : totalOpenAcrossNumbers) > 0 && (
+                  <span className="wa-badge" title={isTamil ? "படிக்காத செய்திகள்" : "Unread replies"}>
+                    {activeNumberSummary ? activeNumberSummary.openReplies : totalOpenAcrossNumbers}
+                  </span>
+                )}
+                <ChevronDown aria-hidden className="ic" style={{ width: 15, height: 15, color: "var(--muted)", flex: "none" }} />
+              </button>
+              <div className="wa-num-pop" role="listbox" hidden={!numMenuOpen} aria-label={isTamil ? "WhatsApp எண்கள்" : "WhatsApp numbers"}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={!senderFilter}
+                  data-sender-opt="all"
+                  className="wa-num-opt"
+                  onClick={() => handleSelectNumber("")}
+                >
+                  <span style={{ flex: 1, minWidth: 0 }}>
+                    <div>{isTamil ? "அனைத்து எண்களும்" : "All numbers"}</div>
+                    <div className="wa-num-opt-meta">
+                      {numberChoices.length} {isTamil ? "எண்கள் இணைக்கப்பட்டுள்ளன" : "numbers connected"}
+                    </div>
+                  </span>
+                  {totalOpenAcrossNumbers > 0 && <span className="wa-badge">{totalOpenAcrossNumbers}</span>}
+                  {!senderFilter && <Check aria-hidden className="ic" style={{ width: 15, height: 15, color: "var(--brand)" }} />}
+                </button>
+                {numberChoices.map((n) => {
+                  const chosen = senderFilter === n.id;
+                  return (
+                    <button
+                      key={n.id}
+                      type="button"
+                      role="option"
+                      aria-selected={chosen}
+                      data-sender-opt={n.id}
+                      className="wa-num-opt"
+                      onClick={() => handleSelectNumber(n.id)}
+                    >
+                      <span style={{ flex: 1, minWidth: 0 }}>
+                        <div>{n.label}</div>
+                        <div className="wa-num-opt-meta">
+                          {n.displayPhone || "—"} · {n.threadCount} {isTamil ? "உரையாடல்கள்" : n.threadCount === 1 ? "chat" : "chats"}
+                        </div>
+                      </span>
+                      {n.openReplies > 0 && (
+                        <span className="wa-badge" aria-label={`${n.openReplies} unread`}>
+                          {n.openReplies}
+                        </span>
+                      )}
+                      {chosen && <Check aria-hidden className="ic" style={{ width: 15, height: 15, color: "var(--brand)" }} />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            {otherUnread.length > 0 && (
+              <button
+                type="button"
+                className="wa-num-alert"
+                data-testid="other-number-alert"
+                title={isTamil ? `${otherUnread[0].label}-ல் படிக்காத செய்தி உள்ளது — மாற கிளிக் செய்க` : `Unread message on ${otherUnread[0].label} — click to switch`}
+                onClick={() => handleSelectNumber(otherUnread[0].id)}
+              >
+                <BellRing aria-hidden className="ic" style={{ width: 13, height: 13 }} />
+                <span>
+                  {otherUnread[0].label}: {otherUnread[0].openReplies}
+                </span>
+              </button>
+            )}
+          </div>
+        )}
         <ChatList
           items={chatListItems}
           selectedCustomerId={selected?.customer.id}
@@ -518,6 +682,7 @@ export function ReplyInbox({
           loadingMore={loadingMore}
           remainingCount={Math.max(0, totalMatching - items.length)}
           onLoadMore={handleLoadMore}
+          showSenderBadge={numberChoices.length > 1 && !senderFilter}
         />
       </aside>
 
@@ -541,6 +706,17 @@ export function ReplyInbox({
                 title={isTamil ? "காப்பகப்படுத்தப்பட்ட வாடிக்கையாளர் தொடர்பு" : "Archived Customer Contact — Replies permitted within 24h service window"}
               >
                 {isTamil ? "காப்பகப்படுத்தப்பட்டது" : "Archived Customer Contact"}
+              </span>
+            )}
+            {numberChoices.length > 1 && selectedSenderSummary && (
+              <span
+                className="wa-via-chip wa-win"
+                data-testid="active-chat-via"
+                style={{ background: "var(--wa-in)", color: "var(--fg)", border: "1px solid var(--line)" }}
+                title={isTamil ? `இந்த உரையாடல் ${selectedSenderSummary.label} எண் வழியாக நடக்கிறது` : `Conversation active on ${selectedSenderSummary.label}${selectedSenderSummary.displayPhone ? ` (${selectedSenderSummary.displayPhone})` : ""}`}
+              >
+                <Phone aria-hidden className="ic" style={{ width: 12, height: 12, color: "var(--muted)" }} />
+                {selectedSenderSummary.label}
               </span>
             )}
             {windowOpen ? (
@@ -595,7 +771,7 @@ export function ReplyInbox({
                       </PAction>
                     )}
                     {windowOpen && (
-                      <PAction action={sendCatalogue.bind(null, selected.customer.id)} className="wa-mi">
+                      <PAction action={sendCatalogue.bind(null, selected.customer.id, activeSenderId)} className="wa-mi">
                         <ShoppingBag aria-hidden className="ic" /> {isTamil ? "பொருட்கள் பட்டியல் அனுப்பு" : "Send catalogue"}
                       </PAction>
                     )}
@@ -634,7 +810,7 @@ export function ReplyInbox({
 
           {canOperate ? (
             <InlineReplyBox
-              key={selected.customer.id}
+              key={`${selected.customer.id}:${activeSenderId ?? "default"}`}
               customerId={selected.customer.id}
               replyId={selected.id}
               replyHandled={selected.handled}
@@ -645,10 +821,12 @@ export function ReplyInbox({
               onOpenTemplatePicker={() => setTemplatePickerOpen(true)}
               quoteTarget={quoteTarget}
               onClearQuote={() => setQuoteTarget(null)}
+              activeSenderId={activeSenderId}
+              activeSenderLabel={activeSenderLabel}
               actions={
                 <>
                   {windowOpen && (
-                    <PAction action={sendCatalogue.bind(null, selected.customer.id)} className="wa-qc" title={isTamil ? "பொருட்கள் பட்டியலை வாடிக்கையாளருக்கு அனுப்பும்" : "Sends your product list to the customer"}>
+                    <PAction action={sendCatalogue.bind(null, selected.customer.id, activeSenderId)} className="wa-qc" title={isTamil ? "பொருட்கள் பட்டியலை வாடிக்கையாளருக்கு அனுப்பும்" : "Sends your product list to the customer"}>
                       <ShoppingBag aria-hidden className="ic" style={ic} /> {isTamil ? "பொருட்கள் அனுப்பு" : "Send products"}
                     </PAction>
                   )}
@@ -718,6 +896,7 @@ export function ReplyInbox({
           }}
           templates={templates}
           numbers={numbers}
+          defaultSenderId={activeSenderId}
           canSend={canManage}
           blockedReason={
             profile?.optedOut

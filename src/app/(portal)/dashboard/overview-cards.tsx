@@ -59,17 +59,17 @@ export type View = keyof typeof VIEWS;
  */
 export const VIEW_FILTERS: Record<View, FilterSection[]> = {
   overview: ["period"],
-  customers: ["period", "area"],
-  products: ["period", "products"],
-  carts: ["period", "products", "area"],
+  customers: ["period", "area", "tags", "extra"],
+  products: ["period", "products", "tags", "extra"],
+  carts: ["period", "products", "area", "tags", "extra"],
 };
 
 /** What the filters change in each section, shown in the filter panel. */
 export const VIEW_FILTER_NOTE: Record<View, string> = {
   overview: "Pick a date period for your headline sales, replies, and WhatsApp activity. Today's action queue always shows live items.",
-  customers: "Filter customer journey and conversion analytics by date period and delivery area.",
-  products: "Filter product sales, cart demand, and SKU performance by date period and catalogue products.",
-  carts: "Filter cart revisions, dropped items, and checkout hesitation by date period, product, or delivery area.",
+  customers: "Filter customer journey and conversion analytics by date period, delivery area, Excel groups/tags, or custom columns.",
+  products: "Filter product sales, cart demand, and SKU performance by date period, catalogue products, Excel groups/tags, or custom columns.",
+  carts: "Filter cart revisions, dropped items, and checkout hesitation by date period, product, delivery area, or Excel groups/tags.",
 };
 
 /* ───────────────────────── KPI tile ───────────────────────── */

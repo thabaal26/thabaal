@@ -18,7 +18,7 @@ import { templateLabel } from "@/lib/plain-error";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { chatAutomation } from "@/lib/engine/conversation";
 import { groupKey } from "@/lib/engagement-segments";
-import { getChatThreadByPick, listQualifyingChatThreads } from "@/lib/chat-threads";
+import { chatNumberCounts, getChatThreadByPick, listQualifyingChatThreads } from "@/lib/chat-threads";
 import { resolveHistoricalTemplate, type TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
 import {
   buildQuotedPreviewMap,
@@ -50,14 +50,19 @@ function isMissingSentTemplateSnapshotsTable(error: unknown): boolean {
 export default async function RepliesPage({ searchParams }: PageProps<"/dashboard/replies">) {
   const locked = await planGate();
   if (locked) return locked;
-  const { r: rawPicked, group: rawGroup = "", q: rawQ = "" } = await searchParams;
+  const { r: rawPicked, group: rawGroup = "", q: rawQ = "", sender: rawSender = "" } = await searchParams;
   const picked = typeof rawPicked === "string" ? rawPicked : Array.isArray(rawPicked) ? rawPicked[0] : undefined;
   const group = groupKey(typeof rawGroup === "string" ? rawGroup : (rawGroup[0] ?? ""));
   const initialSearch = typeof rawQ === "string" ? rawQ.trim() : "";
+  const reqSender = (typeof rawSender === "string" ? rawSender : (rawSender[0] ?? "")).trim();
   const scope = await getScope();
+
+  const numberCounts = await chatNumberCounts(scope.clientId);
+  const senderFilter = reqSender && numberCounts.some((n) => n.id === reqSender) ? reqSender : "";
 
   const page = await listQualifyingChatThreads({
     clientId: scope.clientId,
+    senderId: senderFilter || null,
     group,
     q: initialSearch,
   });
@@ -65,7 +70,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
   const replies = [...page.items];
   let selected = replies.find((x) => x.id === picked || x.customer.id === picked);
   if (!selected && picked) {
-    const deepLinked = await getChatThreadByPick(scope.clientId, picked);
+    const deepLinked = await getChatThreadByPick(scope.clientId, picked, senderFilter || null);
     if (deepLinked) {
       selected = deepLinked;
       if (!replies.some((r) => r.customer.id === deepLinked.customer.id)) {
@@ -103,6 +108,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     const messageWhere = {
       customerId: selected.customer.id,
       ...(scope.clientId ? { customer: { clientId: scope.clientId } } : {}),
+      ...(senderFilter ? { senderId: senderFilter } : {}),
       status: { not: "QUEUED" as const },
     };
     const commonMessageInclude = {
@@ -150,7 +156,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     const [msgs, reps, info, automation, clientOrders] = await Promise.all([
       fetchMsgs(),
       db.reply.findMany({
-        where: { customerId: selected.customer.id },
+        where: { customerId: selected.customer.id, ...(senderFilter ? { senderId: senderFilter } : {}) },
         include: { sender: { select: { label: true } } },
         orderBy: { receivedAt: "desc" },
         take: 50,
@@ -423,6 +429,8 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         showClient={!scope.clientId}
         templates={templates}
         numbers={numbers}
+        initialSender={senderFilter}
+        initialNumberCounts={numberCounts}
         regions={regions}
         customFields={customFields}
         defaultImageUrl={defaultImageUrl}

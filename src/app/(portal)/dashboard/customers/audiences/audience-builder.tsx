@@ -20,7 +20,15 @@ const PRESETS: { label: string; name: string; f: AudienceFilter }[] = [
 ];
 
 /** Build a filter, see how many customers it reaches, save it for campaigns. */
-export function AudienceBuilder({ regions }: { regions: string[] }) {
+export function AudienceBuilder({
+  regions,
+  tagsList = [],
+  customFields = [],
+}: {
+  regions: string[];
+  tagsList?: { value: string; label: string; hint?: string }[];
+  customFields?: { key: string; label: string; values: { value: string; label: string; hint?: string }[] }[];
+}) {
   const { tr, isTa } = useTr();
   const router = useRouter();
   const [pending, start] = useTransition();
@@ -30,6 +38,7 @@ export function AudienceBuilder({ regions }: { regions: string[] }) {
   const [name, setName] = useState("");
   const [tags, setTags] = useState("");
   const [exclude, setExclude] = useState("");
+  const [extra, setExtra] = useState<Record<string, string[]>>({});
   const [region, setRegion] = useState("");
   const [area, setArea] = useState("");
   const [bought, setBought] = useState("");
@@ -37,9 +46,29 @@ export function AudienceBuilder({ regions }: { regions: string[] }) {
   const [days, setDays] = useState(30);
   const [count, setCount] = useState<number | null>(null);
 
+  const selectedTagSet = new Set(split(tags));
+  const toggleTagPill = (val: string) => {
+    const cur = split(tags);
+    const next = cur.includes(val) ? cur.filter((x) => x !== val) : [...cur, val];
+    setTags(next.join(", "));
+  };
+  const toggleExtraVal = (fieldKey: string, val: string) => {
+    setExtra((prev) => {
+      const cur = prev[fieldKey] ?? [];
+      const next = cur.includes(val) ? cur.filter((x) => x !== val) : [...cur, val];
+      if (!next.length) {
+        const rest = { ...prev };
+        delete rest[fieldKey];
+        return rest;
+      }
+      return { ...prev, [fieldKey]: next };
+    });
+  };
+
   const filter: AudienceFilter = {
     tags: split(tags),
     excludeTags: split(exclude),
+    ...(Object.keys(extra).length ? { extra } : {}),
     region,
     area,
     bought,
@@ -62,6 +91,7 @@ export function AudienceBuilder({ regions }: { regions: string[] }) {
     setName(p.name);
     setTags("");
     setExclude("");
+    setExtra({});
     setRegion("");
     setArea("");
     setBought(p.f.bought ?? "");
@@ -142,8 +172,31 @@ export function AudienceBuilder({ regions }: { regions: string[] }) {
           ))}
         </div>
         <div className="grid gap-4 sm:grid-cols-2">
-          <Field id="a-tags" label="Has tags" hint="comma-separated">
-            <input className="field" value={tags} placeholder="vip, wholesale" onChange={(e) => setTags(e.target.value)} />
+          <Field id="a-tags" label="Has tags" hint="comma-separated or tap from uploaded Excel tags">
+            <div>
+              <input className="field" value={tags} placeholder="vip, wholesale" onChange={(e) => setTags(e.target.value)} />
+              {tagsList.length > 0 && (
+                <div className="mt-2 flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                  {tagsList.slice(0, 40).map((t) => {
+                    const active = selectedTagSet.has(t.value);
+                    return (
+                      <button
+                        key={t.value}
+                        type="button"
+                        onClick={() => toggleTagPill(t.value)}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                          active ? "border-brand bg-brand text-white" : "border-line bg-panel text-ink-2 hover:bg-canvas"
+                        }`}
+                        title={t.hint}
+                      >
+                        <span>{t.label}</span>
+                        {t.hint && <span className={active ? "text-white/80" : "text-muted"}>({t.hint.split(" ")[0]})</span>}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </Field>
           <Field id="a-ex" label="Without tags" hint="comma-separated">
             <input className="field" value={exclude} placeholder="test" onChange={(e) => setExclude(e.target.value)} />
@@ -176,6 +229,30 @@ export function AudienceBuilder({ regions }: { regions: string[] }) {
               )}
             </div>
           </div>
+          {customFields.map((cf) => (
+            <div key={cf.key} className="sm:col-span-2">
+              <div className="mb-1.5 text-sm font-medium text-ink-2">{cf.label}</div>
+              <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto">
+                {cf.values.slice(0, 30).map((opt) => {
+                  const active = (extra[cf.key] ?? []).includes(opt.value);
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => toggleExtraVal(cf.key, opt.value)}
+                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+                        active ? "border-brand bg-brand text-white" : "border-line bg-panel text-ink-2 hover:bg-canvas"
+                      }`}
+                      title={opt.hint}
+                    >
+                      <span>{opt.label}</span>
+                      {opt.hint && <span className={active ? "text-white/80" : "text-muted"}>({opt.hint.split(" ")[0]})</span>}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
         <div className="flex flex-col gap-3 rounded-card bg-sunken p-3 sm:flex-row sm:items-end">
           <Field id="a-name" label="Audience name" required className="flex-1">

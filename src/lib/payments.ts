@@ -74,11 +74,16 @@ export async function paymentTemplateFor(clientId: string) {
 }
 
 /** The customer's last message (whose 24-hour window allows free-form messages) and the number to reply from. */
-export function replyContext(customer: { id: string; clientId: string }) {
+export function replyContext(customer: { id: string; clientId: string }, senderId?: string | null) {
   // Kept for the message being answered; recordReply forgets it when a new reply is saved.
-  return memo(replyContextKey(customer.id), async () => {
-    const last = await db.reply.findFirst({ where: { customerId: customer.id }, orderBy: { receivedAt: "desc" }, select: { receivedAt: true, senderId: true } });
-    const { number, cfg } = await senderFor(customer.clientId, last?.senderId);
+  const key = senderId ? `${replyContextKey(customer.id)}:${senderId}` : replyContextKey(customer.id);
+  return memo(key, async () => {
+    const last = await db.reply.findFirst({
+      where: { customerId: customer.id, ...(senderId ? { senderId } : {}) },
+      orderBy: { receivedAt: "desc" },
+      select: { receivedAt: true, senderId: true },
+    });
+    const { number, cfg } = await senderFor(customer.clientId, senderId ?? last?.senderId);
     return { open: replyWindowEnd(last?.receivedAt) !== null, number, cfg };
   });
 }

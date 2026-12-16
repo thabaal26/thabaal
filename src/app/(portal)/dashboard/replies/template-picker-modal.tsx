@@ -59,6 +59,7 @@ export function TemplatePickerModal({
   customer,
   templates,
   numbers,
+  defaultSenderId = null,
   canSend,
   blockedReason,
   defaultImageUrl,
@@ -76,6 +77,7 @@ export function TemplatePickerModal({
   };
   templates: ChatTemplateOption[];
   numbers: ChatNumberOption[];
+  defaultSenderId?: string | null;
   canSend: boolean;
   blockedReason: string | null;
   defaultImageUrl?: string | null;
@@ -85,7 +87,13 @@ export function TemplatePickerModal({
   const [search, setSearch] = useState("");
   const [cat, setCat] = useState<"ALL" | "MARKETING" | "UTILITY" | "AUTHENTICATION">("ALL");
   const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? "");
-  const [senderId, setSenderId] = useState<string>(numbers[0]?.id ?? "");
+  const [senderId, setSenderId] = useState<string>(defaultSenderId || (numbers[0]?.id ?? ""));
+
+  useEffect(() => {
+    if (open && defaultSenderId && numbers.some((n) => n.id === defaultSenderId)) {
+      setSenderId(defaultSenderId);
+    }
+  }, [open, defaultSenderId, numbers]);
   const [otpCode, setOtpCode] = useState("");
   const [varOverridesByTpl, setVarOverridesByTpl] = useState<Record<string, Record<string, string>>>({});
   const [expandedPreviewTplId, setExpandedPreviewTplId] = useState<string | null>(null);
