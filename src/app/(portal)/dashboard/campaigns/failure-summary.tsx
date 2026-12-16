@@ -8,7 +8,8 @@ import { fmtDate, fmtNumber } from "@/lib/format";
 import { heldSummary, HELD_CODES, RETRY_UNTIL_DAYS, type HeldSummary } from "@/lib/held";
 import { inactiveCandidates, type InactiveGroup } from "@/lib/inactive";
 import { metaError, type ErrorKind } from "@/lib/meta-errors";
-import { moveFailedToInactive, retryHeldBackNow } from "../actions/campaigns";
+import { countPaymentRecoverableMessages } from "@/lib/meta-payment";
+import { moveFailedToInactive, resumeMetaPaymentCampaign, retryHeldBackNow } from "../actions/campaigns";
 
 type Kind = Exclude<ErrorKind, "marketing-limit">;
 
@@ -52,19 +53,35 @@ const NEXT: Record<Kind, { label: string; why: string; again: string; tip?: stri
  */
 export async function FailureSummary({ campaignId, runIds, canManage }: { campaignId: string; runIds: string[]; canManage: boolean }) {
   if (!runIds.length) return null;
-  const [byCode, held, movable] = await Promise.all([
+  const [byCode, held, movable, paymentRecoverableMap, paymentRawCount] = await Promise.all([
     db.message.groupBy({ by: ["errorCode"], where: { runId: { in: runIds }, status: "FAILED", OR: [{ errorCode: null }, { errorCode: { notIn: HELD_CODES } }] }, _count: true }),
     heldSummary(runIds),
     inactiveCandidates(runIds),
+    countPaymentRecoverableMessages(runIds),
+    db.message.count({ where: { runId: { in: runIds }, status: "FAILED", errorCode: 131042 } }),
   ]);
+
+  let metaPaymentRecoverable = 0;
+  for (const n of paymentRecoverableMap.values()) metaPaymentRecoverable += n;
 
   const groups = new Map<string, number>();
   for (const g of byCode) {
+    if (g.errorCode === 131042) continue;
     const kind = (metaError(g.errorCode)?.kind ?? "other") as Kind;
     groups.set(kind, (groups.get(kind) ?? 0) + g._count);
   }
   const toMove = { unreachable: movable.unreachable.length, experiment: movable.experiment.length, heldTwice: movable.heldTwice.length };
-  return <FailureSummaryView campaignId={campaignId} groups={[...groups]} held={held} toMove={toMove} canManage={canManage} />;
+  return (
+    <FailureSummaryView
+      campaignId={campaignId}
+      groups={[...groups]}
+      held={held}
+      toMove={toMove}
+      canManage={canManage}
+      metaPaymentCount={paymentRawCount}
+      metaPaymentRecoverable={metaPaymentRecoverable}
+    />
+  );
 }
 
 function MoveButton({ campaignId, group, n }: { campaignId: string; group: InactiveGroup; n: number }) {
@@ -87,15 +104,19 @@ export function FailureSummaryView({
   held,
   toMove,
   canManage,
+  metaPaymentCount = 0,
+  metaPaymentRecoverable = 0,
 }: {
   campaignId: string;
   groups: [string, number][];
   held: HeldSummary;
   toMove: Record<InactiveGroup, number>;
   canManage: boolean;
+  metaPaymentCount?: number;
+  metaPaymentRecoverable?: number;
 }) {
   const heldTotal = held.ready + held.waiting + held.retriedOk + held.heldTwice + held.expired + held.inactive;
-  if (!heldTotal && !groups.length) return null;
+  if (!heldTotal && !groups.length && !metaPaymentCount) return null;
 
   return (
     <Card className="card-3d mt-4 sm:mt-6">
@@ -111,6 +132,41 @@ export function FailureSummaryView({
         }
       />
       <ul className="m-0 list-none divide-y divide-line p-0">
+        {metaPaymentCount > 0 && (
+          <li className="px-4 py-3.5 sm:px-5" data-testid="failure-meta-payment">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+              <div className="min-w-0 flex-1">
+                <p className="flex flex-wrap items-center gap-2 text-sm font-medium text-ink">
+                  Meta WhatsApp billing / eligibility failure <Badge tone="red">{fmtNumber(metaPaymentCount)}</Badge>
+                </p>
+                <p className="mt-1 max-w-read text-sm text-muted">
+                  Meta reported error 131042 (business billing or payment eligibility issue) and could not deliver these messages.
+                </p>
+                <p className="mt-1 max-w-read text-sm text-ink-2">
+                  {metaPaymentRecoverable > 0
+                    ? `Once resolved in Meta Billing Hub, retry these ${fmtNumber(metaPaymentRecoverable)} message${metaPaymentRecoverable === 1 ? "" : "s"} cleanly without creating duplicate bubbles in Chats.`
+                    : "These recipients are opted out or marked unreachable, so none remain eligible for retry."}
+                </p>
+              </div>
+              {canManage && metaPaymentRecoverable > 0 && (
+                <div className="flex shrink-0 flex-col gap-2 max-sm:w-full">
+                  <ActionButton
+                    className="shrink-0 max-sm:w-full"
+                    variant="primary"
+                    action={resumeMetaPaymentCampaign.bind(null, campaignId, { confirmed: true })}
+                    confirm={{
+                      title: "Confirm Meta billing & eligibility resolution",
+                      message: `Have you resolved the Meta WhatsApp billing or eligibility issue in Meta Business Manager?\n\nWe will verify your Meta account health, send 1 test message first, and then re-deliver these ${metaPaymentRecoverable} message${metaPaymentRecoverable === 1 ? "" : "s"} in-place without duplicate chat bubbles.`,
+                      confirmLabel: `Yes, retry ${fmtNumber(metaPaymentRecoverable)} message${metaPaymentRecoverable === 1 ? "" : "s"}`,
+                    }}
+                  >
+                    <RotateCcw aria-hidden className="size-4 shrink-0" /> Retry {fmtNumber(metaPaymentRecoverable)} payment-failed
+                  </ActionButton>
+                </div>
+              )}
+            </div>
+          </li>
+        )}
         {heldTotal > 0 && (
           <li className="px-4 py-3.5 sm:px-5" data-testid="failure-held">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">

@@ -13,6 +13,7 @@ import { formatPhone } from "@/lib/phone";
 import { getScope, owned, ownedMessages } from "@/lib/session";
 import { plainError } from "@/lib/plain-error";
 import { codesOf, PAUSING_KINDS } from "@/lib/meta-errors";
+import { getActiveMetaPaymentPauses, type ActiveMetaPaymentPause } from "@/lib/meta-payment";
 import { HELD_CODES } from "@/lib/held";
 import { planGate } from "@/app/dashboard/plan-lock";
 
@@ -66,7 +67,7 @@ export default async function NotificationsPage({
   const oneDayAgo = daysAgo(1);
 
   // Everything that needs someone lives here (Home no longer repeats these as banners).
-  const [claims, refundsDue, heldToday, paused, blocked, settings] = await Promise.all([
+  const [claims, refundsDue, heldToday, paused, blocked, settings, metaPaymentPauses] = await Promise.all([
     // A customer says they paid (or WhatsApp showed a payment bubble Meta can't read): check the money, then confirm.
     db.order.findMany({
       where: { ...mine, paidAt: null, paymentClaimedAt: { not: null }, status: { not: "CANCELLED" } },
@@ -86,6 +87,7 @@ export default async function NotificationsPage({
       select: { id: true, name: true, updatedAt: true, template: { select: { status: true } } },
     }).catch(() => []),
     scope.isAdmin ? db.setting.findUnique({ where: { id: 1 }, select: { lastDispatchAt: true } }).catch(() => null) : null,
+    scope.clientId ? getActiveMetaPaymentPauses(scope.clientId).catch(() => [] as ActiveMetaPaymentPause[]) : Promise.resolve([] as ActiveMetaPaymentPause[]),
   ]);
 
   const [replies, orders, calls, failures] = await Promise.all([
@@ -190,6 +192,18 @@ export default async function NotificationsPage({
       href: "/dashboard/orders?show=refund",
       unread: true,
     });
+  for (const p of metaPaymentPauses) {
+    items.push({
+      id: `meta-pay-${p.runId}`,
+      type: "alert",
+      title: `Campaign "${p.campaignName}" paused: Meta WhatsApp billing or eligibility issue`,
+      description: `${p.pausedError} Check Meta Billing Hub, then open the campaign and click Resume.`,
+      date: new Date(p.pausedAt),
+      href: `/dashboard/campaigns/${p.campaignId}`,
+      unread: true,
+      urgent: true,
+    });
+  }
   if (paused)
     items.push({
       id: "sending-paused",

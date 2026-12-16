@@ -18,6 +18,7 @@ export type ErrorPolicyAction =
   | "BACKOFF"
   | "REPAIR_MEDIA"
   | "NUMBER_RESTRICTED"
+  | "PAUSE_PAYMENT"
   | "SETUP_AUTHENTICATION"
   | "TEMPORARY_RETRY"
   | "OTHER_FAILURE";
@@ -206,6 +207,20 @@ export function classifyMetaDeliveryError(
         customerFacingStatus: "Media download failed",
         explanation:
           "Meta could not download media header asset. Flagged for operator review; template content preserved.",
+      };
+
+    case 131042:
+    case 141006:
+      return {
+        code: numCode,
+        action: "PAUSE_PAYMENT",
+        retryAllowed: true,
+        isUnreachable: false,
+        suppressMarketing: false,
+        requiresReview: true,
+        customerFacingStatus: "Paused: Meta billing or eligibility issue",
+        explanation:
+          "Meta WhatsApp Business Account billing or payment eligibility blocked delivery. Active WABA campaigns pause until merchant confirms resolution and Meta health_status verifies AVAILABLE.",
       };
 
     case 131048:

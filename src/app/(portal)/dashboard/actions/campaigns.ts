@@ -1,10 +1,10 @@
 "use server";
 
 import { fromZonedTime } from "date-fns-tz";
-import { revalidatePath } from "next/cache";
+import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import type { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
-import { CampaignConcurrencyError, CampaignMediaPreflightError, CampaignSenderQualityError, dispatch, startRun } from "@/lib/dispatcher";
+import { CampaignConcurrencyError, CampaignMediaPreflightError, CampaignSenderQualityError, dispatch, processRun, startRun } from "@/lib/dispatcher";
 import { APP_TZ } from "@/lib/format";
 import { retryHeldBack, SKIP_CODES, SKIP_DAYS } from "@/lib/held";
 import { assertFrozenCohortImmutable, audienceTagCustomerIds, campaignAudienceWhere } from "@/lib/audiences";
@@ -23,6 +23,14 @@ import { notOpeningOffers } from "@/lib/engagement";
 import { cleanSegments, segmentSummary, type SegmentSummary } from "@/lib/engagement-segments";
 import { planCapacityBlock } from "@/lib/subscription";
 import { canSendLiveOutbound } from "@/lib/workspace-guard";
+import {
+  acquireWabaPaymentLock,
+  checkWabaAccountHealth,
+  hasActiveWabaPaymentPause,
+  META_PAYMENT_PAUSE_REASON,
+  requeuePaymentFailedMessagesInTx,
+  resolveCampaignWabaScope,
+} from "@/lib/meta-payment";
 
 export type CampaignInput = {
   name: string;
@@ -61,10 +69,10 @@ async function ownCustomers(clientId: string, ids: unknown): Promise<string[]> {
 }
 
 function refresh(campaignId?: string) {
-  revalidatePath("/dashboard", "layout");
-  revalidatePath("/dashboard/campaigns");
+  safeRevalidatePath("/dashboard", "layout");
+  safeRevalidatePath("/dashboard/campaigns");
   if (campaignId) {
-    revalidatePath(`/dashboard/campaigns/${campaignId}`);
+    safeRevalidatePath(`/dashboard/campaigns/${campaignId}`);
   }
 }
 
@@ -236,6 +244,18 @@ export async function toggleCampaign(id: string, active: boolean): Promise<Actio
   if ("denied" in s) return { ok: false, message: s.denied };
   const c = await db.campaign.findUnique({ where: { id }, include: { template: true } });
   if (!c || !mine(s, c.clientId)) return { ok: false, message: "Campaign not found." };
+  if (active) {
+    const paymentPausedRun = await db.campaignRun.findFirst({
+      where: { campaignId: id, status: "WAITING_FUNDS", pauseReason: META_PAYMENT_PAUSE_REASON },
+      select: { id: true },
+    });
+    if (paymentPausedRun) {
+      return {
+        ok: false,
+        message: "This campaign is paused for a Meta WhatsApp billing or eligibility issue. Confirm resolution before resuming.",
+      };
+    }
+  }
   if (active && c.template?.category === "MARKETING") {
     try {
       await assertSenderHealthy(c.clientId, c.senderId, "MARKETING");
@@ -277,6 +297,13 @@ export async function runCampaignNow(id: string): Promise<ActionResult> {
   if (!templateSendable(await getSettings(), c.template)) return { ok: false, message: "The template isn't approved by Meta yet." };
   const busy = await db.campaignRun.findFirst({ where: { campaignId: id, status: { in: ["RUNNING", "WAITING_TEMPLATE", "WAITING_CONNECTION", "WAITING_LIMIT", "WAITING_QUALITY", "WAITING_QUIET", "WAITING_FUNDS"] } } });
   if (busy) return { ok: false, message: "This campaign is already sending. Wait for it to finish or stop it." };
+  const wabaScope = await resolveCampaignWabaScope(c.clientId, c.senderId);
+  if (await hasActiveWabaPaymentPause(c.clientId, wabaScope.wabaId)) {
+    return {
+      ok: false,
+      message: "Campaign dispatch is paused on this WhatsApp Business Account because Meta reported a billing or eligibility issue. Resolve it and resume the paused campaign first.",
+    };
+  }
   const block = await planCapacityBlock(c.clientId, "camp");
   if (block) return { ok: false, message: block };
   if (c.template.category === "MARKETING") {
@@ -321,6 +348,13 @@ export async function resendCampaignNow(id: string): Promise<ActionResult> {
   if (!templateSendable(await getSettings(), c.template)) return { ok: false, message: "The template isn't approved by Meta yet." };
   const busy = await db.campaignRun.findFirst({ where: { campaignId: id, status: { in: ["RUNNING", "WAITING_TEMPLATE", "WAITING_CONNECTION", "WAITING_LIMIT", "WAITING_QUALITY", "WAITING_QUIET", "WAITING_FUNDS"] } } });
   if (busy) return { ok: false, message: "This campaign is already sending. Wait for it to finish or stop it." };
+  const wabaScope = await resolveCampaignWabaScope(c.clientId, c.senderId);
+  if (await hasActiveWabaPaymentPause(c.clientId, wabaScope.wabaId)) {
+    return {
+      ok: false,
+      message: "Campaign dispatch is paused on this WhatsApp Business Account because Meta reported a billing or eligibility issue. Resolve it and resume the paused campaign first.",
+    };
+  }
   const block = await planCapacityBlock(c.clientId, "camp");
   if (block) return { ok: false, message: block };
   if (c.template.category === "MARKETING") {
@@ -575,9 +609,272 @@ export async function cancelRun(runId: string): Promise<ActionResult> {
     where: { runId, status: "QUEUED" },
     data: { status: "SKIPPED", error: "Run stopped from dashboard" },
   });
-  await db.campaignRun.update({ where: { id: runId }, data: { status: "CANCELLED", completedAt: new Date() } });
+  await db.campaignRun.update({
+    where: { id: runId },
+    data: {
+      status: "CANCELLED",
+      completedAt: new Date(),
+      pauseReason: null,
+      pausedErrorCode: null,
+      pausedError: null,
+      pausedAt: null,
+      pausedWabaId: null,
+    },
+  });
   refresh();
   return { ok: true, message: `Stopped. ${skipped.count} queued messages won't be sent.` };
+}
+
+/**
+ * Confirms Meta billing/eligibility resolution, verifies live WABA health_status,
+ * requeues eligible 131042 failures without duplicating chat bubbles or mutating historical snapshots,
+ * and dispatches a controlled 1-message canary before subsequent batches proceed.
+ */
+export async function resumeMetaPaymentCampaign(
+  campaignId: string,
+  opts?: { confirmed?: boolean; runId?: string },
+): Promise<ActionResult> {
+  trackPress("campaign.resume_meta_payment");
+  const s = await requireManager();
+  if ("denied" in s) return { ok: false, message: s.denied };
+  if (!opts?.confirmed) {
+    return {
+      ok: false,
+      message: "Please confirm you resolved the Meta WhatsApp billing or business eligibility issue first.",
+    };
+  }
+
+  const c = await db.campaign.findUnique({
+    where: { id: campaignId },
+    include: {
+      template: true,
+      runs: { orderBy: { startedAt: "desc" }, take: 20 },
+    },
+  });
+  if (!c || !mine(s, c.clientId)) return { ok: false, message: "Campaign not found." };
+
+  const liveCheck = await canSendLiveOutbound(c.clientId, "campaign dispatch");
+  if (!liveCheck.allowed) {
+    return {
+      ok: false,
+      message: liveCheck.reason || "Live campaign dispatch is locked in Demo Mode. Subscribe to a plan first.",
+    };
+  }
+
+  const settings = await getSettings();
+  if (!templateSendable(settings, c.template)) {
+    return { ok: false, message: "The template isn't approved by Meta yet." };
+  }
+
+  const [{ number, cfg }, wabaScope] = await Promise.all([
+    senderFor(c.clientId, c.senderId),
+    resolveCampaignWabaScope(c.clientId, c.senderId),
+  ]);
+
+  if (c.template.category === "MARKETING") {
+    try {
+      await assertSenderHealthy(c.clientId, number?.id ?? c.senderId, "MARKETING");
+    } catch (err) {
+      if (err instanceof SenderHealthError) {
+        return { ok: false, message: err.message };
+      }
+      throw err;
+    }
+  }
+
+  if (settings.provider === "META" && number && cfg.live) {
+    const health = await checkWabaAccountHealth(cfg, { requireVerified: true });
+    if (!health.ok) {
+      return {
+        ok: false,
+        message:
+          health.issue === "PAYMENT_ELIGIBILITY"
+            ? "Meta still reports a WhatsApp billing or payment eligibility issue on this account. Complete billing resolution in Meta and retry in a minute."
+            : health.reason || "Meta account health is not AVAILABLE yet.",
+      };
+    }
+  }
+
+  const txResult = await db.$transaction(async (tx) => {
+    await acquireWabaPaymentLock(tx, c.clientId, wabaScope.wabaId);
+
+    // Find target runs on this campaign: active META_PAYMENT paused runs, explicit runId, or completed runs with 131042 failures
+    const pausedRuns = c.runs.filter(
+      (r) => r.status === "WAITING_FUNDS" && r.pauseReason === META_PAYMENT_PAUSE_REASON,
+    );
+    let targetRuns = opts?.runId
+      ? c.runs.filter((r) => r.id === opts.runId)
+      : pausedRuns;
+
+    if (targetRuns.length === 0 && c.runs.length > 0) {
+      // Fallback for historical runs that completed with unresolved 131042 failures before auto-pause shipped
+      const recoverable = await tx.message.findMany({
+        where: {
+          runId: { in: c.runs.map((r) => r.id) },
+          status: "FAILED",
+          errorCode: 131042,
+          customer: { clientId: c.clientId, optedOut: false, unreachable: false, deletedAt: null },
+          deliveryAttempts: { none: { status: { in: ["SUBMITTING", "ACCEPTED", "DELIVERED", "READ"] } } },
+        },
+        select: { runId: true },
+        distinct: ["runId"],
+      });
+      const hitIds = new Set(recoverable.map((m) => m.runId).filter(Boolean) as string[]);
+      targetRuns = c.runs.filter((r) => hitIds.has(r.id));
+    }
+
+    if (targetRuns.length === 0) {
+      return { empty: true as const };
+    }
+
+    const targetRunIds = targetRuns.map((r) => r.id);
+    const { requeuedCount, supersededCount } = await requeuePaymentFailedMessagesInTx(tx, {
+      clientId: c.clientId,
+      runIds: targetRunIds,
+      cfg,
+    });
+
+    // Hold nextBatchAt briefly (+25s) so background cron does not race ahead of the 1-message canary below
+    const canaryHold = new Date(Date.now() + 25_000);
+    let primaryRunId: string | null = null;
+    let totalQueued = 0;
+
+    for (const r of targetRuns) {
+      const queuedInRun = await tx.message.count({ where: { runId: r.id, status: "QUEUED" } });
+      totalQueued += queuedInRun;
+      if (queuedInRun > 0) {
+        await tx.campaignRun.update({
+          where: { id: r.id },
+          data: {
+            status: "RUNNING",
+            completedAt: null,
+            pauseReason: null,
+            pausedErrorCode: null,
+            pausedError: null,
+            pausedAt: null,
+            pausedWabaId: null,
+            nextBatchAt: primaryRunId === null ? canaryHold : new Date(Date.now() + 30_000),
+          },
+        });
+        if (!primaryRunId) primaryRunId = r.id;
+      } else {
+        await tx.campaignRun.update({
+          where: { id: r.id },
+          data: {
+            status: "COMPLETED",
+            completedAt: r.completedAt ?? new Date(),
+            pauseReason: null,
+            pausedErrorCode: null,
+            pausedError: null,
+            pausedAt: null,
+            pausedWabaId: null,
+          },
+        });
+      }
+    }
+
+    // Unlock any sibling runs on the same (clientId, wabaId) that were paused by the same WABA billing incident
+    if (wabaScope.wabaId) {
+      const siblingPaused = await tx.campaignRun.findMany({
+        where: {
+          id: { notIn: targetRunIds },
+          status: "WAITING_FUNDS",
+          pauseReason: META_PAYMENT_PAUSE_REASON,
+          pausedWabaId: wabaScope.wabaId,
+          campaign: { clientId: c.clientId },
+        },
+        select: { id: true, completedAt: true },
+      });
+      if (siblingPaused.length > 0) {
+        const siblingIds = siblingPaused.map((r) => r.id);
+        await requeuePaymentFailedMessagesInTx(tx, {
+          clientId: c.clientId,
+          runIds: siblingIds,
+          cfg,
+        });
+        for (const sr of siblingPaused) {
+          const siblingQueued = await tx.message.count({ where: { runId: sr.id, status: "QUEUED" } });
+          await tx.campaignRun.update({
+            where: { id: sr.id },
+            data: siblingQueued > 0
+              ? {
+                  status: "RUNNING",
+                  completedAt: null,
+                  pauseReason: null,
+                  pausedErrorCode: null,
+                  pausedError: null,
+                  pausedAt: null,
+                  pausedWabaId: null,
+                  nextBatchAt: new Date(Date.now() + 30_000),
+                }
+              : {
+                  status: "COMPLETED",
+                  completedAt: sr.completedAt ?? new Date(),
+                  pauseReason: null,
+                  pausedErrorCode: null,
+                  pausedError: null,
+                  pausedAt: null,
+                  pausedWabaId: null,
+                },
+          });
+        }
+      }
+    }
+
+    return { empty: false as const, primaryRunId, requeuedCount, supersededCount, totalQueued };
+  });
+
+  if (txResult.empty) {
+    refresh(c.id);
+    return { ok: false, message: "No paused run or recoverable Meta billing failures (131042) found for this campaign." };
+  }
+
+  let canarySent = 0;
+  let canaryRePaused = false;
+  if (txResult.primaryRunId && txResult.totalQueued > 0) {
+    const res = await processRun(txResult.primaryRunId, new Date(), Date.now() + 18_000, {
+      maxSend: 1,
+      canaryDelayNextBatchMs: 15_000,
+    });
+    canarySent = res.sent;
+    const latest = await db.campaignRun.findUnique({
+      where: { id: txResult.primaryRunId },
+      select: { pauseReason: true, pausedError: true },
+    });
+    canaryRePaused = latest?.pauseReason === META_PAYMENT_PAUSE_REASON;
+    if (canaryRePaused) {
+      refresh(c.id);
+      return {
+        ok: false,
+        message: `Test send still failed with a Meta billing/eligibility error (${latest?.pausedError || "131042"}). Campaign has been re-paused automatically.`,
+      };
+    }
+  }
+
+  refresh(c.id);
+
+  const remaining = Math.max(0, txResult.totalQueued - canarySent);
+  const parts: string[] = [];
+  if (txResult.requeuedCount > 0) {
+    parts.push(`${txResult.requeuedCount} failed message${txResult.requeuedCount === 1 ? "" : "s"} re-queued`);
+  }
+  if (txResult.supersededCount > 0) {
+    parts.push(`${txResult.supersededCount} refreshed for edited template`);
+  }
+  if (canarySent > 0 && remaining > 0) {
+    parts.push(`1 verification message sent first; ${remaining} remaining will continue after a 15-second settle check`);
+  } else if (canarySent > 0) {
+    parts.push("verification message sent and campaign completed");
+  } else if (remaining > 0) {
+    parts.push(`${remaining} queued message${remaining === 1 ? "" : "s"} resumed`);
+  } else {
+    parts.push("campaign marked completed");
+  }
+
+  return {
+    ok: true,
+    message: `Meta WABA health verified (${settings.provider === "META" && number && cfg.live ? "AVAILABLE" : "LIVE"}): ${parts.join(", ")}.`,
+  };
 }
 
 export async function duplicateCampaign(id: string): Promise<ActionResult> {

@@ -8,7 +8,7 @@ import { ArrowUpRight, IndianRupee, Plus, Send, ShoppingBag } from "@/components
 import { StaggerGroup, StaggerItem } from "@/components/motion";
 import { Stat } from "@/components/ui";
 import { PortalPage, T } from "../portal-ui";
-import { deleteCampaign, duplicateCampaign, toggleCampaign } from "../actions/campaigns";
+import { deleteCampaign, duplicateCampaign, resumeMetaPaymentCampaign, toggleCampaign } from "../actions/campaigns";
 import { useRouter } from "next/navigation";
 import { useLanguage } from "@/lib/i18n/context";
 
@@ -36,6 +36,10 @@ export type CampaignItem = {
   buttons?: string[];
   isLive?: boolean;
   targetAtStart?: number;
+  pauseReason?: string | null;
+  pausedError?: string | null;
+  paymentFailedCount?: number;
+  billingUrl?: string | null;
 };
 
 export type CampaignsDashboardProps = {
@@ -192,6 +196,25 @@ export function CampaignsDashboard({ kpi, campaigns: initialCampaigns, canManage
 
   const handleResume = async (c: CampaignItem) => {
     if (c.isLive) {
+      if (c.pauseReason === "META_PAYMENT" || (c.paymentFailedCount ?? 0) > 0) {
+        const retryCount = c.paymentFailedCount ?? 0;
+        const ok = await confirmAction({
+          title: isTamil
+            ? "Meta பில்லிங் / பேமெண்ட் சரிசெய்யப்பட்டதா?"
+            : "Confirm Meta billing & eligibility resolution",
+          message: isTamil
+            ? `"${c.n}" கேம்பெயினைத் தொடரும் முன் Meta Billing Hub-ல் பேமெண்ட் அல்லது கணக்குப் பிரச்சனையை சரிசெய்துவிட்டீர்களா?\n\nஆம் எனில், முதலில் 1 சோதனை மெசேஜ் அனுப்பி உறுதி செய்த பின், ஃபெயில் ஆன ${retryCount} வாடிக்கையாளர்களுக்கும் மீதமுள்ளவர்களுக்கும் அனுப்பப்படும்.`
+            : `Have you resolved the Meta WhatsApp billing or business eligibility issue in Meta Business Manager before resuming "${c.n}"?\n\nWe will verify your Meta account health, send 1 test message first, and automatically retry ${retryCount} failed recipient(s) plus remaining queued recipients cleanly.`,
+          confirmLabel: isTamil ? "ஆம், சரிபார்த்த பின் Resume செய்" : "Yes, verify Meta & resume",
+        });
+        if (!ok) return;
+        startTransition(async () => {
+          const res = await safeAction(() => resumeMetaPaymentCampaign(c.id, { confirmed: true }));
+          showToast(res.message || (res.ok ? "Campaign resumed" : "Could not resume campaign"));
+          router.refresh();
+        });
+        return;
+      }
       startTransition(async () => {
         const res = await safeAction(() => toggleCampaign(c.id, true));
         showToast(res.message || "Campaign resumed");
@@ -422,7 +445,13 @@ export function CampaignsDashboard({ kpi, campaigns: initialCampaigns, canManage
                       </p>
                     </div>
                     <div className="tools">
-                      <span className={`pill ${SL[c.s][0]}`}>{isTamil ? SL[c.s][2] : SL[c.s][1]}</span>
+                      {c.pauseReason === "META_PAYMENT" ? (
+                        <span className="pill bad">
+                          {isTamil ? "நிறுத்தம்: Meta பில்லிங்" : "Paused: Meta billing"}
+                        </span>
+                      ) : (
+                        <span className={`pill ${SL[c.s][0]}`}>{isTamil ? SL[c.s][2] : SL[c.s][1]}</span>
+                      )}
                       {v && <span className={`pill ${v[0]}`}>{v[1]}</span>}
                     </div>
                   </div>
@@ -457,6 +486,14 @@ export function CampaignsDashboard({ kpi, campaigns: initialCampaigns, canManage
 
                   {(c.s === "running" || c.s === "paused" || c.s === "completed") && (
                     <>
+                      {c.s === "paused" && c.pauseReason === "META_PAYMENT" && (
+                        <p className="note small" style={{ marginBottom: 10, borderColor: "var(--danger-border, #fca5a5)", background: "var(--danger-bg, #fef2f2)", color: "var(--danger, #b91c1c)" }}>
+                          {isTamil
+                            ? `Meta பில்லிங் / பேமெண்ட் பிரச்சனையால் நிறுத்தப்பட்டது. Meta-வில் சரிசெய்த பின் "Resume" அழுத்தவும்.${c.paymentFailedCount ? ` (${c.paymentFailedCount} ஃபெயில் ஆனவையும் மீண்டும் அனுப்பப்படும்)` : ""}`
+                            : `Paused for Meta WhatsApp billing or eligibility: ${c.pausedError || "error 131042"}. Fix in Meta Billing Hub, then click Resume.${c.paymentFailedCount ? ` ${c.paymentFailedCount} payment-failed recipient${c.paymentFailedCount === 1 ? "" : "s"} will be retried cleanly.` : ""}`}
+                        </p>
+                      )}
+
                       {c.s === "running" && (
                         <>
                           <div className="bar" style={{ marginBottom: 10 }}>
@@ -558,9 +595,14 @@ export function CampaignsDashboard({ kpi, campaigns: initialCampaigns, canManage
 
                     {c.s === "paused" && (
                       <>
-                        <button type="button" className="btn primary" onClick={() => handleResume(c)}>
-                          {isTamil ? "தொடங்குக" : "Resume"}
+                        <button type="button" className="btn primary" onClick={() => handleResume(c)} data-testid={`resume-campaign-${c.id}`}>
+                          {isTamil ? (c.pauseReason === "META_PAYMENT" ? "சரிபார்த்த பின் Resume செய்" : "தொடங்குக") : (c.pauseReason === "META_PAYMENT" ? "Resume & retry" : "Resume")}
                         </button>
+                        {c.billingUrl && (
+                          <a className="btn sm" href={c.billingUrl} target="_blank" rel="noopener noreferrer">
+                            {isTamil ? "Meta Billing" : "Open Meta Billing"}
+                          </a>
+                        )}
                         {c.isLive ? (
                           <Link className="btn sm" href={`/dashboard/campaigns/${c.id}`}>
                             {isTamil ? "மாற்றுக" : "Edit"}
@@ -584,6 +626,13 @@ export function CampaignsDashboard({ kpi, campaigns: initialCampaigns, canManage
                         <button type="button" className="btn primary" onClick={() => handleViewProgress(c)}>
                           {isTamil ? "முடிவைக் காண்க" : "View result"}
                         </button>
+                        {c.isLive && (c.paymentFailedCount ?? 0) > 0 && (
+                          <button type="button" className="btn sm" onClick={() => handleResume(c)} data-testid={`retry-meta-pay-${c.id}`}>
+                            {isTamil
+                              ? `${c.paymentFailedCount} ஃபெயில் ஆனவற்றை மீண்டும் அனுப்பு`
+                              : `Retry ${c.paymentFailedCount} billing-failed`}
+                          </button>
+                        )}
                         <button type="button" className="btn sm" onClick={() => handleDuplicate(c)}>
                           {isTamil ? "நகலெடு" : "Duplicate"}
                         </button>

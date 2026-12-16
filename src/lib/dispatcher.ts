@@ -33,6 +33,18 @@ import { isTenantLiveActive } from "./workspace-guard";
 import { headerImageFor, validateMediaAsset } from "./media";
 import { buildPreparedTemplateSnapshot, persistTemplateSnapshotIdempotent } from "./whatsapp/template-dispatch";
 import { evaluateVpsUsageAlerts } from "./admin/vps-alerts";
+import {
+  acquireWabaPaymentLock,
+  checkWabaAccountHealth,
+  completeCampaignRunSafely,
+  computeAttemptRequestSha256,
+  encodeAttemptCallbackData,
+  hasActiveWabaPaymentPause,
+  isMetaPaymentDeliveryError,
+  META_PAYMENT_PAUSE_REASON,
+  pauseWabaRunsForMetaPayment,
+  resolveCampaignWabaScope,
+} from "./meta-payment";
 
 const TIME_BUDGET_MS = 50_000; // stay under Vercel's function limit
 const KICK_BUDGET_MS = 40_000; // a kick runs after a webhook's answer, inside the same function
@@ -201,6 +213,12 @@ export async function startDueCampaigns(now: Date, paused: ReadonlySet<string>, 
   });
   let started = 0;
   for (const c of due) {
+    // Do not advance weekly schedules while this tenant's sending WABA is paused for Meta billing/payment.
+    const wabaScope = await resolveCampaignWabaScope(c.clientId, c.senderId);
+    if (await hasActiveWabaPaymentPause(c.clientId, wabaScope.wabaId)) {
+      console.warn(`Campaign ${c.id} deferred: WABA ${wabaScope.wabaId ?? "default"} has an active Meta payment pause.`);
+      continue;
+    }
     const next = computeNextRun(c, now);
     // Claim the slot so overlapping cron calls cannot start the same run twice.
     const claimed = await db.campaign.updateMany({
@@ -258,16 +276,27 @@ function sessionDown(e: unknown) {
   return e instanceof WahaError && (!e.status || e.status === 422 || e.status >= 500);
 }
 
-export async function processRun(runId: string, now: Date, deadline: number) {
+export async function processRun(
+  runId: string,
+  now: Date,
+  deadline: number,
+  options?: { maxSend?: number; canaryDelayNextBatchMs?: number },
+) {
   const run = await db.campaignRun.findUnique({
     where: { id: runId },
     include: { campaign: { include: { template: true, client: { select: { name: true, marketingGapHours: true, quietFrom: true, quietTo: true } } } } },
   });
   if (!run) return { sent: 0, failed: 0 };
+  if (run.pauseReason === META_PAYMENT_PAUSE_REASON) return { sent: 0, failed: 0 };
   const { campaign } = run;
+  const wabaScope = await resolveCampaignWabaScope(campaign.clientId, campaign.senderId);
 
   const claimed = await db.campaignRun.updateMany({
-    where: { id: run.id, nextBatchAt: run.nextBatchAt },
+    where: {
+      id: run.id,
+      nextBatchAt: run.nextBatchAt,
+      OR: [{ pauseReason: null }, { pauseReason: { not: META_PAYMENT_PAUSE_REASON } }],
+    },
     data: { nextBatchAt: new Date(now.getTime() + campaign.intervalMinutes * 60_000) },
   });
   if (!claimed.count) return { sent: 0, failed: 0 };
@@ -279,6 +308,15 @@ export async function processRun(runId: string, now: Date, deadline: number) {
   type Wait = "WAITING_TEMPLATE" | "WAITING_CONNECTION" | "WAITING_LIMIT" | "WAITING_QUALITY" | "WAITING_QUIET" | "WAITING_FUNDS";
   const pauseUntil = (status: Wait, at: Date) => db.campaignRun.update({ where: { id: run.id }, data: { status, nextBatchAt: at } });
   const pause = (status: Wait, minutes: number) => pauseUntil(status, new Date(Date.now() + minutes * 60_000));
+
+  if (await hasActiveWabaPaymentPause(campaign.clientId, wabaScope.wabaId)) {
+    await pauseWabaRunsForMetaPayment({
+      clientId: campaign.clientId,
+      wabaId: wabaScope.wabaId,
+      triggerRunId: run.id,
+    });
+    return { sent: 0, failed: 0 };
+  }
 
   // Always the latest saved version, so template edits reach the next batch.
   const t = campaign.template;
@@ -325,6 +363,28 @@ export async function processRun(runId: string, now: Date, deadline: number) {
       }
       throw err;
     }
+    // Pre-batch Meta WABA health check: catch billing/payment or business verification blocks before sending batch messages
+    const wabaHealth = await checkWabaAccountHealth(cfg);
+    if (!wabaHealth.ok) {
+      if (wabaHealth.issue === "PAYMENT_ELIGIBILITY") {
+        await pauseWabaRunsForMetaPayment({
+          clientId: campaign.clientId,
+          wabaId: wabaScope.wabaId,
+          triggerRunId: run.id,
+          errorCode: wabaHealth.errorCodes[0] ?? 131042,
+          error: wabaHealth.reason,
+        });
+        return { sent: 0, failed: 0 };
+      }
+      if (wabaHealth.issue === "BUSINESS_VERIFICATION" || wabaHealth.issue === "PERMISSION") {
+        await pause("WAITING_CONNECTION", 60);
+        return { sent: 0, failed: 0 };
+      }
+      if (wabaHealth.issue === "ACCOUNT_RESTRICTED") {
+        await pause("WAITING_QUALITY", 60);
+        return { sent: 0, failed: 0 };
+      }
+    }
     const a = await allowance(number);
     if (!a.unlimited) {
       if (a.left <= 0) {
@@ -342,12 +402,13 @@ export async function processRun(runId: string, now: Date, deadline: number) {
     return { sent: 0, failed: 0 };
   }
   take = Math.min(take, affordable);
+  const queryTake = options?.maxSend ? Math.min(take, Math.max(options.maxSend, 1) * 5) : take;
   if (run.status !== "RUNNING") await db.campaignRun.update({ where: { id: run.id }, data: { status: "RUNNING" } });
 
   const batch = await db.message.findMany({
     where: { runId: run.id, status: "QUEUED" },
     include: { customer: true },
-    take,
+    take: queryTake,
     orderBy: { id: "asc" },
   });
 
@@ -373,13 +434,18 @@ export async function processRun(runId: string, now: Date, deadline: number) {
   let throttled = false;
   let restricted = false;
   let setupProblem = false;
+  let paymentProblem = false;
+  let paymentErrorCode: number | null = null;
+  let paymentErrorText: string | null = null;
+  let canaryReached = false;
+  const poolSize = options?.maxSend === 1 || local ? 1 : CONCURRENCY;
 
-  await inPool(batch, local ? 1 : CONCURRENCY, async (m) => {
+  await inPool(batch, poolSize, async (m) => {
     if (Date.now() > deadline) {
       outOfTime = true; // stays QUEUED for the next call
       return false;
     }
-    if (throttled || restricted || setupProblem) return false;
+    if (throttled || restricted || setupProblem || paymentProblem || canaryReached) return false;
 
     // Concurrency guard: verify message status hasn't transitioned to SKIPPED while sitting in the dispatcher buffer
     const freshMsg = await db.message.findUnique({
@@ -465,8 +531,21 @@ export async function processRun(runId: string, now: Date, deadline: number) {
       });
       return;
     }
-    // Shared atomic claim protocol: coordinate with opt-out webhook via Customer row lock
+    // Shared atomic claim protocol: serialize per (clientId, wabaId), verify run/WABA pause state, lock Customer FOR UPDATE, and record MessageDeliveryAttempt
     const claim = await db.$transaction(async (tx) => {
+      await acquireWabaPaymentLock(tx, campaign.clientId, wabaScope.wabaId);
+
+      const latestRun = await tx.campaignRun.findUnique({
+        where: { id: run.id },
+        select: { status: true, pauseReason: true },
+      });
+      if (!latestRun || latestRun.status !== "RUNNING" || latestRun.pauseReason === META_PAYMENT_PAUSE_REASON) {
+        return { ok: false as const, reason: "RUN_PAUSED" as const };
+      }
+      if (await hasActiveWabaPaymentPause(campaign.clientId, wabaScope.wabaId, tx)) {
+        return { ok: false as const, reason: "WABA_PAYMENT_PAUSED" as const };
+      }
+
       // 1. Lock customer row FOR UPDATE so opt-out webhook and dispatch claim are strictly serialized
       const rows = await tx.$queryRaw<Array<{ id: string; optedOut: boolean; unreachable: boolean; deletedAt: Date | null }>>`
         SELECT "id", "optedOut", "unreachable", "deletedAt" FROM "Customer" WHERE "id" = ${m.customerId} FOR UPDATE
@@ -481,25 +560,61 @@ export async function processRun(runId: string, now: Date, deadline: number) {
             errorCode: null,
           },
         });
-        return { ok: false, reason: "OPTED_OUT_OR_INELIGIBLE" };
+        return { ok: false as const, reason: "OPTED_OUT_OR_INELIGIBLE" as const };
       }
 
       // 2. Atomically claim message and mark SUBMITTING in-flight state
-      const claimed = await tx.message.updateMany({
-        where: { id: m.id, status: "QUEUED" },
+      const claimedMsg = await tx.message.updateMany({
+        where: {
+          id: m.id,
+          status: "QUEUED",
+          OR: [{ error: null }, { error: { not: "SUBMITTING" } }],
+        },
         data: { error: "SUBMITTING" },
       });
-      if (claimed.count === 0) {
-        return { ok: false, reason: "ALREADY_CLAIMED_OR_SKIPPED" };
+      if (claimedMsg.count === 0) {
+        return { ok: false as const, reason: "ALREADY_CLAIMED_OR_SKIPPED" as const };
       }
-      return { ok: true };
+
+      // 3. Allocate monotonic attempt number & immutable attempt ledger row
+      const agg = await tx.messageDeliveryAttempt.aggregate({
+        where: { messageId: m.id },
+        _max: { attemptNumber: true },
+      });
+      const attemptNumber = (agg._max.attemptNumber ?? 0) + 1;
+      const attempt = await tx.messageDeliveryAttempt.create({
+        data: {
+          clientId: campaign.clientId,
+          messageId: m.id,
+          attemptNumber,
+          idempotencyKey: `${m.id}:att:${attemptNumber}`,
+          provider: settings.provider,
+          status: "SUBMITTING",
+          submittedAt: new Date(),
+          requestSha256: computeAttemptRequestSha256({
+            templateId: t.id,
+            templateName: t.name,
+            customerId: m.customerId,
+            phone: m.customer.phone,
+          }),
+        },
+        select: { id: true },
+      });
+      return { ok: true as const, attemptId: attempt.id };
     });
 
     if (!claim.ok) {
+      if (claim.reason === "RUN_PAUSED" || claim.reason === "WABA_PAYMENT_PAUSED") {
+        paymentProblem = true;
+        return false;
+      }
       return; // Canceled by concurrent opt-out or ineligible; strictly abort dispatch and do NOT call Meta
     }
     try {
-      const res = await deliver(settings, t, m.customer, cfg, undefined, { messageId: m.id });
+      const res = await deliver(settings, t, m.customer, cfg, undefined, {
+        messageId: m.id,
+        bizOpaqueCallbackData: encodeAttemptCallbackData(claim.attemptId),
+      });
       const prepared = await buildPreparedTemplateSnapshot({
         clientId: campaign.clientId,
         messageId: m.id,
@@ -509,13 +624,29 @@ export async function processRun(runId: string, now: Date, deadline: number) {
         renderedText: res.text,
       });
       await db.$transaction(async (tx) => {
+        const currentAttempt = await tx.messageDeliveryAttempt.findUnique({
+          where: { id: claim.attemptId },
+          select: { status: true, providerMessageId: true },
+        });
+        await tx.messageDeliveryAttempt.update({
+          where: { id: claim.attemptId },
+          data: {
+            providerMessageId: currentAttempt?.providerMessageId ?? res.id,
+            status: currentAttempt?.status === "SUBMITTING" ? "ACCEPTED" : undefined,
+          },
+        });
+
+        const currentMsg = await tx.message.findUnique({
+          where: { id: m.id },
+          select: { status: true, waMessageId: true },
+        });
         await tx.message.update({
           where: { id: m.id },
           data: {
-            status: "SENT",
-            error: null,
-            errorCode: null,
-            waMessageId: res.id,
+            ...(currentMsg?.status === "QUEUED"
+              ? { status: "SENT", error: null, errorCode: null }
+              : {}),
+            waMessageId: currentMsg?.waMessageId ?? res.id,
             simulated: res.simulated,
             provider: res.provider,
             body: res.text,
@@ -534,35 +665,75 @@ export async function processRun(runId: string, now: Date, deadline: number) {
         waMessageId: res.id,
         client: campaign.client.name || "Thabaal",
       });
-    } catch (e) {
-      if (sessionDown(e)) {
-        disconnected = true;
+      if (options?.maxSend && sent >= options.maxSend) {
+        canaryReached = true;
         return false;
       }
+    } catch (e) {
       const code = e instanceof MetaError ? (e.code ?? null) : null;
+      const fbtraceId = e instanceof MetaError ? (e.fbtraceId ?? null) : null;
+      const rawError = e instanceof Error ? e.message : String(e);
+      const explained = explainError(code, rawError);
+
+      await db.messageDeliveryAttempt.update({
+        where: { id: claim.attemptId },
+        data: {
+          status: "FAILED",
+          errorCode: code,
+          error: explained,
+          fbtraceId,
+          completedAt: new Date(),
+        },
+      }).catch(() => {});
+
+      if (sessionDown(e)) {
+        disconnected = true;
+        await db.message.updateMany({ where: { id: m.id, status: "QUEUED" }, data: { error: null } }).catch(() => {});
+        return false;
+      }
+      if (isMetaPaymentDeliveryError(code)) {
+        await db.message.update({
+          where: { id: m.id },
+          data: {
+            status: "FAILED",
+            provider: settings.provider,
+            errorCode: code,
+            error: explained,
+            failedAt: new Date(),
+            billable: false,
+            templateName: t.name,
+            senderId: settings.provider === "META" ? (number?.id ?? null) : null,
+          },
+        });
+        failed++;
+        paymentProblem = true;
+        paymentErrorCode = code;
+        paymentErrorText = rawError;
+        return false;
+      }
       const kind = metaError(code)?.kind;
       // Too fast, or Meta briefly down: leave it queued and try again shortly.
       if (kind === "rate" || kind === "temporary") {
         throttled = true;
+        await db.message.updateMany({ where: { id: m.id, status: "QUEUED" }, data: { error: null } }).catch(() => {});
         return false;
       }
-      // Token, permissions, billing or registration: every send would fail the same way, so keep the
+      // Token, permissions, or registration: every send would fail the same way, so keep the
       // message queued (noting why, for the Overview warning) and pause the run until it's fixed.
       if (kind && PAUSING_KINDS.includes(kind)) {
         setupProblem = true;
-        await db.message.update({ where: { id: m.id }, data: { errorCode: code, error: explainError(code, e instanceof Error ? e.message : String(e)) } });
+        await db.message.update({ where: { id: m.id }, data: { errorCode: code, error: explained } });
         return false;
       }
       // Restricted number: fail this one and stop the whole run.
       if (kind === "number-restricted") restricted = true;
-      const rawError = e instanceof Error ? e.message : String(e);
       await db.message.update({
         where: { id: m.id },
         data: {
           status: "FAILED",
           provider: settings.provider,
           errorCode: code,
-          error: explainError(code, rawError),
+          error: explained,
           failedAt: new Date(),
         },
       });
@@ -579,17 +750,36 @@ export async function processRun(runId: string, now: Date, deadline: number) {
     if (local) await sleep(LOCAL_GAP_MS[0] + Math.random() * (LOCAL_GAP_MS[1] - LOCAL_GAP_MS[0]));
   });
 
-  if (disconnected) await pause("WAITING_CONNECTION", 2);
+  if (paymentProblem) {
+    await pauseWabaRunsForMetaPayment({
+      clientId: campaign.clientId,
+      wabaId: wabaScope.wabaId,
+      triggerRunId: run.id,
+      errorCode: paymentErrorCode,
+      error: paymentErrorText,
+    });
+  } else if (disconnected) await pause("WAITING_CONNECTION", 2);
   else if (setupProblem) await pause("WAITING_CONNECTION", 30);
   else if (restricted) await pause("WAITING_QUALITY", 6 * 60);
   // Throttled: wait longer each time in a row (5, 10, 20… up to 120 minutes), never a tight retry loop.
   else if (throttled) await db.campaignRun.update({ where: { id: run.id }, data: { throttles: { increment: 1 }, nextBatchAt: new Date(Date.now() + throttleDelayMinutes(run.throttles + 1) * 60_000) } });
+  // Controlled canary completed: schedule a short settle window before continuing remaining messages.
+  else if (canaryReached && options?.canaryDelayNextBatchMs) {
+    await db.campaignRun.updateMany({
+      where: { id: run.id, status: "RUNNING", pauseReason: null },
+      data: { nextBatchAt: new Date(Date.now() + options.canaryDelayNextBatchMs) },
+    });
+  }
   // Finish the rest of this batch on the next scheduler call instead of waiting a full interval.
-  else if (outOfTime) await db.campaignRun.update({ where: { id: run.id }, data: { nextBatchAt: new Date() } });
+  else if (outOfTime) {
+    await db.campaignRun.updateMany({
+      where: { id: run.id, status: "RUNNING", pauseReason: null },
+      data: { nextBatchAt: new Date() },
+    });
+  }
   if (!throttled && sent > 0 && run.throttles > 0) await db.campaignRun.update({ where: { id: run.id }, data: { throttles: 0 } });
 
-  const left = await db.message.count({ where: { runId: run.id, status: "QUEUED" } });
-  if (!left) await db.campaignRun.update({ where: { id: run.id }, data: { status: "COMPLETED", completedAt: new Date() } });
+  await completeCampaignRunSafely(run.id, campaign.clientId, wabaScope.wabaId);
   return { sent, failed };
 }
 
@@ -598,6 +788,7 @@ async function processDueRuns(now: Date, deadline: number, paused: ReadonlySet<s
   const runs = await db.campaignRun.findMany({
     where: {
       status: { in: ["RUNNING", "WAITING_TEMPLATE", "WAITING_CONNECTION", "WAITING_LIMIT", "WAITING_QUALITY", "WAITING_QUIET", "WAITING_FUNDS"] },
+      OR: [{ pauseReason: null }, { pauseReason: { not: META_PAYMENT_PAUSE_REASON } }],
       nextBatchAt: { lte: now },
       campaign: { clientId: { notIn: [...paused], ...(only && { in: [...only] }) } },
     },

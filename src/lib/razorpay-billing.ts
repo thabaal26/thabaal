@@ -936,8 +936,8 @@ async function applyOrderPayment(orderId: string, paymentId: string): Promise<Re
       },
     });
     await tx.razorpayRecord.update({ where: { id: rec.id }, data: { refId: entry.id } });
-    // Campaigns that stopped for want of money try again straight away.
-    await tx.campaignRun.updateMany({ where: { status: "WAITING_FUNDS", campaign: { clientId: rec.clientId! } }, data: { nextBatchAt: new Date() } });
+    // Campaigns that stopped for want of Thabaal wallet funds try again straight away (never wake Meta billing pauses).
+    await tx.campaignRun.updateMany({ where: { status: "WAITING_FUNDS", pauseReason: null, campaign: { clientId: rec.clientId! } }, data: { nextBatchAt: new Date() } });
     return { ok: true, message: `${rupees(p.amount)} added to the wallet.`, isNew: true };
   });
   if (txRes.isNew) {

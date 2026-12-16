@@ -7,6 +7,7 @@ import { db } from "@/lib/db";
 import { daysAgo, fmtNumber } from "@/lib/format";
 import { getMetaAccountAlerts } from "@/lib/meta-balance";
 import { formatPhone } from "@/lib/phone";
+import { getActiveMetaPaymentPauses, type ActiveMetaPaymentPause } from "@/lib/meta-payment";
 import { getScope, owned, ownedMessages, readSessionUserId, SESSION_COOKIE } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
@@ -34,7 +35,7 @@ export async function GET(req: Request) {
 
   // Everything in one round: the business's switched-off sections are read alongside, and what belongs to an
   // off section is dropped below (the bell asks every 12 seconds, so each round saved counts).
-  const [client, repliesAll, ordersAll, callsAll, failures, recentSuccesses, numbers, flaggedTemplates, claimsAll] = await Promise.all([
+  const [client, repliesAll, ordersAll, callsAll, failures, recentSuccesses, numbers, flaggedTemplates, claimsAll, metaPaymentPauses] = await Promise.all([
     scope.clientId ? db.client.findUnique({ where: { id: scope.clientId }, select: { disabledSections: true } }) : null,
     db.reply.findMany({
       where: { ...myMessages },
@@ -90,6 +91,7 @@ export async function GET(req: Request) {
         take: 10,
       })
       .catch(() => []),
+    scope.clientId ? getActiveMetaPaymentPauses(scope.clientId).catch(() => [] as ActiveMetaPaymentPause[]) : Promise.resolve([] as ActiveMetaPaymentPause[]),
   ]);
   const disabledSections = client?.disabledSections ?? [];
   const ordersOn = isSectionEnabled(disabledSections, "orders");
@@ -135,6 +137,19 @@ export async function GET(req: Request) {
       timestamp: o.createdAt.toISOString(),
       href: `/dashboard/orders?q=${orderRef(o)}`,
       unread: isNew || isPaid || o.status === "CONFIRMED",
+    });
+  }
+
+  for (const p of metaPaymentPauses) {
+    items.push({
+      id: `meta-pay-${p.runId}-${p.pausedAt}`,
+      type: "alert",
+      title: `Campaign paused (${p.campaignName}): Meta WhatsApp billing issue`,
+      description: `${p.pausedError} Resolve in Meta Billing Hub, then click Resume on Campaigns.`,
+      timestamp: p.pausedAt,
+      href: `/dashboard/campaigns/${p.campaignId}`,
+      unread: true,
+      urgent: true,
     });
   }
 
@@ -266,7 +281,7 @@ export async function GET(req: Request) {
 
   // The bell asks every 12 seconds; when nothing changed since its last copy (?v=), it gets a few bytes instead of
   // the whole list again, and the page doesn't re-render.
-  const body = { unreadCount, notifications: items.slice(0, 30) };
+  const body = { unreadCount, notifications: items.slice(0, 30), metaPaymentPauses };
   const v = createHash("sha1").update(JSON.stringify(body)).digest("base64url").slice(0, 16);
   if (new URL(req.url).searchParams.get("v") === v) return NextResponse.json({ v, same: true });
   return NextResponse.json({ v, ...body });

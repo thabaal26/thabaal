@@ -490,11 +490,18 @@ model CampaignRun {
   completedAt  DateTime?
   /// Batches in a row that Meta throttled (130429/80007/4) or was briefly down: the next try waits longer each time
   /// (lib/meta-errors.ts throttleDelayMinutes); a batch that sends resets it.
-  throttles    Int       @default(0)
-  messages     Message[]
+  throttles       Int       @default(0)
+  /// Why the run was paused outside normal cooldowns (e.g. "META_PAYMENT"). Null for normal / wallet pauses.
+  pauseReason     String?
+  pausedErrorCode Int?
+  pausedError     String?
+  pausedAt        DateTime?
+  pausedWabaId    String?
+  messages        Message[]
 
   @@unique([campaignId, scheduledFor])
   @@index([status, nextBatchAt])
+  @@index([status, pauseReason])
 }
 
 enum MessageStatus {
@@ -504,6 +511,16 @@ enum MessageStatus {
   READ
   FAILED
   SKIPPED
+}
+
+enum MessageAttemptStatus {
+  PREPARED
+  SUBMITTING
+  ACCEPTED
+  DELIVERED
+  READ
+  FAILED
+  UNKNOWN
 }
 
 model Message {
@@ -535,6 +552,7 @@ model Message {
   billable        Boolean?
 
   sentTemplateSnapshot SentTemplateSnapshot?
+  deliveryAttempts     MessageDeliveryAttempt[]
 
   @@index([runId, status])
   @@index([createdAt])
@@ -542,6 +560,30 @@ model Message {
   @@index([customerId, createdAt])
   @@index([senderId])
   @@index([senderId, sentAt])
+}
+
+model MessageDeliveryAttempt {
+  id                String               @id @default(cuid())
+  clientId          String
+  messageId         String
+  message           Message              @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  attemptNumber     Int
+  idempotencyKey    String               @unique
+  provider          Provider             @default(META)
+  providerMessageId String?              @unique
+  requestSha256     String?
+  status            MessageAttemptStatus @default(PREPARED)
+  errorCode         Int?
+  error             String?
+  fbtraceId         String?
+  submittedAt       DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  @@unique([messageId, attemptNumber])
+  @@index([clientId, messageId, status])
+  @@index([providerMessageId])
 }
 
 /// Cryptographically verified, immutable snapshot of an outbound Meta template message at send time.

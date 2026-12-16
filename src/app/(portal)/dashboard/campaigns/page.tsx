@@ -12,6 +12,8 @@ import { Automations } from "./automations";
 import { CampaignsDashboard, type CampaignItem } from "./campaigns-dashboard";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { limitSummary } from "@/lib/limit-summary";
+import { getMetaAccountInfo } from "@/lib/meta-balance";
+import { countPaymentRecoverableMessages, META_PAYMENT_PAUSE_REASON } from "@/lib/meta-payment";
 import { MetaLimitCard } from "./meta-limit-card";
 
 export const metadata: Metadata = { title: "Campaigns" };
@@ -91,6 +93,7 @@ export default async function CampaignsPage() {
 
   const stateOf = (c: (typeof campaigns)[number]): State => {
     const last = c.runs[0];
+    if (last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON) return "paused";
     if (last && LIVE_RUN.includes(last.status)) return "running";
     if (c.active && (c.nextRunAt || c.scheduleType === "WEEKLY")) return "scheduled";
     if (!c.active && c._count.runs === 0) return "drafts";
@@ -99,6 +102,10 @@ export default async function CampaignsPage() {
   };
 
   const when = (c: (typeof campaigns)[number], s: State) => {
+    const last = c.runs[0];
+    if (last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON) {
+      return "Paused · Meta WhatsApp billing or eligibility issue";
+    }
     if (s === "running") return `Sending now${WAITING[c.runs[0]?.status] ? ` · ${WAITING[c.runs[0].status]}` : ""}`;
     const next = c.active ? (c.nextRunAt && c.nextRunAt > now ? c.nextRunAt : computeNextRun(c, now)) : null;
     if (next) {
@@ -113,6 +120,12 @@ export default async function CampaignsPage() {
   };
 
   const rows = campaigns.map((c) => ({ c, s: stateOf(c), r: byId.get(c.id) }));
+  const latestRunIds = campaigns.map((c) => c.runs[0]?.id).filter(Boolean) as string[];
+  const [recoverableMap, metaAcc] = await Promise.all([
+    countPaymentRecoverableMessages(latestRunIds),
+    scope.clientId ? getMetaAccountInfo(null, scope.clientId).catch(() => null) : Promise.resolve(null),
+  ]);
+  const fallbackBillingUrl = metaAcc?.billingUrl || "https://business.facebook.com/latest/billing_hub/accounts/";
 
   const liveItems: CampaignItem[] = await Promise.all(
     rows.map(async ({ c, s, r }) => {
@@ -167,6 +180,8 @@ export default async function CampaignsPage() {
       }
 
       const activeRun = s === "running" ? last : null;
+      const isMetaPayPaused = Boolean(last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON);
+      const recoverablePayCount = last ? (recoverableMap.get(last.id) ?? 0) : 0;
 
       return {
         id: c.id,
@@ -191,6 +206,10 @@ export default async function CampaignsPage() {
         buttons: templateButtons.length > 0 ? templateButtons : ["Order now"],
         isLive: true,
         targetAtStart: activeRun?.total ?? undefined,
+        pauseReason: isMetaPayPaused ? last?.pauseReason : null,
+        pausedError: isMetaPayPaused ? last?.pausedError : null,
+        paymentFailedCount: recoverablePayCount,
+        billingUrl: isMetaPayPaused || recoverablePayCount > 0 ? fallbackBillingUrl : null,
       };
     })
   );

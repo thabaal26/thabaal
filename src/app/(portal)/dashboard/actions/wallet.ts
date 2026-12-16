@@ -20,7 +20,7 @@ function refresh() {
 
 /** Campaigns that stopped for want of money try again straight away. */
 async function wakeWaitingRuns(clientId: string) {
-  await db.campaignRun.updateMany({ where: { status: "WAITING_FUNDS", campaign: { clientId } }, data: { nextBatchAt: new Date() } });
+  await db.campaignRun.updateMany({ where: { status: "WAITING_FUNDS", pauseReason: null, campaign: { clientId } }, data: { nextBatchAt: new Date() } });
 }
 
 /** A client says they paid by UPI: the recharge waits for Thabaal to check the money arrived. */
