@@ -18,25 +18,26 @@ function dismissStorageKey(pauses: ActiveMetaPaymentPause[]): string {
 }
 
 export function MetaPaymentWatcher({ initialPauses }: { initialPauses: ActiveMetaPaymentPause[] }) {
-  const [pauses, setPauses] = useState<ActiveMetaPaymentPause[]>(initialPauses);
+  const [syncedPauses, setSyncedPauses] = useState<ActiveMetaPaymentPause[] | null>(null);
   const [open, setOpen] = useState(false);
   const dialogRef = useRef<HTMLDialogElement>(null);
   const path = usePathname() ?? "";
   const { isTamil } = useLanguage();
 
   useEffect(() => {
-    setPauses(initialPauses);
+    setSyncedPauses(null);
   }, [initialPauses]);
 
   useEffect(() => {
     const onSync = (e: Event) => {
       const next = (e as CustomEvent<ActiveMetaPaymentPause[]>).detail;
-      if (Array.isArray(next)) setPauses(next);
+      if (Array.isArray(next)) setSyncedPauses(next);
     };
     window.addEventListener(META_PAYMENT_SYNC_EVENT, onSync);
     return () => window.removeEventListener(META_PAYMENT_SYNC_EVENT, onSync);
   }, []);
 
+  const pauses = syncedPauses ?? initialPauses;
   const primary = pauses[0] ?? null;
   const seenKey = useMemo(() => (pauses.length > 0 ? dismissStorageKey(pauses) : null), [pauses]);
   const totalFailed = useMemo(() => pauses.reduce((sum, p) => sum + p.failedCount, 0), [pauses]);
@@ -52,8 +53,8 @@ export function MetaPaymentWatcher({ initialPauses }: { initialPauses: ActiveMet
       return;
     }
     try {
+      // Only check dismissal flag here; persist it solely when the user explicitly dismisses or navigates away from the modal
       if (!sessionStorage.getItem(seenKey)) {
-        sessionStorage.setItem(seenKey, "1");
         setOpen(true);
       }
     } catch {
@@ -65,7 +66,11 @@ export function MetaPaymentWatcher({ initialPauses }: { initialPauses: ActiveMet
     const el = dialogRef.current;
     if (!el) return;
     if (open && primary) {
-      if (!el.open) el.showModal();
+      try {
+        if (!el.open) el.showModal();
+      } catch {
+        // Ignore dialog state race if already open
+      }
     } else if (el.open) {
       el.close();
     }

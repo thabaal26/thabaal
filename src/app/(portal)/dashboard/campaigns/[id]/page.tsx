@@ -143,8 +143,11 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
               </>
             ) : (
               <>
-                {c.active ? <Badge tone="green" dot>Active</Badge> : <Badge dot>Paused</Badge>}
+                {c.active ? <Badge tone="green" dot>{c.scheduleType === "WEEKLY" ? "Active · Weekly" : "Active"}</Badge> : <Badge dot>Paused</Badge>}
                 {c.active && c.nextRunAt ? `Next send ${fmtDate(c.nextRunAt, "EEEE d MMM, h:mm a")}` : "Paused: nothing scheduled"}
+                {last?.status === "COMPLETED"
+                  ? ` · Last run ${fmtDate(last.completedAt ?? last.scheduledFor, "d MMM, h:mm a")} completed (${fmtNumber(stat(last.id, "SENT", "DELIVERED", "READ"))} sent)`
+                  : ""}
               </>
             )}
           </span>

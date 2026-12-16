@@ -48,7 +48,7 @@ export default async function CampaignsPage() {
     db.campaign.findMany({
       where: owned(scope),
       include: {
-        client: { select: { name: true, quietFrom: true, quietTo: true, marketingGapHours: true } },
+        client: { select: { name: true, billingMode: true, quietFrom: true, quietTo: true, marketingGapHours: true } },
         template: { select: { id: true, name: true, status: true, category: true, body: true, buttons: true } },
         runs: { orderBy: { startedAt: "desc" }, take: 1 },
         _count: { select: { runs: true } },
@@ -182,6 +182,7 @@ export default async function CampaignsPage() {
       const activeRun = s === "running" ? last : null;
       const isMetaPayPaused = Boolean(last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON);
       const recoverablePayCount = last ? (recoverableMap.get(last.id) ?? 0) : 0;
+      const upcomingReach = Math.max(0, (targetCount || (last?.total ?? 0)) - skipped);
 
       return {
         id: c.id,
@@ -190,7 +191,7 @@ export default async function CampaignsPage() {
         tpl: templateLabel(c.template.name),
         s,
         aud: audienceLabel,
-        cnt: (targetCount || (last?.total ?? 0)) - skipped,
+        cnt: upcomingReach,
         skip: skipped,
         // Accepted by Meta; failures are counted apart.
         sent: r ? r.sent - r.failed : (last?.total ?? 0),
@@ -201,7 +202,7 @@ export default async function CampaignsPage() {
         sp: Math.round(spent),
         sale: Math.round(r?.revenue ?? 0),
         fail: r?.failed ?? 0,
-        est: Math.round((targetCount - skipped) * PER_MSG) || 1,
+        est: upcomingReach > 0 ? Math.max(1, Math.round(upcomingReach * PER_MSG)) : 0,
         body: c.template.body ?? "",
         buttons: templateButtons.length > 0 ? templateButtons : ["Order now"],
         isLive: true,
@@ -210,6 +211,11 @@ export default async function CampaignsPage() {
         pausedError: isMetaPayPaused ? last?.pausedError : null,
         paymentFailedCount: recoverablePayCount,
         billingUrl: isMetaPayPaused || recoverablePayCount > 0 ? fallbackBillingUrl : null,
+        billingMode: c.client.billingMode,
+        scheduleType: c.scheduleType,
+        runsCount: c._count.runs,
+        lastRunStatus: last?.status ?? null,
+        lastRunAt: last ? fmtDate(last.completedAt ?? last.startedAt, "d MMM") : null,
       };
     })
   );
