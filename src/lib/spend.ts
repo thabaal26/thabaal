@@ -4,6 +4,7 @@ import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { db } from "./db";
 import { APP_TZ } from "./format";
 import { filterSales, SALE_WHERE } from "@/lib/sale";
+import { withAnalyticsEligibleCustomer, withAnalyticsEligibleRelation } from "./chat-archive";
 import {
   fetchMetaCostSince,
   fetchMetaLivePricing,
@@ -87,7 +88,7 @@ function localSpendGroups(clientId: string, from: Date, to?: Date) {
   return db.message.groupBy({
     by: ["pricingCategory", "billable"],
     where: {
-      customer: { clientId },
+      customer: withAnalyticsEligibleCustomer({ clientId }),
       pricingCategory: { not: null },
       status: { notIn: ["QUEUED", "FAILED", "SKIPPED"] },
       createdAt: { gte: from, ...(to && { lt: to }) },
@@ -259,7 +260,7 @@ export const spendSummary = cache(async (clientId: string) => {
     localSpendGroups(clientId, lastMonth, thisMonth),
     db.message.groupBy({
       by: ["pricingCategory"],
-      where: { customer: { clientId }, billable: true, status: { notIn: ["QUEUED", "FAILED", "SKIPPED"] }, pricingCategory: { not: null } },
+      where: { customer: withAnalyticsEligibleCustomer({ clientId }), billable: true, status: { notIn: ["QUEUED", "FAILED", "SKIPPED"] }, pricingCategory: { not: null } },
       _count: true,
     }),
     db.topUp
@@ -272,7 +273,7 @@ export const spendSummary = cache(async (clientId: string) => {
     fetchMetaLivePricing(clientId, lastMonthSec, nowSec),
     db.message
       .findMany({
-        where: { customer: { clientId }, pricingCategory: { not: null }, status: { notIn: ["QUEUED", "FAILED", "SKIPPED"] }, createdAt: { gte: fourteenDaysAgo } },
+        where: { customer: withAnalyticsEligibleCustomer({ clientId }), pricingCategory: { not: null }, status: { notIn: ["QUEUED", "FAILED", "SKIPPED"] }, createdAt: { gte: fourteenDaysAgo } },
         select: { createdAt: true, pricingCategory: true, billable: true },
       })
       .catch(() => []),
@@ -280,6 +281,7 @@ export const spendSummary = cache(async (clientId: string) => {
       .findMany({
         where: {
           clientId,
+          ...withAnalyticsEligibleRelation(),
           createdAt: { gte: thisMonth },
           ...SALE_WHERE,
         },
@@ -290,7 +292,7 @@ export const spendSummary = cache(async (clientId: string) => {
     db.message
       .count({
         where: {
-          customer: { clientId },
+          customer: withAnalyticsEligibleCustomer({ clientId }),
           createdAt: { gte: thisMonth },
           status: { notIn: ["QUEUED", "FAILED", "SKIPPED"] },
           OR: [{ pricingCategory: "service" }, { templateId: null, templateName: { in: ["Typed reply", "Media reply", "AI auto-reply"] } }],

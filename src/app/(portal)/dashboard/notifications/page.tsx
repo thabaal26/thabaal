@@ -92,7 +92,7 @@ export default async function NotificationsPage({
 
   const [replies, orders, calls, failures] = await Promise.all([
     db.reply.findMany({
-      where: myMessages,
+      where: { customer: { ...mine, chatArchivedAt: null } },
       include: { customer: { select: { id: true, name: true, phone: true } } },
       orderBy: { receivedAt: "desc" },
       take: 40,
@@ -110,7 +110,7 @@ export default async function NotificationsPage({
       take: 20,
     }).catch(() => []),
     db.message.findMany({
-      where: { status: "FAILED", failedAt: { gte: oneDayAgo }, ...myMessages },
+      where: { status: "FAILED", failedAt: { gte: oneDayAgo }, customer: { ...mine, chatArchivedAt: null } },
       include: { customer: { select: { id: true, name: true } } },
       orderBy: { failedAt: "desc" },
       take: 10,

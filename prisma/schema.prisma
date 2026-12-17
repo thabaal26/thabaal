@@ -331,22 +331,30 @@ model Customer {
   /// One person with several WhatsApp numbers (lib/linked-numbers.ts): every number is its own row, and rows with
   /// the same personId are the same person. Campaigns reach each number; null = a single number.
   personId         String?
-  deletedAt        DateTime?
-  deletedBy        String?
-  deleteReason     String?
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
-  messages         Message[]
-  replies          Reply[]
-  orders           Order[]
-  calls            Call[]
-  loyaltyEntries   LoyaltyEntry[]
-  conversation     Conversation?
+  deletedAt                   DateTime?
+  deletedBy                   String?
+  deleteReason                String?
+  /// WhatsApp-style conversation archive state (distinct from Customer.deletedAt soft-deletion).
+  chatArchivedAt              DateTime?
+  chatArchivedBy              String?
+  chatArchiveLabel            String?
+  chatArchiveKeepArchived     Boolean        @default(true)
+  chatArchiveExcludeAnalytics Boolean        @default(true)
+  chatArchiveExcludeCampaigns Boolean        @default(true)
+  createdAt                   DateTime       @default(now())
+  updatedAt                   DateTime       @updatedAt
+  messages                    Message[]
+  replies                     Reply[]
+  orders                      Order[]
+  calls                       Call[]
+  loyaltyEntries              LoyaltyEntry[]
+  conversation                Conversation?
 
   @@unique([clientId, phone])
   @@index([phone])
   @@index([clientId, personId])
   @@index([clientId, deletedAt])
+  @@index([clientId, chatArchivedAt])
   @@index([clientId, region])
   @@index([clientId, optedOut, unreachable])
 }

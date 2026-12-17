@@ -8,6 +8,7 @@ import { CampaignConcurrencyError, CampaignMediaPreflightError, CampaignSenderQu
 import { APP_TZ } from "@/lib/format";
 import { retryHeldBack, SKIP_CODES, SKIP_DAYS } from "@/lib/held";
 import { assertFrozenCohortImmutable, audienceTagCustomerIds, campaignAudienceWhere } from "@/lib/audiences";
+import { withCampaignEligibleCustomer } from "@/lib/chat-archive";
 import { AUDIENCE_PREFIX, decodeTags, TAGS_PREFIX } from "@/lib/audience-tags";
 import { getSettings, templateSendable } from "@/lib/provider";
 import { unmappedVars, type VarMap } from "@/lib/template";
@@ -65,7 +66,7 @@ const MAX_HAND_PICKED = 500;
 async function ownCustomers(clientId: string, ids: unknown): Promise<string[]> {
   const list = Array.isArray(ids) ? [...new Set(ids.filter((x): x is string => typeof x === "string" && /^[a-z0-9]{10,40}$/i.test(x)))].slice(0, MAX_HAND_PICKED) : [];
   if (!list.length) return [];
-  return (await db.customer.findMany({ where: { clientId, deletedAt: null, id: { in: list } }, select: { id: true } })).map((c) => c.id);
+  return (await db.customer.findMany({ where: withCampaignEligibleCustomer({ clientId, deletedAt: null, id: { in: list } }), select: { id: true } })).map((c) => c.id);
 }
 
 function refresh(campaignId?: string) {
@@ -396,15 +397,23 @@ export async function sendCampaignTest(id: string): Promise<ActionResult> {
   if ("denied" in s) return { ok: false, message: s.denied };
   const c = await db.campaign.findUnique({ where: { id }, select: { clientId: true, templateId: true, senderId: true } });
   if (!c || !mine(s, c.clientId)) return { ok: false, message: "Campaign not found." };
-  const testers = await db.customer.findMany({ where: { clientId: c.clientId, tags: { has: TEST_TAG } }, select: { id: true, name: true }, take: 5 });
-  if (!testers.length) return { ok: false, message: `No customers are tagged "${TEST_TAG}". Add that tag to your own number on the Customers page.` };
+  const testers = await db.customer.findMany({
+    where: { clientId: c.clientId, tags: { has: TEST_TAG }, deletedAt: null, optedOut: false, unreachable: false },
+    select: { id: true, name: true },
+    take: 5,
+  });
+  if (!testers.length) return { ok: false, message: `No reachable customers are tagged "${TEST_TAG}". Add that tag to your own number on the Customers page.` };
 
   const liveCheck = await canSendLiveOutbound(c.clientId, "test send");
   if (!liveCheck.allowed) {
     return { ok: true, message: `[DEMO SIMULATION] Campaign test preview simulated for ${testers.map((t) => t.name).join(", ")}. In Demo Mode, messages are not sent to real phones.` };
   }
 
-  const results = await Promise.all(testers.map((t) => sendToCustomer(t.id, c.templateId, c.senderId, true)));
+  // Explicit TEST_PREVIEW purpose: allowed to message designated test contacts even if chat-archived,
+  // and must never trigger auto-unarchive when Keep Archived is OFF.
+  const results = await Promise.all(
+    testers.map((t) => sendToCustomer(t.id, c.templateId, c.senderId, true, undefined, undefined, { skipAutoUnarchive: true })),
+  );
   const failed = results.filter((r) => !r.ok);
   return failed.length
     ? { ok: false, message: `Test failed: ${failed[0].message}` }
@@ -581,7 +590,11 @@ export async function searchCampaignCustomers(campaignId: string | null, q: stri
   if (!clientId || text.length < 2) return [];
   const digits = text.replace(/\D/g, "");
   return db.customer.findMany({
-    where: { clientId, deletedAt: null, OR: [{ name: { contains: text, mode: "insensitive" } }, ...(digits.length >= 3 ? [{ phone: { contains: digits } }] : [])] },
+    where: withCampaignEligibleCustomer({
+      clientId,
+      deletedAt: null,
+      OR: [{ name: { contains: text, mode: "insensitive" } }, ...(digits.length >= 3 ? [{ phone: { contains: digits } }] : [])],
+    }),
     select: { id: true, name: true, phone: true, tags: true },
     orderBy: { name: "asc" },
     take: 8,
@@ -713,7 +726,7 @@ export async function resumeMetaPaymentCampaign(
           runId: { in: c.runs.map((r) => r.id) },
           status: "FAILED",
           errorCode: 131042,
-          customer: { clientId: c.clientId, optedOut: false, unreachable: false, deletedAt: null },
+          customer: withCampaignEligibleCustomer({ clientId: c.clientId, optedOut: false, unreachable: false, deletedAt: null }),
           deliveryAttempts: { none: { status: { in: ["SUBMITTING", "ACCEPTED", "DELIVERED", "READ"] } } },
         },
         select: { runId: true },

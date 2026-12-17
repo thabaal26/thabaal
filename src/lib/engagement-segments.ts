@@ -4,6 +4,7 @@ import { db } from "./db";
 import { SKIP_CODES, SKIP_DAYS } from "./held";
 import { INACTIVE_TAG } from "./schedule";
 import { cleanSegments, SEGMENTS, type Segment } from "./segment-labels";
+import { analyticsEligibleSql, withAnalyticsEligibleCustomer } from "./chat-archive";
 
 // Engagement segments: how each customer has responded to a business's campaigns, worked out live from that
 // business's own records every time they are read (messages and their Meta statuses, taps and replies, orders), over
@@ -94,7 +95,10 @@ export function segmentOf(
  * Every customer of one business (or only these) with their segment and figures. One query; everything is scoped to
  * clientId in SQL, so nothing of another business is ever read.
  */
-export async function engagementRows(clientId: string, opts: { customerIds?: string[]; now?: Date } = {}): Promise<EngagementRow[]> {
+export async function engagementRows(
+  clientId: string,
+  opts: { customerIds?: string[]; now?: Date; excludeAnalyticsArchived?: boolean } = {},
+): Promise<EngagementRow[]> {
   if (opts.customerIds && !opts.customerIds.length) return [];
   if (opts.customerIds && opts.customerIds.length > 2000) {
     const CHUNK = 2000;
@@ -109,11 +113,12 @@ export async function engagementRows(clientId: string, opts: { customerIds?: str
   const now = opts.now ?? new Date();
   const rules = await engagementRules(clientId);
   const pausedSince = new Date(now.getTime() - SKIP_DAYS * 86_400_000);
+  const analyticsFilter = opts.excludeAnalyticsArchived ? Prisma.sql`AND ${analyticsEligibleSql("c")}` : Prisma.empty;
   // People: linked numbers share COALESCE(personId, id). Figures are per person, then given to each number.
   const rows = await db.$queryRaw<Raw[]>`
     WITH p AS (
       SELECT c.id, COALESCE(c."personId", c.id) AS pk, c."optedOut", c.unreachable, (${INACTIVE_TAG} = ANY(c.tags)) AS moved
-      FROM "Customer" c WHERE c."clientId" = ${clientId}
+      FROM "Customer" c WHERE c."clientId" = ${clientId} ${analyticsFilter}
     ),
     taps AS (
       SELECT p.pk, max(r."receivedAt") AS at,
@@ -175,8 +180,9 @@ export async function engagementRows(clientId: string, opts: { customerIds?: str
 }
 
 /** Has this business sent a campaign that Meta accepted? Before that there is no history to group customers by. */
-export async function hasCampaignHistory(clientId: string) {
-  const m = await db.message.findFirst({ where: { runId: { not: null }, status: { in: ["SENT", "DELIVERED", "READ"] }, customer: { clientId } }, select: { id: true } });
+export async function hasCampaignHistory(clientId: string, opts: { excludeAnalyticsArchived?: boolean } = {}) {
+  const custWhere = opts.excludeAnalyticsArchived ? withAnalyticsEligibleCustomer({ clientId }) : { clientId };
+  const m = await db.message.findFirst({ where: { runId: { not: null }, status: { in: ["SENT", "DELIVERED", "READ"] }, customer: custWhere }, select: { id: true } });
   return Boolean(m);
 }
 
@@ -209,22 +215,22 @@ export async function segmentSummary(
   }
   const targetIds = options.customerIds;
   const [rows, history, rules, bad] = await Promise.all([
-    engagementRows(clientId, { customerIds: targetIds, now }),
-    hasCampaignHistory(clientId),
+    engagementRows(clientId, { customerIds: targetIds, now, excludeAnalyticsArchived: true }),
+    hasCampaignHistory(clientId, { excludeAnalyticsArchived: true }),
     engagementRules(clientId),
     targetIds && targetIds.length > 2000
       ? (async () => {
           let count = 0;
           for (let i = 0; i < targetIds.length; i += 2000) {
             const slice = targetIds.slice(i, i + 2000);
-            const r = await db.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM "Customer" WHERE "clientId" = ${clientId} AND id IN (${Prisma.join(slice)}) AND length(regexp_replace(phone, '\\D', '', 'g')) < 10`;
+            const r = await db.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM "Customer" c WHERE c."clientId" = ${clientId} AND ${analyticsEligibleSql("c")} AND c.id IN (${Prisma.join(slice)}) AND length(regexp_replace(c.phone, '\\D', '', 'g')) < 10`;
             count += r[0]?.n ?? 0;
           }
           return [{ n: count }];
         })()
       : targetIds
-        ? db.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM "Customer" WHERE "clientId" = ${clientId} AND id IN (${Prisma.join(targetIds)}) AND length(regexp_replace(phone, '\\D', '', 'g')) < 10`
-        : db.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM "Customer" WHERE "clientId" = ${clientId} AND length(regexp_replace(phone, '\\D', '', 'g')) < 10`,
+        ? db.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM "Customer" c WHERE c."clientId" = ${clientId} AND ${analyticsEligibleSql("c")} AND c.id IN (${Prisma.join(targetIds)}) AND length(regexp_replace(c.phone, '\\D', '', 'g')) < 10`
+        : db.$queryRaw<{ n: number }[]>`SELECT count(*)::int AS n FROM "Customer" c WHERE c."clientId" = ${clientId} AND ${analyticsEligibleSql("c")} AND length(regexp_replace(c.phone, '\\D', '', 'g')) < 10`,
   ]);
   const segments = Object.fromEntries(SEGMENTS.map((s) => [s, { eligible: 0, excluded: 0, moved: 0 }])) as SegmentSummary["segments"];
   for (const r of rows) {
@@ -272,7 +278,7 @@ export async function campaignInteractions(clientId: string, runIds: string[]): 
   const rows = await db.$queryRaw<{ buttons: number; replies: number; orders: number; interacted: number }[]>`
     WITH sent AS (
       SELECT m."customerId", m."waMessageId", m."sentAt" FROM "Message" m JOIN "Customer" c ON c.id = m."customerId"
-      WHERE c."clientId" = ${clientId} AND m."runId" IN (${Prisma.join(runIds)}) AND m.status IN ('SENT', 'DELIVERED', 'READ') AND m."sentAt" IS NOT NULL
+      WHERE c."clientId" = ${clientId} AND ${analyticsEligibleSql("c")} AND m."runId" IN (${Prisma.join(runIds)}) AND m.status IN ('SENT', 'DELIVERED', 'READ') AND m."sentAt" IS NOT NULL
     ),
     taps AS (
       SELECT DISTINCT r.id, r."customerId", r.kind FROM "Reply" r JOIN sent s ON s."customerId" = r."customerId"

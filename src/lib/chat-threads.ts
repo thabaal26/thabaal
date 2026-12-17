@@ -3,9 +3,17 @@ import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ENGAGEMENT_GROUPS, engagementRows, groupKey, hasCampaignHistory, SEGMENT_LABEL, type Segment } from "@/lib/engagement-segments";
 import { templateLabel } from "@/lib/plain-error";
+import {
+  buildChatArchiveState,
+  DEFAULT_CHAT_ARCHIVE_LABEL,
+  normalizeChatArchiveLabel,
+  type ChatArchiveState,
+} from "@/lib/chat-archive";
 
 export const CHAT_THREADS_DEFAULT_LIMIT = 75;
 export const CHAT_THREADS_MAX_LIMIT = 100;
+
+export type ChatThreadView = "active" | "archived";
 
 export type ChatThreadCursor = {
   lastActivityAt: string;
@@ -14,6 +22,8 @@ export type ChatThreadCursor = {
 
 export type ChatThreadQuery = {
   clientId: string | null;
+  view?: ChatThreadView;
+  archiveLabel?: string;
   group?: string;
   q?: string;
   cursor?: ChatThreadCursor | null;
@@ -54,6 +64,7 @@ export type ChatThreadItem = {
     phone: string;
     purchases: string | null;
     deletedAt: Date | null;
+    chatArchive: ChatArchiveState | null;
     client: { name: string };
     orders: ChatThreadOrderPreview[];
   };
@@ -67,18 +78,28 @@ export type ChatThreadGroupCount = {
   count: number;
 };
 
+export type ChatArchiveLabelCount = {
+  label: string;
+  count: number;
+};
+
 export type ChatThreadPage = {
   items: ChatThreadItem[];
   nextCursor: ChatThreadCursor | null;
   totalAll: number;
   totalFiltered: number;
   openCount: number;
+  archivedCount: number;
+  archivedOpenCount: number;
+  archivedLabels: ChatArchiveLabelCount[];
   groups: ChatThreadGroupCount[] | null;
 };
 
 type SummaryRow = {
   customer_id: string;
   open_count: number;
+  is_archived: boolean;
+  archive_label: string | null;
 };
 
 type RawThreadRow = {
@@ -88,6 +109,12 @@ type RawThreadRow = {
   customer_phone: string;
   customer_purchases: string | null;
   customer_deleted_at: Date | null;
+  customer_chat_archived_at: Date | null;
+  customer_chat_archived_by: string | null;
+  customer_chat_archive_label: string | null;
+  customer_chat_archive_keep_archived: boolean;
+  customer_chat_archive_exclude_analytics: boolean;
+  customer_chat_archive_exclude_campaigns: boolean;
   client_name: string;
   last_activity_at: Date;
   last_activity_iso: string;
@@ -128,13 +155,24 @@ export function parseChatThreadCursor(
   return { lastActivityAt: trimmedAt, customerId: trimmedId };
 }
 
-function threadQualifyingCte(clientId: string | null): Prisma.Sql {
-  const clientFilter = clientId ? Prisma.sql`WHERE c."clientId" = ${clientId}` : Prisma.empty;
+function threadQualifyingCte(
+  clientId: string | null,
+  scopeMode: ChatThreadView | "all" = "active",
+): Prisma.Sql {
+  const clientCondition = clientId ? Prisma.sql`AND c."clientId" = ${clientId}` : Prisma.empty;
+  const archiveCondition =
+    scopeMode === "active"
+      ? Prisma.sql`AND c."chatArchivedAt" IS NULL`
+      : scopeMode === "archived"
+        ? Prisma.sql`AND c."chatArchivedAt" IS NOT NULL`
+        : Prisma.empty;
   return Prisma.sql`
     WITH scoped_customers AS (
       SELECT c.id, c."clientId"
       FROM "Customer" c
-      ${clientFilter}
+      WHERE 1 = 1
+      ${clientCondition}
+      ${archiveCondition}
     ),
     inbound_agg AS (
       SELECT
@@ -194,6 +232,12 @@ function threadQualifyingCte(clientId: string | null): Prisma.Sql {
         c.phone AS customer_phone,
         c.purchases AS customer_purchases,
         c."deletedAt" AS customer_deleted_at,
+        c."chatArchivedAt" AS customer_chat_archived_at,
+        c."chatArchivedBy" AS customer_chat_archived_by,
+        c."chatArchiveLabel" AS customer_chat_archive_label,
+        c."chatArchiveKeepArchived" AS customer_chat_archive_keep_archived,
+        c."chatArchiveExcludeAnalytics" AS customer_chat_archive_exclude_analytics,
+        c."chatArchiveExcludeCampaigns" AS customer_chat_archive_exclude_campaigns,
         cl.name AS client_name,
         GREATEST(
           COALESCE(ia.last_reply_at, '-infinity'::timestamptz),
@@ -263,6 +307,14 @@ function toChatThreadItem(row: RawThreadRow, ordersByCustomer: Map<string, ChatT
       phone: row.customer_phone,
       purchases: row.customer_purchases,
       deletedAt: row.customer_deleted_at ? new Date(row.customer_deleted_at) : null,
+      chatArchive: buildChatArchiveState({
+        chatArchivedAt: row.customer_chat_archived_at ? new Date(row.customer_chat_archived_at) : null,
+        chatArchivedBy: row.customer_chat_archived_by,
+        chatArchiveLabel: row.customer_chat_archive_label,
+        chatArchiveKeepArchived: row.customer_chat_archive_keep_archived,
+        chatArchiveExcludeAnalytics: row.customer_chat_archive_exclude_analytics,
+        chatArchiveExcludeCampaigns: row.customer_chat_archive_exclude_campaigns,
+      }),
       client: { name: row.client_name },
       orders: unpaid ? [unpaid] : [],
     },
@@ -326,47 +378,79 @@ async function fetchOrdersMap(clientId: string | null, customerIds: string[]): P
  */
 export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise<ChatThreadPage> {
   const limit = clampChatThreadsLimit(query.limit);
-  const normalizedGroup = groupKey(query.group ?? "");
+  const view: ChatThreadView = query.view === "archived" ? "archived" : "active";
+  const normalizedGroup = view === "active" ? groupKey(query.group ?? "") : "";
+  const archiveLabel = view === "archived" ? (query.archiveLabel ?? "").trim() : "";
   const search = (query.q ?? "").trim();
   const digits = /^[\d\s+()-]+$/.test(search) ? search.replace(/\D/g, "") : "";
-  const cte = threadQualifyingCte(query.clientId);
+  const summaryCte = threadQualifyingCte(query.clientId, "all");
+  const cte = threadQualifyingCte(query.clientId, view);
 
   const [historyRead, summaryRows] = await Promise.all([
-    query.clientId ? hasCampaignHistory(query.clientId).catch(() => false) : Promise.resolve(false),
+    view === "active" && query.clientId ? hasCampaignHistory(query.clientId).catch(() => false) : Promise.resolve(false),
     db.$queryRaw<SummaryRow[]>`
-      ${cte}
-      SELECT customer_id, open_count
+      ${summaryCte}
+      SELECT
+        customer_id,
+        open_count,
+        (customer_chat_archived_at IS NOT NULL) AS is_archived,
+        customer_chat_archive_label AS archive_label
       FROM qualifying
     `,
   ]);
 
-  const totalAll = summaryRows.length;
-  let openCount = 0;
-  const allQualifyingIds: string[] = [];
+  let totalActive = 0;
+  let openActive = 0;
+  let archivedCount = 0;
+  let archivedOpenCount = 0;
+  const activeQualifyingIds: string[] = [];
+  const labelCountsMap = new Map<string, { label: string; count: number }>();
+
   for (const row of summaryRows) {
-    allQualifyingIds.push(row.customer_id);
-    if (Number(row.open_count) > 0) openCount += 1;
+    const rowOpen = Number(row.open_count) > 0;
+    if (row.is_archived) {
+      archivedCount += 1;
+      if (rowOpen) archivedOpenCount += 1;
+      const normalized = normalizeChatArchiveLabel(row.archive_label);
+      const key = normalized.toLowerCase();
+      const existing = labelCountsMap.get(key);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        labelCountsMap.set(key, { label: normalized, count: 1 });
+      }
+    } else {
+      totalActive += 1;
+      activeQualifyingIds.push(row.customer_id);
+      if (rowOpen) openActive += 1;
+    }
   }
 
+  const archivedLabels: ChatArchiveLabelCount[] = [...labelCountsMap.values()].sort(
+    (a, b) => b.count - a.count || a.label.localeCompare(b.label),
+  );
+  const totalAll = view === "archived" ? archivedCount : totalActive;
+  const openCount = view === "archived" ? archivedOpenCount : openActive;
+
   const groupOf = new Map<string, Segment>();
-  if (query.clientId && historyRead && allQualifyingIds.length > 0) {
-    const rows = await engagementRows(query.clientId, { customerIds: allQualifyingIds });
+  if (view === "active" && query.clientId && historyRead && activeQualifyingIds.length > 0) {
+    const rows = await engagementRows(query.clientId, { customerIds: activeQualifyingIds });
     for (const row of rows) groupOf.set(row.id, row.segment);
   }
 
   const groups: ChatThreadGroupCount[] | null =
-    groupOf.size > 0
+    view === "active" && groupOf.size > 0
       ? ENGAGEMENT_GROUPS.map((key) => ({
           key,
           label: SEGMENT_LABEL[key].en,
           labelTa: SEGMENT_LABEL[key].ta,
-          count: allQualifyingIds.reduce((acc, id) => (groupOf.get(id) === key ? acc + 1 : acc), 0),
+          count: activeQualifyingIds.reduce((acc, id) => (groupOf.get(id) === key ? acc + 1 : acc), 0),
         }))
       : null;
 
   let segmentCustomerIds: string[] | null = null;
   if (normalizedGroup && groups) {
-    segmentCustomerIds = allQualifyingIds.filter((id) => groupOf.get(id) === normalizedGroup);
+    segmentCustomerIds = activeQualifyingIds.filter((id) => groupOf.get(id) === normalizedGroup);
     if (segmentCustomerIds.length === 0) {
       return {
         items: [],
@@ -374,6 +458,9 @@ export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise
         totalAll,
         totalFiltered: 0,
         openCount,
+        archivedCount,
+        archivedOpenCount,
+        archivedLabels,
         groups,
       };
     }
@@ -382,12 +469,17 @@ export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise
   const segmentClause =
     segmentCustomerIds !== null ? Prisma.sql`AND q.customer_id = ANY(${segmentCustomerIds}::text[])` : Prisma.empty;
 
+  const archiveLabelClause = archiveLabel
+    ? Prisma.sql`AND LOWER(COALESCE(NULLIF(BTRIM(q.customer_chat_archive_label), ''), ${DEFAULT_CHAT_ARCHIVE_LABEL})) = LOWER(${archiveLabel})`
+    : Prisma.empty;
+
   const searchClause = search
     ? Prisma.sql`AND (
         q.customer_name ILIKE ${`%${search}%`}
         OR COALESCE(q.reply_text, '') ILIKE ${`%${search}%`}
         OR COALESCE(q.template_name, '') ILIKE ${`%${search}%`}
         OR REPLACE(COALESCE(q.template_name, ''), '_', ' ') ILIKE ${`%${search}%`}
+        ${view === "archived" ? Prisma.sql`OR COALESCE(q.customer_chat_archive_label, '') ILIKE ${`%${search}%`}` : Prisma.empty}
         ${digits.length >= 2 ? Prisma.sql`OR q.customer_phone LIKE ${`%${digits}%`}` : Prisma.empty}
       )`
     : Prisma.empty;
@@ -411,6 +503,7 @@ export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise
       FROM qualifying q
       WHERE 1 = 1
       ${segmentClause}
+      ${archiveLabelClause}
       ${searchClause}
     ),
     counted AS (
@@ -434,6 +527,7 @@ export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise
         FROM qualifying q
         WHERE 1 = 1
         ${segmentClause}
+        ${archiveLabelClause}
         ${searchClause}
       )
       SELECT COUNT(*)::int AS cnt FROM filtered
@@ -456,6 +550,9 @@ export async function listQualifyingChatThreads(query: ChatThreadQuery): Promise
     totalAll,
     totalFiltered,
     openCount,
+    archivedCount,
+    archivedOpenCount,
+    archivedLabels,
     groups,
   };
 }
@@ -489,7 +586,7 @@ export async function getChatThreadByPick(clientId: string | null, pick: string)
     customerId = resolved;
   }
 
-  const cte = threadQualifyingCte(clientId);
+  const cte = threadQualifyingCte(clientId, "all");
   const rows = await db.$queryRaw<RawThreadRow[]>`
     ${cte}
     SELECT

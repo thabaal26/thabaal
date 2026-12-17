@@ -4,6 +4,7 @@ import { parseAddressText } from "./address";
 import { formAddressText, formValuesFrom } from "./address-form";
 import { cleanPersonName, fillCustomerName, isPlaceholderName } from "./customer-name";
 import { db } from "./db";
+import { maybeAutoUnarchiveOnActivity } from "./chat-archive";
 import { forget, memo, replyContextKey } from "./request-memo";
 import { INACTIVE_TAG } from "./schedule";
 
@@ -90,6 +91,7 @@ export async function recordReply(r: IncomingReply) {
   }
 
   const id = customer.id;
+  let insertedReply = true;
   // Three independent writes, together (one round instead of three):
   await Promise.all([
     // known only by their number so far: their WhatsApp name fills it in (a real name is never replaced);
@@ -114,7 +116,11 @@ export async function recordReply(r: IncomingReply) {
         },
       })
       .catch((e) => {
-        if (!(e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002")) throw e;
+        if (e instanceof Prisma.PrismaClientKnownRequestError && e.code === "P2002") {
+          insertedReply = false;
+          return;
+        }
+        throw e;
       }),
     // they wrote to us, so they are on WhatsApp and want to hear from us: out of Inactive, and "can't receive" no
     // longer holds (lib/engagement-segments.ts puts them in Engaged from this message on). Opt-outs stay as they are.
@@ -122,6 +128,10 @@ export async function recordReply(r: IncomingReply) {
       UPDATE "Customer" SET tags = array_remove(tags, ${INACTIVE_TAG}), unreachable = false, "updatedAt" = now()
       WHERE id = ${id} AND (${INACTIVE_TAG} = ANY(tags) OR unreachable = true)`.catch((e) => console.error("Could not bring the customer back", e)),
   ]);
+  // Only genuinely new inbound messages auto-restore an archived thread with Keep Archived turned OFF.
+  if (insertedReply) {
+    await maybeAutoUnarchiveOnActivity(id).catch((e) => console.error("Could not auto-unarchive customer chat", e));
+  }
   // Their 24-hour window starts again from this message.
   forget(replyContextKey(id));
 

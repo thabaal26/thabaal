@@ -132,7 +132,7 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
     brandedClient(),
     scope.clientId ? senderFor(scope.clientId) : null,
     scope.isAdmin ? db.client.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }) : [],
-    db.reply.groupBy({ by: ["customerId"], where: { handled: false, ...ownedMessages(scope) } }).then((g) => g.length),
+    db.reply.groupBy({ by: ["customerId"], where: { handled: false, customer: { ...owned(scope), chatArchivedAt: null } } }).then((g) => g.length),
     // New orders to confirm plus confirmed or paid ones to pack: the same work Home and Orders count.
     db.order.count({ where: { status: { in: ["NEW", "CONFIRMED", "PAID"] }, ...owned(scope) } }).catch(() => 0),
     // Payments that need someone: customers who say they paid (check the bank), and refunds still due.

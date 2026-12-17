@@ -9,6 +9,7 @@ import { CustomFieldInputs } from "@/components/custom-field-inputs";
 import { toastResult } from "@/components/toast";
 import { fmtDate, fmtNumber } from "@/lib/format";
 import { formatPhone } from "@/lib/phone";
+import type { ChatArchiveState } from "@/lib/chat-archive-shared";
 import type { CustomField } from "@/lib/custom-fields";
 import { Avatar } from "./chat-list";
 import { updateChatCustomerProfile } from "./actions/chat-customer-profile";
@@ -28,6 +29,7 @@ export type EditableCustomerProfile = {
   optedOut: boolean;
   unreachable: boolean;
   isArchived: boolean;
+  chatArchive?: ChatArchiveState | null;
   since: Date;
   updatedAt: string;
   orderCount: number;
@@ -196,12 +198,12 @@ export function ChatDetailsPanel({
   const handleArchiveToggle = async () => {
     const action = customer.isArchived ? "RESTORE" : "ARCHIVE";
     const ok = await confirmAction({
-      title: action === "ARCHIVE" ? "Archive customer?" : "Restore customer?",
+      title: action === "ARCHIVE" ? "Remove customer record?" : "Restore customer record?",
       message:
         action === "ARCHIVE"
-          ? "Moves this customer out of active lists while keeping all chat, order, and payment records."
-          : "Returns this customer to active customer lists.",
-      confirmLabel: action === "ARCHIVE" ? "Archive" : "Restore",
+          ? "Soft-deletes this customer record from active Customers lists while keeping historical chat, order, and payment records (outbound campaign & direct sends stop)."
+          : "Restores this customer record back to active Customers lists.",
+      confirmLabel: action === "ARCHIVE" ? "Remove record" : "Restore record",
       danger: action === "ARCHIVE",
     });
     if (!ok) return;
@@ -474,7 +476,7 @@ export function ChatDetailsPanel({
               {canManage && (
                 <button type="button" disabled={saving} onClick={handleArchiveToggle} className="btn sm w-full inline-flex items-center justify-center gap-1.5">
                   {customer.isArchived ? <RotateCcw className="size-3.5" /> : <Trash2 className="size-3.5" />}
-                  {customer.isArchived ? "Restore customer" : "Archive customer"}
+                  {customer.isArchived ? "Restore customer record" : "Remove customer record"}
                 </button>
               )}
             </div>

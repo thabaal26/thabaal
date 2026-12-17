@@ -7,6 +7,8 @@ import { getScope, owned, PLAN_LOCKED_MESSAGE } from "@/lib/session";
 import { storePublicImage } from "@/lib/uploaded-image";
 import { MAX_UPLOAD_BYTES, resolveVerifiedUploadType } from "@/lib/image-upload";
 import type { ActionResult } from "./templates";
+import { maybeAutoUnarchiveOnActivity } from "@/lib/chat-archive";
+import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import { trackPress } from "@/lib/usage";
 
 /** Staff send the free catalogue message to a customer who wrote in the last 24 hours. */
@@ -15,10 +17,17 @@ export async function sendCatalogue(customerId: string): Promise<ActionResult> {
   const scope = await getScope();
   if (scope.planLocked) return { ok: false, message: PLAN_LOCKED_MESSAGE };
   if (!scope.canOperate) return { ok: false, message: "Your login can view but not change anything." };
-  const c = await db.customer.findFirst({ where: { id: customerId, ...owned(scope) }, select: { id: true } });
+  const c = await db.customer.findFirst({ where: { id: customerId, ...owned(scope) }, select: { id: true, clientId: true } });
   if (!c) return { ok: false, message: "Customer not found." };
   const r = await sendCatalogueTo(c.id);
-  revalidatePath(`/dashboard/customers/${c.id}`);
+  if (r.ok) {
+    const unarchived = await maybeAutoUnarchiveOnActivity(c.id, { clientId: c.clientId });
+    if (unarchived) {
+      safeRevalidatePath("/dashboard/replies");
+      safeRevalidatePath("/dashboard", "layout");
+    }
+  }
+  safeRevalidatePath(`/dashboard/customers/${c.id}`);
   return r;
 }
 

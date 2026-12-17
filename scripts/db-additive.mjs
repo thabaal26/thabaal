@@ -41,6 +41,7 @@ const FILES = [
   "prisma/sql/2026-11-21-demo-conversion-attempt.sql",
   "prisma/sql/2026-11-24-meta-conversions.sql",
   "prisma/sql/2026-12-16-campaign-payment-pause.sql",
+  "prisma/sql/2026-12-16-chat-archive.sql",
 ];
 
 // The VPS applies the same files when a release arrives (deploy/vps/deploy-receive.sh).

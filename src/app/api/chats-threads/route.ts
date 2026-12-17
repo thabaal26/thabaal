@@ -22,6 +22,8 @@ export async function GET(req: Request) {
   }
 
   const { searchParams } = new URL(req.url);
+  const view = searchParams.get("view") === "archived" ? "archived" : "active";
+  const archiveLabel = searchParams.get("archiveLabel") ?? "";
   const group = searchParams.get("group") ?? "";
   const q = searchParams.get("q") ?? "";
   const rawLimit = searchParams.get("limit");
@@ -47,6 +49,8 @@ export async function GET(req: Request) {
 
   const page = await listQualifyingChatThreads({
     clientId: scope.clientId,
+    view,
+    archiveLabel,
     group,
     q,
     cursor,

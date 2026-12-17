@@ -28,6 +28,7 @@ import { campaignFormData } from "../form-data";
 import { templateLabel } from "@/lib/plain-error";
 import { STOP_CONFIRM } from "@/lib/held";
 import { ATTRIBUTION_DAYS, campaignInteractions, cleanSegments } from "@/lib/engagement-segments";
+import { analyticsEligibleSql } from "@/lib/chat-archive";
 import { planGate } from "@/app/dashboard/plan-lock";
 
 export const metadata: Metadata = { title: "Campaign" };
@@ -64,9 +65,10 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
       ? db.$queryRaw<{ runId: string; orders: bigint; revenue: number }[]>`
         SELECT m."runId", count(DISTINCT o.id) AS orders, coalesce(sum(o.total), 0)::float AS revenue
         FROM "Message" m
+        JOIN "Customer" c ON c.id = m."customerId"
         JOIN "Order" o ON o."customerId" = m."customerId" AND o.status <> 'CANCELLED'
           AND o."createdAt" > m."sentAt" AND o."createdAt" <= m."sentAt" + interval '7 days'
-        WHERE m."runId" IN (${Prisma.join(runIds)}) AND m."sentAt" IS NOT NULL
+        WHERE m."runId" IN (${Prisma.join(runIds)}) AND m."sentAt" IS NOT NULL AND ${analyticsEligibleSql("c")}
         GROUP BY 1`
       : [],
     // Taps and replies that answer these messages.

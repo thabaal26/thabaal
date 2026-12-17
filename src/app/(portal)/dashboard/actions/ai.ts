@@ -101,8 +101,9 @@ export async function askAiBusinessCopilotAction(question: string): Promise<{
   };
 }> {
   const scope = await getScope();
-  const cWhere = owned(scope);
-  const relWhere = scope.clientId ? { customer: { clientId: scope.clientId } } : {};
+  const { withAnalyticsEligibleCustomer } = await import("@/lib/chat-archive");
+  const cWhere = withAnalyticsEligibleCustomer(owned(scope));
+  const relWhere = { customer: cWhere };
   const openCutoff = new Date(Date.now() - WINDOW_MS);
 
   const [
@@ -115,7 +116,7 @@ export async function askAiBusinessCopilotAction(question: string): Promise<{
     spend,
   ] = await Promise.all([
     scope.clientId ? db.client.findUnique({ where: { id: scope.clientId }, select: { name: true } }) : Promise.resolve(null),
-    db.customer.count({ where: { ...cWhere, optedOut: false, unreachable: false } }),
+    db.customer.count({ where: { AND: [cWhere, { optedOut: false, unreachable: false }] } }),
     db.reply.count({ where: { ...relWhere, handled: false } }),
     db.reply.findMany({
       where: { ...relWhere, receivedAt: { gte: openCutoff } },

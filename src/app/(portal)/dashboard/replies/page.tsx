@@ -18,7 +18,8 @@ import { templateLabel } from "@/lib/plain-error";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { chatAutomation } from "@/lib/engine/conversation";
 import { groupKey } from "@/lib/engagement-segments";
-import { getChatThreadByPick, listQualifyingChatThreads } from "@/lib/chat-threads";
+import { buildChatArchiveState } from "@/lib/chat-archive";
+import { getChatThreadByPick, listQualifyingChatThreads, type ChatThreadView } from "@/lib/chat-threads";
 import { resolveHistoricalTemplate, type TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
 import {
   buildQuotedPreviewMap,
@@ -50,23 +51,45 @@ function isMissingSentTemplateSnapshotsTable(error: unknown): boolean {
 export default async function RepliesPage({ searchParams }: PageProps<"/dashboard/replies">) {
   const locked = await planGate();
   if (locked) return locked;
-  const { r: rawPicked, group: rawGroup = "", q: rawQ = "" } = await searchParams;
+  const {
+    r: rawPicked,
+    group: rawGroup = "",
+    q: rawQ = "",
+    view: rawView = "",
+    tag: rawTag = "",
+  } = await searchParams;
   const picked = typeof rawPicked === "string" ? rawPicked : Array.isArray(rawPicked) ? rawPicked[0] : undefined;
-  const group = groupKey(typeof rawGroup === "string" ? rawGroup : (rawGroup[0] ?? ""));
+  const explicitView = typeof rawView === "string" ? rawView : (rawView[0] ?? "");
+  const rawArchiveTag = typeof rawTag === "string" ? rawTag.trim() : (rawTag[0] ?? "").trim();
   const initialSearch = typeof rawQ === "string" ? rawQ.trim() : "";
   const scope = await getScope();
 
+  const deepLinked = picked ? await getChatThreadByPick(scope.clientId, picked) : null;
+  const view: ChatThreadView =
+    explicitView === "archived"
+      ? "archived"
+      : explicitView === "active"
+        ? "active"
+        : deepLinked?.customer.chatArchive
+          ? "archived"
+          : "active";
+  const group = view === "active" ? groupKey(typeof rawGroup === "string" ? rawGroup : (rawGroup[0] ?? "")) : "";
+  const archiveLabel = view === "archived" ? rawArchiveTag : "";
+
   const page = await listQualifyingChatThreads({
     clientId: scope.clientId,
+    view,
+    archiveLabel,
     group,
     q: initialSearch,
   });
 
   const replies = [...page.items];
   let selected = replies.find((x) => x.id === picked || x.customer.id === picked);
-  if (!selected && picked) {
-    const deepLinked = await getChatThreadByPick(scope.clientId, picked);
-    if (deepLinked) {
+  if (!selected && deepLinked) {
+    const matchesCurrentView =
+      view === "archived" ? Boolean(deepLinked.customer.chatArchive) : !deepLinked.customer.chatArchive;
+    if (matchesCurrentView) {
       selected = deepLinked;
       if (!replies.some((r) => r.customer.id === deepLinked.customer.id)) {
         replies.unshift(deepLinked);
@@ -174,6 +197,12 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           optedOut: true,
           unreachable: true,
           deletedAt: true,
+          chatArchivedAt: true,
+          chatArchivedBy: true,
+          chatArchiveLabel: true,
+          chatArchiveKeepArchived: true,
+          chatArchiveExcludeAnalytics: true,
+          chatArchiveExcludeCampaigns: true,
           client: { select: { name: true, homeCity: true, customFields: true, defaultImageUrl: true } },
           _count: { select: { orders: true } },
           orders: { orderBy: { createdAt: "desc" }, take: 5, select: { id: true, number: true, ref: true, total: true, currency: true, status: true, createdAt: true } },
@@ -245,6 +274,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         optedOut: info.optedOut,
         unreachable: info.unreachable,
         isArchived: info.deletedAt != null,
+        chatArchive: buildChatArchiveState(info),
         orderCount: info._count.orders,
         orders: info.orders,
         automation: { paused: automation.paused, until: automation.until, reason: automation.reason },
@@ -414,6 +444,11 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         totalFiltered={page.totalFiltered}
         nextCursor={page.nextCursor}
         initialSearch={initialSearch}
+        view={view}
+        archiveLabel={archiveLabel}
+        archivedCount={page.archivedCount}
+        archivedOpenCount={page.archivedOpenCount}
+        archivedLabels={page.archivedLabels}
         group={groups ? group : ""}
         groups={groups}
         openCount={openThreadsCount}

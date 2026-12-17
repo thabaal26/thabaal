@@ -38,7 +38,7 @@ export async function GET(req: Request) {
   const [client, repliesAll, ordersAll, callsAll, failures, recentSuccesses, numbers, flaggedTemplates, claimsAll, metaPaymentPauses] = await Promise.all([
     scope.clientId ? db.client.findUnique({ where: { id: scope.clientId }, select: { disabledSections: true } }) : null,
     db.reply.findMany({
-      where: { ...myMessages },
+      where: { customer: { ...mine, chatArchivedAt: null } },
       include: { customer: { select: { id: true, name: true, phone: true } } },
       orderBy: { receivedAt: "desc" },
       take: 15,
@@ -56,7 +56,7 @@ export async function GET(req: Request) {
       take: 10,
     }).catch(() => []),
     db.message.findMany({
-      where: { status: "FAILED", failedAt: { gte: oneDayAgo }, ...myMessages },
+      where: { status: "FAILED", failedAt: { gte: oneDayAgo }, customer: { ...mine, chatArchivedAt: null } },
       include: { customer: { select: { id: true, name: true } } },
       orderBy: { failedAt: "desc" },
       take: 5,

@@ -68,6 +68,11 @@ import { activeCount, keepFilters, narrowOrders, periodKeys, readFilters, resolv
 import { filterOptions, scopedCustomerIds } from "@/lib/filter-scope";
 import { catalogFor, catalogOrders, customerProducts } from "@/lib/product-scope";
 import { catalogMatcher } from "@/lib/catalog-match";
+import {
+  analyticsEligibleSql,
+  withAnalyticsEligibleCustomer,
+  withAnalyticsEligibleRelation,
+} from "@/lib/chat-archive";
 import { isOpenCart, isSale } from "@/lib/sale";
 import { isUnpaidOrder } from "@/lib/order-flow";
 import { saleSql } from "@/lib/sale-sql";
@@ -122,12 +127,16 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
   const hourly = period.bucket === "hour";
   const weekly = period.bucket === "week";
 
-  // Who and what the figures cover: customers picked directly, by group, area, product or campaign.
+  // Who and what the figures cover: customers picked directly, by group, area, product or campaign,
+  // excluding chats archived with analytics exclusion enabled.
   const ids = allowed;
   const mine = owned(scope);
-  const mineOrders = allowed ? { ...mine, customerId: { in: allowed } } : mine;
-  const mineCustomers = allowed ? { ...mine, id: { in: allowed } } : mine;
-  const myMessages = allowed ? { customer: { ...(cid ? { clientId: cid } : {}), id: { in: allowed } } } : ownedMessages(scope);
+  const mineOrders = withAnalyticsEligibleRelation(allowed ? { ...mine, customerId: { in: allowed } } : mine);
+  const mineCustomers = withAnalyticsEligibleCustomer(allowed ? { ...mine, id: { in: allowed } } : mine);
+  const myMessages = withAnalyticsEligibleRelation(
+    allowed ? { customer: { ...(cid ? { clientId: cid } : {}), id: { in: allowed } } } : ownedMessages(scope),
+  );
+  const analyticsCond = analyticsEligibleSql("c");
   const filtered = activeCount(filters) > 0;
   const inScope = (customerId: string) => !allowed || allowedSet.has(customerId);
   const allowedSet = new Set(allowed ?? []);
@@ -159,7 +168,7 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
     Promise.all([
     clientRead,
     cid
-      ? db.customer.findMany({ where: { clientId: cid, optedOut: false, ...(ids && { id: { in: ids } }) }, select: { id: true } })
+      ? db.customer.findMany({ where: withAnalyticsEligibleCustomer({ clientId: cid, optedOut: false, ...(ids && { id: { in: ids } }) }), select: { id: true } })
       : [],
     cid
       ? db.$queryRaw<{ cid: string; sent: bigint; delivered: bigint; read: bigint; failed: bigint }[]>`
@@ -169,17 +178,17 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
             count(*) FILTER (WHERE m.status = 'READ') AS read,
             count(*) FILTER (WHERE m.status = 'FAILED') AS failed
           FROM "Message" m JOIN "Customer" c ON c.id = m."customerId"
-          WHERE c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[]))
+          WHERE c."clientId" = ${cid} AND ${analyticsCond} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[]))
             AND m."createdAt" >= ${monthAgo} AND m.status NOT IN ('QUEUED', 'SKIPPED')
           GROUP BY 1`
       : [],
     cid
       ? db.$queryRaw<{ cid: string }[]>`
           SELECT DISTINCT r."customerId" AS cid FROM "Reply" r JOIN "Customer" c ON c.id = r."customerId"
-          WHERE c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])) AND r."receivedAt" >= ${monthAgo}`
+          WHERE c."clientId" = ${cid} AND ${analyticsCond} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])) AND r."receivedAt" >= ${monthAgo}`
       : [],
     cid ? numberHealth(cid) : [],
-    cid ? db.customer.groupBy({ by: ["region", "location"], where: { clientId: cid, optedOut: false, ...(allowed && { id: { in: allowed } }) }, _count: true }) : [],
+    cid ? db.customer.groupBy({ by: ["region", "location"], where: withAnalyticsEligibleCustomer({ clientId: cid, optedOut: false, ...(allowed && { id: { in: allowed } }) }), _count: true }) : [],
     ]),
     Promise.all([
       customerCounts.then((g) => g.find((x) => !x.optedOut)?._count ?? 0),
@@ -188,7 +197,7 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
       db.$queryRaw<{ k: string; status: string; n: bigint }[]>`
         SELECT to_char((m."createdAt" AT TIME ZONE 'UTC') AT TIME ZONE ${APP_TZ}, ${bucketSql}) AS k, m.status::text AS status, count(*) AS n
         FROM "Message" m JOIN "Customer" c ON c.id = m."customerId"
-        WHERE m."createdAt" >= ${start} AND m."createdAt" < ${end} AND m.status NOT IN ('QUEUED', 'SKIPPED') AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
+        WHERE m."createdAt" >= ${start} AND m."createdAt" < ${end} AND m.status NOT IN ('QUEUED', 'SKIPPED') AND ${analyticsCond} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
         GROUP BY 1, 2`,
       db.campaignRun.findMany({
         where: {
@@ -230,7 +239,7 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
       db.$queryRaw<{ k: string; n: bigint }[]>`
         SELECT to_char((r."receivedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${APP_TZ}, ${bucketSql}) AS k, count(*) AS n
         FROM "Reply" r JOIN "Customer" c ON c.id = r."customerId"
-        WHERE r."receivedAt" >= ${start} AND r."receivedAt" < ${end} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
+        WHERE r."receivedAt" >= ${start} AND r."receivedAt" < ${end} AND ${analyticsCond} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
         GROUP BY 1`,
       db.reply.groupBy({ by: ["customerId"], where: { ...myMessages, receivedAt: { gte: start, lt: end } }, _count: true }),
       db.reply.count({ where: { ...myMessages, receivedAt: { gte: prevStart, lt: prevEnd } } }),
@@ -249,7 +258,7 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
           SELECT m."customerId" AS cid, min(m."createdAt") AS first_at,
             bool_or(m.status IN ('DELIVERED', 'READ')) AS delivered, bool_or(m.status = 'READ') AS read
           FROM "Message" m JOIN "Customer" c ON c.id = m."customerId"
-          WHERE m."createdAt" >= ${start} AND m."createdAt" < ${end} AND m.status NOT IN ('QUEUED', 'SKIPPED') AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
+          WHERE m."createdAt" >= ${start} AND m."createdAt" < ${end} AND m.status NOT IN ('QUEUED', 'SKIPPED') AND ${analyticsCond} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
           GROUP BY 1
         ), carts AS (
           SELECT DISTINCT o.id, o.total, o.status, o."paidAt", o."paymentMethod", o."internalNote", o."customerId" FROM "Order" o JOIN sent s ON s.cid = o."customerId"
@@ -275,17 +284,17 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
         SELECT extract(dow FROM (r."receivedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${APP_TZ})::int AS d,
           (extract(hour FROM (r."receivedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${APP_TZ})::int / 3) AS b, count(*) AS n
         FROM "Reply" r JOIN "Customer" c ON c.id = r."customerId"
-        WHERE r."receivedAt" >= ${daysAgo(90)} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
+        WHERE r."receivedAt" >= ${daysAgo(90)} AND ${analyticsCond} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
         GROUP BY 1, 2`,
       db.$queryRaw<{ k: string; n: bigint }[]>`
         SELECT to_char((m."createdAt" AT TIME ZONE 'UTC') AT TIME ZONE ${APP_TZ}, 'HH24') AS k, count(*) AS n
         FROM "Message" m JOIN "Customer" c ON c.id = m."customerId"
-        WHERE m."createdAt" >= ${todayStart} AND m.status NOT IN ('QUEUED', 'SKIPPED') AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
+        WHERE m."createdAt" >= ${todayStart} AND m.status NOT IN ('QUEUED', 'SKIPPED') AND ${analyticsCond} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
         GROUP BY 1`,
       db.$queryRaw<{ k: string; n: bigint }[]>`
         SELECT to_char((r."receivedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${APP_TZ}, 'HH24') AS k, count(*) AS n
         FROM "Reply" r JOIN "Customer" c ON c.id = r."customerId"
-        WHERE r."receivedAt" >= ${todayStart} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
+        WHERE r."receivedAt" >= ${todayStart} AND ${analyticsCond} AND (${cid}::text IS NULL OR c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])))
         GROUP BY 1`,
     ]),
     // Extra business-scenario queries: catalogue/price-list sends, period replies with customer info, unhandled chats, full product catalog, all-time product buyers, and customer lifecycle cohorts.
@@ -348,7 +357,7 @@ export async function OverviewScreen({ sp, mode }: { sp: Record<string, string |
               (SELECT max(r."receivedAt") FROM "Reply" r WHERE r."customerId" = c.id) AS last_reply_at
             FROM "Customer" c
             LEFT JOIN "Order" o ON o."customerId" = c.id
-            WHERE c."clientId" = ${cid} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])) AND c."optedOut" = false
+            WHERE c."clientId" = ${cid} AND ${analyticsCond} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])) AND c."optedOut" = false
             GROUP BY c.id`
           .catch(() => [])
       : Promise.resolve([]),

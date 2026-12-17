@@ -18,6 +18,7 @@ import {
 import { buildPreparedTemplateSnapshot } from "./whatsapp/template-dispatch";
 import { sha256Json } from "./whatsapp/template-snapshot";
 import { renderFor, type VarMap } from "./template";
+import { withCampaignEligibleCustomer } from "./chat-archive";
 
 export * from "./meta-payment-shared";
 
@@ -428,7 +429,7 @@ export async function countPaymentRecoverableMessages(runIds: string[]): Promise
       runId: { in: runIds },
       status: "FAILED",
       errorCode: 131042,
-      customer: { optedOut: false, unreachable: false, deletedAt: null },
+      customer: withCampaignEligibleCustomer({ optedOut: false, unreachable: false, deletedAt: null }),
       deliveryAttempts: {
         none: { status: { in: ["SUBMITTING", "ACCEPTED", "DELIVERED", "READ"] } },
       },
@@ -483,7 +484,7 @@ export async function requeuePaymentFailedMessagesInTx(
       runId: { in: opts.runIds },
       status: "FAILED",
       errorCode: 131042,
-      customer: { clientId: opts.clientId, optedOut: false, unreachable: false, deletedAt: null },
+      customer: withCampaignEligibleCustomer({ clientId: opts.clientId, optedOut: false, unreachable: false, deletedAt: null }),
       deliveryAttempts: {
         none: { status: { in: ["SUBMITTING", "ACCEPTED", "DELIVERED", "READ"] } },
       },

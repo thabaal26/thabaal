@@ -13,6 +13,7 @@ import { CampaignsDashboard, type CampaignItem } from "./campaigns-dashboard";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { limitSummary } from "@/lib/limit-summary";
 import { getMetaAccountInfo } from "@/lib/meta-balance";
+import { withAnalyticsEligibleCustomer, withCampaignEligibleCustomer } from "@/lib/chat-archive";
 import { countPaymentRecoverableMessages, META_PAYMENT_PAUSE_REASON } from "@/lib/meta-payment";
 import { MetaLimitCard } from "./meta-limit-card";
 
@@ -55,7 +56,7 @@ export default async function CampaignsPage() {
       },
       orderBy: [{ active: "desc" }, { nextRunAt: "asc" }],
     }),
-    db.customer.groupBy({ by: ["clientId"], where: { ...owned(scope), optedOut: false, unreachable: false }, _count: true }),
+    db.customer.groupBy({ by: ["clientId"], where: withCampaignEligibleCustomer({ ...owned(scope), optedOut: false, unreachable: false, deletedAt: null }), _count: true }),
     scope.clientId && scope.canManage
       ? db.client.findUnique({
           where: { id: scope.clientId },
@@ -70,14 +71,14 @@ export default async function CampaignsPage() {
         })
       : [],
     scope.clientId && scope.canManage
-      ? db.customer.count({ where: { clientId: scope.clientId, tags: { has: "lapsed" }, optedOut: false } })
+      ? db.customer.count({ where: withCampaignEligibleCustomer({ clientId: scope.clientId, tags: { has: "lapsed" }, optedOut: false, deletedAt: null }) })
       : 0,
     scope.clientId ? campaignResults(scope.clientId, 90) : Promise.resolve([] as CampaignResult[]),
     db.message.groupBy({
       by: ["status"],
       where: {
         createdAt: { gte: monthStart },
-        customer: scope.clientId ? { clientId: scope.clientId } : {},
+        customer: withAnalyticsEligibleCustomer(scope.clientId ? { clientId: scope.clientId } : {}),
       },
       _count: true,
     }),

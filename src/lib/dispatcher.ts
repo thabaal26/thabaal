@@ -17,6 +17,7 @@ import { syncAllSheets } from "./gsheet/sync";
 import { processOwnerMessages, queueAutoReminders } from "./owner-messages";
 import { planCapacityBlock } from "./subscription";
 import { alreadyReachedWhere, campaignAudienceWhere } from "./audiences";
+import { maybeAutoUnarchiveOnActivity } from "./chat-archive";
 import { refreshLifecycleTags, sendWinbacks } from "./lifecycle";
 import { backfillOrderNames } from "./orders";
 import { remindUnpaidOrders } from "./payments";
@@ -456,13 +457,20 @@ export async function processRun(
       return; // Canceled by concurrent opt-out webhook; strictly abort dispatch and do not send to Meta
     }
 
-    // Fresh customer check to guard against concurrent opt-out
+    // Fresh customer check to guard against concurrent opt-out or chat archiving
     const freshCust = await db.customer.findUnique({
       where: { id: m.customerId },
-      select: { optedOut: true, deletedAt: true, unreachable: true },
+      select: { optedOut: true, deletedAt: true, unreachable: true, chatArchivedAt: true, chatArchiveExcludeCampaigns: true },
     });
-    if (freshCust?.deletedAt) {
-      await db.message.update({ where: { id: m.id }, data: { status: "SKIPPED", error: "Customer record is archived or deleted", errorCode: null } });
+    if (freshCust?.deletedAt || (freshCust?.chatArchivedAt && freshCust.chatArchiveExcludeCampaigns)) {
+      await db.message.update({
+        where: { id: m.id },
+        data: {
+          status: "SKIPPED",
+          error: freshCust.deletedAt ? "Customer record is archived or deleted" : "Chat archived (excluded from campaigns)",
+          errorCode: null,
+        },
+      });
       return;
     }
     if (freshCust?.optedOut || freshCust?.unreachable) {
@@ -476,8 +484,15 @@ export async function processRun(
       });
       return;
     }
-    if (m.customer.deletedAt) {
-      await db.message.update({ where: { id: m.id }, data: { status: "SKIPPED", error: "Customer record is archived or deleted", errorCode: null } });
+    if (m.customer.deletedAt || (m.customer.chatArchivedAt && m.customer.chatArchiveExcludeCampaigns)) {
+      await db.message.update({
+        where: { id: m.id },
+        data: {
+          status: "SKIPPED",
+          error: m.customer.deletedAt ? "Customer record is archived or deleted" : "Chat archived (excluded from campaigns)",
+          errorCode: null,
+        },
+      });
       return;
     }
     if (m.customer.optedOut || m.customer.unreachable) {
@@ -546,17 +561,36 @@ export async function processRun(
         return { ok: false as const, reason: "WABA_PAYMENT_PAUSED" as const };
       }
 
-      // 1. Lock customer row FOR UPDATE so opt-out webhook and dispatch claim are strictly serialized
-      const rows = await tx.$queryRaw<Array<{ id: string; optedOut: boolean; unreachable: boolean; deletedAt: Date | null }>>`
-        SELECT "id", "optedOut", "unreachable", "deletedAt" FROM "Customer" WHERE "id" = ${m.customerId} FOR UPDATE
+      // 1. Lock customer row FOR UPDATE so opt-out webhook, chat archive, and dispatch claim are strictly serialized
+      const rows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          optedOut: boolean;
+          unreachable: boolean;
+          deletedAt: Date | null;
+          chatArchivedAt: Date | null;
+          chatArchiveExcludeCampaigns: boolean;
+        }>
+      >`
+        SELECT "id", "optedOut", "unreachable", "deletedAt", "chatArchivedAt", "chatArchiveExcludeCampaigns"
+        FROM "Customer"
+        WHERE "id" = ${m.customerId}
+        FOR UPDATE
       `;
       const cust = rows[0];
-      if (!cust || cust.optedOut || cust.unreachable || cust.deletedAt) {
+      const campaignArchivedOut = Boolean(cust?.chatArchivedAt && cust.chatArchiveExcludeCampaigns);
+      if (!cust || cust.optedOut || cust.unreachable || cust.deletedAt || campaignArchivedOut) {
         await tx.message.updateMany({
           where: { id: m.id, status: "QUEUED" },
           data: {
             status: "SKIPPED",
-            error: cust?.optedOut ? "Customer opted out" : (cust?.deletedAt ? "Customer record is archived or deleted" : "Number can't receive WhatsApp messages"),
+            error: cust?.optedOut
+              ? "Customer opted out"
+              : cust?.deletedAt
+                ? "Customer record is archived or deleted"
+                : campaignArchivedOut
+                  ? "Chat archived (excluded from campaigns)"
+                  : "Number can't receive WhatsApp messages",
             errorCode: null,
           },
         });
@@ -656,6 +690,7 @@ export async function processRun(
           },
         });
         await persistTemplateSnapshotIdempotent(tx, prepared);
+        await maybeAutoUnarchiveOnActivity(m.customerId, { clientId: campaign.clientId, dbClient: tx });
       });
       sent++;
       pushToGoogleSheet(campaign.clientId, "CAMPAIGN_STATUS", {

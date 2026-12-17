@@ -36,7 +36,9 @@ export type InboxItem = {
 
 export async function inboxPriority(where: Prisma.ReplyWhereInput, now = new Date()): Promise<InboxItem[]> {
   const open = await db.reply.findMany({
-    where: { ...where, handled: false },
+    where: {
+      AND: [where, { handled: false }, { customer: { chatArchivedAt: null } }],
+    },
     select: {
       id: true,
       text: true,
