@@ -170,13 +170,26 @@ export async function replyToCustomer(
 
   const settings = await getSettings();
   let chosenSenderId: string | null | undefined = null;
+  let allowUnattributedLegacy = false;
   if (explicitSenderId) {
-    const ownedNum = await db.whatsAppNumber.findFirst({ where: { id: explicitSenderId, clientId: customer.clientId }, select: { id: true } });
+    const ownedNums = await db.whatsAppNumber.findMany({
+      where: { clientId: customer.clientId },
+      select: { id: true, isDefault: true },
+    });
+    const ownedNum = ownedNums.find((n) => n.id === explicitSenderId);
     if (!ownedNum) return { ok: false, message: "Selected WhatsApp number does not belong to this business." };
     chosenSenderId = ownedNum.id;
+    allowUnattributedLegacy = ownedNums.length <= 1 || ownedNum.isDefault;
   }
   const last = await db.reply.findFirst({
-    where: { customerId: customer.id, ...(chosenSenderId ? { senderId: chosenSenderId } : {}) },
+    where: {
+      customerId: customer.id,
+      ...(chosenSenderId
+        ? allowUnattributedLegacy
+          ? { OR: [{ senderId: chosenSenderId }, { senderId: null }] }
+          : { senderId: chosenSenderId }
+        : {}),
+    },
     orderBy: { receivedAt: "desc" },
     select: { receivedAt: true, senderId: true },
   });

@@ -78,8 +78,24 @@ export function replyContext(customer: { id: string; clientId: string }, senderI
   // Kept for the message being answered; recordReply forgets it when a new reply is saved.
   const key = senderId ? `${replyContextKey(customer.id)}:${senderId}` : replyContextKey(customer.id);
   return memo(key, async () => {
+    let allowUnattributedLegacy = false;
+    if (senderId) {
+      const ownedNums = await db.whatsAppNumber.findMany({
+        where: { clientId: customer.clientId },
+        select: { id: true, isDefault: true },
+      });
+      const chosen = ownedNums.find((n) => n.id === senderId);
+      allowUnattributedLegacy = Boolean(chosen && (ownedNums.length <= 1 || chosen.isDefault));
+    }
     const last = await db.reply.findFirst({
-      where: { customerId: customer.id, ...(senderId ? { senderId } : {}) },
+      where: {
+        customerId: customer.id,
+        ...(senderId
+          ? allowUnattributedLegacy
+            ? { OR: [{ senderId }, { senderId: null }] }
+            : { senderId }
+          : {}),
+      },
       orderBy: { receivedAt: "desc" },
       select: { receivedAt: true, senderId: true },
     });
