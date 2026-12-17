@@ -20,7 +20,7 @@ import { plainError, templateLabel } from "@/lib/plain-error";
 import { planGate } from "@/app/dashboard/plan-lock";
 
 
-const MESSAGE_FILTERS: FilterSection[] = ["period"];
+const MESSAGE_FILTERS: FilterSection[] = ["period", "tags", "extra"];
 export const metadata: Metadata = { title: "Message log" };
 export const dynamic = "force-dynamic";
 

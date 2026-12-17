@@ -43,6 +43,8 @@ export function InlineReplyBox({
   quoteTarget,
   onClearQuote,
   actions,
+  activeSenderId = null,
+  activeSenderLabel = null,
 }: {
   customerId: string;
   replyId: string;
@@ -57,6 +59,8 @@ export function InlineReplyBox({
   onClearQuote?: () => void;
   /** Quick actions from the chat (send products, mark handled), shown as chips. */
   actions?: React.ReactNode;
+  activeSenderId?: string | null;
+  activeSenderLabel?: string | null;
 }) {
   const router = useRouter();
   const { isTamil } = useLanguage();
@@ -179,6 +183,7 @@ export function InlineReplyBox({
         text,
         mediaUrl || null,
         quoteTarget?.waMessageId ?? null,
+        activeSenderId,
       );
       toastResult(r);
       if (r.ok) {
@@ -225,6 +230,11 @@ export function InlineReplyBox({
         >
           <MessageCircle aria-hidden className="ic" style={ic} /> {isTamil ? "டெம்ப்ளேட் அனுப்பு" : "Send template"}
         </Link>
+        {activeSenderLabel && (
+          <span className="wa-via-chip" title={isTamil ? `இந்த WhatsApp எண் வழியாக அனுப்பப்படும்: ${activeSenderLabel}` : `Replies will be sent from ${activeSenderLabel}`}>
+            {isTamil ? `வழியாக: ${activeSenderLabel}` : `Via ${activeSenderLabel}`}
+          </span>
+        )}
       </div>
 
       {quoteTarget && (

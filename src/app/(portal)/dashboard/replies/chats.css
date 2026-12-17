@@ -69,6 +69,21 @@ html.dark .thabaal-portal .wa-app{
 .thabaal-portal .wa-live i{width:7px;height:7px;border-radius:50%;background:#20C985}
 .thabaal-portal .wa-live[data-busy=true] i{background:var(--mango)}
 .thabaal-portal .wa-search{position:relative;margin:2px 12px 8px}
+.thabaal-portal .wa-numbar{display:flex;align-items:center;gap:6px;padding:0 12px 8px;flex-wrap:wrap}
+.thabaal-portal .wa-numdd{position:relative;flex:1;min-width:0}
+.thabaal-portal .wa-numbtn{width:100%;min-height:36px;display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:10px;border:1px solid var(--line);background:var(--wa-bar);color:var(--fg);font-size:13px;font-weight:600;cursor:pointer;text-align:left;transition:border-color .15s,background-color .15s}
+.thabaal-portal .wa-numbtn:hover,.thabaal-portal .wa-numbtn[aria-expanded=true]{border-color:var(--mango);background:var(--wa-hover)}
+.thabaal-portal .wa-numbtn-label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.thabaal-portal .wa-num-alert{flex:none;display:inline-flex;align-items:center;gap:5px;min-height:30px;padding:0 9px;border-radius:999px;border:1px solid rgba(245,158,11,.45);background:var(--warn-bg);color:var(--warn);font-size:11.5px;font-weight:700;cursor:pointer;white-space:nowrap;transition:transform .12s,background-color .15s}
+.thabaal-portal .wa-num-alert:hover{transform:translateY(-1px)}
+.thabaal-portal .wa-num-pop{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:28;padding:4px;border-radius:12px;border:1px solid var(--line);background:var(--card);box-shadow:0 12px 28px rgba(16,40,59,.18)}
+html.dark .thabaal-portal .wa-num-pop{box-shadow:0 12px 28px rgba(0,0,0,.45)}
+.thabaal-portal .wa-num-opt{width:100%;display:flex;align-items:center;gap:8px;padding:8px 10px;border:0;border-radius:8px;background:transparent;color:var(--fg);font-size:13px;cursor:pointer;text-align:left;transition:background-color .12s}
+.thabaal-portal .wa-num-opt:hover{background:var(--wa-hover)}
+.thabaal-portal .wa-num-opt[aria-selected=true]{background:var(--wa-sel);font-weight:700}
+.thabaal-portal .wa-num-opt-meta{font-size:11.5px;color:var(--muted);font-variant-numeric:tabular-nums}
+.thabaal-portal .wa-tag.wa-num-tag{background:var(--wa-bar);color:var(--muted);border:1px solid var(--line);font-weight:600;max-width:96px;overflow:hidden;text-overflow:ellipsis}
+.thabaal-portal .wa-via-chip{flex:none;display:inline-flex;align-items:center;gap:4px;padding:3px 9px;border-radius:999px;background:var(--wa-bar);border:1px solid var(--line);color:var(--muted);font-size:11.5px;font-weight:600;white-space:nowrap}
 .thabaal-portal .wa-search svg,.thabaal-portal .wa-search .ic{position:absolute;left:12px;top:50%;transform:translateY(-50%);width:17px;height:17px;color:var(--muted)}
 .thabaal-portal .wa-search input[type=search]{min-height:38px;border:0;border-radius:10px;background:var(--wa-bar);padding:6px 12px 6px 40px;font-size:14px}
 .thabaal-portal .wa-search input[type=search]:focus{box-shadow:0 0 0 2px var(--mango)}

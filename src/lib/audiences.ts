@@ -1,6 +1,7 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
 import { AUDIENCE_PREFIX, decodeTags } from "./audience-tags";
+import { normalizeExtraFilters } from "./customer-tags";
 import { db } from "./db";
 import { catalogFor, customersWithProducts } from "./product-scope";
 import { withCampaignEligibleCustomer } from "./chat-archive";
@@ -18,6 +19,8 @@ export type AudienceFilter = {
   tags?: string[];
   /** And none of these. */
   excludeTags?: string[];
+  /** Custom imported Excel column filters (`extra[key]` IN values). */
+  extra?: Record<string, string[]>;
   region?: string;
   /** Area as written on the customer, e.g. "Sellur". */
   area?: string;
@@ -34,11 +37,13 @@ const DAY = 86_400_000;
 export { AUDIENCE_PREFIX };
 
 export function cleanFilter(f: AudienceFilter): AudienceFilter {
-  const tags = (xs?: string[]) => [...new Set((xs ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))];
+  const tags = (xs?: string[]) => [...new Set((xs ?? []).map((t) => t.trim()).filter(Boolean))];
   const days = (n?: number) => (n && n > 0 && n <= 3650 ? Math.round(n) : undefined);
+  const extra = normalizeExtraFilters(f.extra);
   return {
     ...(tags(f.tags).length && { tags: tags(f.tags) }),
     ...(tags(f.excludeTags).length && { excludeTags: tags(f.excludeTags) }),
+    ...(Object.keys(extra).length && { extra }),
     ...(f.region?.trim() && { region: f.region.trim() }),
     ...(f.area?.trim() && { area: f.area.trim() }),
     ...(f.bought?.trim() && { bought: f.bought.trim().slice(0, 60) }),
@@ -62,6 +67,11 @@ export async function audienceWhere(clientId: string, raw: AudienceFilter, now =
   ];
   if (f.tags) and.push({ tags: { hasEvery: f.tags } });
   if (f.excludeTags) and.push({ NOT: { tags: { hasSome: f.excludeTags } } });
+  if (f.extra) {
+    for (const [key, vals] of Object.entries(f.extra)) {
+      and.push({ OR: vals.map((v) => ({ extra: { path: [key], equals: v } })) });
+    }
+  }
   if (f.region) and.push({ region: { equals: f.region, mode: "insensitive" } });
   if (f.area) and.push({ location: { contains: f.area, mode: "insensitive" } });
   if (f.bought) {
@@ -86,9 +96,13 @@ export async function audienceWhere(clientId: string, raw: AudienceFilter, now =
 /** Plain-language summary, e.g. "tagged ghee · in Sellur · no order for 30 days". */
 export function describeFilter(raw: AudienceFilter) {
   const f = cleanFilter(raw);
+  const extraDesc = f.extra
+    ? Object.entries(f.extra).map(([k, vals]) => `${k}: ${vals.join(" / ")}`)
+    : [];
   const parts = [
     f.tags && `tagged ${f.tags.join(" + ")}`,
     f.excludeTags && `not tagged ${f.excludeTags.join(", ")}`,
+    ...extraDesc,
     f.region && f.region,
     f.area && `in ${f.area}`,
     f.bought && `bought “${f.bought}”`,

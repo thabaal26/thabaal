@@ -1,6 +1,6 @@
 "use client";
 
-import { CalendarDays, Check, ChevronDown, MapPin, Package, Search, SlidersHorizontal, User, X } from "@/components/icons";
+import { CalendarDays, Check, ChevronDown, MapPin, Package, Search, SlidersHorizontal, Tag, User, X } from "@/components/icons";
 import { useRouter } from "next/navigation";
 import { useMemo, useState, useTransition, type ReactNode } from "react";
 import { cn } from "@/lib/cn";
@@ -54,13 +54,17 @@ export function FilterBar({
   const [draft, setDraft] = useState<FilterState>(value);
   const [prodQuery, setProdQuery] = useState("");
   const [areaQuery, setAreaQuery] = useState("");
+  const [tagQuery, setTagQuery] = useState("");
   const [pending, start] = useTransition();
 
   const has = (s: Section) => sections.includes(s);
   const hasProducts = has("products") && options.products.length > 0;
   const hasArea = has("area") && options.areas.length > 1;
-  const periodOnly = !hasProducts && !hasArea;
-  const count = (hasProducts ? value.products.length : 0) + (hasArea && value.area ? 1 : 0);
+  const hasTags = has("tags") && options.tags.length > 0;
+  const extraGroups = has("tags") || has("extra") ? (options.customFields ?? []).filter((g) => g.values.length > 0) : [];
+  const periodOnly = !hasProducts && !hasArea && !hasTags && extraGroups.length === 0;
+  const extraCount = extraGroups.length ? Object.values(value.extra ?? {}).reduce((n, xs) => n + xs.length, 0) : 0;
+  const count = (hasProducts ? value.products.length : 0) + (hasArea && value.area ? 1 : 0) + (hasTags ? value.tags.length : 0) + extraCount;
 
   const go = (f: FilterState) => {
     document.documentElement.style.setProperty("--view-dx", "0px");
@@ -71,6 +75,7 @@ export function FilterBar({
     setDraft(value);
     setProdQuery("");
     setAreaQuery("");
+    setTagQuery("");
     setOpen(true);
   };
 
@@ -88,6 +93,7 @@ export function FilterBar({
       products: [],
       customers: [],
       tags: [],
+      extra: {},
       area: "",
       campaign: "",
     };
@@ -107,12 +113,40 @@ export function FilterBar({
     }));
   };
 
+  const toggleTag = (tagVal: string) => {
+    setDraft((d) => ({
+      ...d,
+      tags: d.tags.includes(tagVal)
+        ? d.tags.filter((x) => x !== tagVal)
+        : [...d.tags, tagVal],
+    }));
+  };
+
+  const toggleExtraValue = (key: string, val: string) => {
+    setDraft((d) => {
+      const curMap = d.extra ?? {};
+      const cur = curMap[key] ?? [];
+      const next = cur.includes(val) ? cur.filter((x) => x !== val) : [...cur, val];
+      const nextMap = { ...curMap };
+      if (next.length) nextMap[key] = next;
+      else delete nextMap[key];
+      return { ...d, extra: nextMap };
+    });
+  };
+
   const filteredProducts = useMemo(() => {
     const q = prodQuery.trim().toLowerCase();
     return q
       ? options.products.filter((p) => `${p.label} ${p.hint ?? ""}`.toLowerCase().includes(q))
       : options.products;
   }, [options.products, prodQuery]);
+
+  const filteredTags = useMemo(() => {
+    const q = tagQuery.trim().toLowerCase();
+    return q
+      ? options.tags.filter((t) => `${t.label} ${t.hint ?? ""}`.toLowerCase().includes(q))
+      : options.tags;
+  }, [options.tags, tagQuery]);
 
   const filteredAreas = useMemo(() => {
     const q = areaQuery.trim().toLowerCase();
@@ -388,6 +422,135 @@ export function FilterBar({
               </ul>
             </section>
           )}
+
+          {hasTags && (
+            <section aria-labelledby="f-tags" className="border-t border-line pt-4">
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <h3 id="f-tags" className="flex items-center gap-2 text-sm font-semibold text-ink">
+                  <Tag aria-hidden className="size-4 text-brand" /> Tags / Excel groups
+                </h3>
+                {draft.tags.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => set({ tags: [] })}
+                    className="text-xs font-semibold text-brand-deep hover:underline"
+                  >
+                    {draft.tags.length} selected · Clear
+                  </button>
+                )}
+              </div>
+              <p className="mb-2 text-xs text-muted">
+                Filter by customer tags uploaded from Excel or assigned manually ({options.tags.length} available)
+              </p>
+              {options.tags.length > 6 && (
+                <div className="relative mb-2">
+                  <Search aria-hidden className="pointer-events-none absolute left-3 top-1/2 size-3.5 -translate-y-1/2 text-muted" />
+                  <input
+                    type="search"
+                    value={tagQuery}
+                    onChange={(e) => setTagQuery(e.target.value)}
+                    placeholder="Search tag or group…"
+                    className="field min-h-9 pl-8 text-xs"
+                  />
+                </div>
+              )}
+              <ul className="max-h-48 space-y-1 overflow-y-auto rounded-control border border-line bg-canvas/50 p-1.5">
+                {filteredTags.map((t) => {
+                  const active = draft.tags.includes(t.value);
+                  return (
+                    <li key={t.value}>
+                      <button
+                        type="button"
+                        onClick={() => toggleTag(t.value)}
+                        className={cn(
+                          "flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition",
+                          active ? "bg-brand-soft font-semibold text-brand-deep" : "text-ink hover:bg-panel",
+                        )}
+                      >
+                        <span
+                          aria-hidden
+                          className={cn(
+                            "grid size-4 shrink-0 place-items-center rounded border transition",
+                            active ? "border-brand bg-brand text-on-brand" : "border-line-strong bg-panel",
+                          )}
+                        >
+                          {active && <Check className="size-3" />}
+                        </span>
+                        <span className="min-w-0 flex-1 truncate">{t.label}</span>
+                        {t.hint && (
+                          <span className={cn("shrink-0 text-[11px]", active ? "text-brand-deep" : "text-muted")}>
+                            {t.hint}
+                          </span>
+                        )}
+                      </button>
+                    </li>
+                  );
+                })}
+                {!filteredTags.length && (
+                  <li className="py-4 text-center text-xs text-muted">No matching tag</li>
+                )}
+              </ul>
+            </section>
+          )}
+
+          {extraGroups.map((grp) => {
+            const selVals = draft.extra?.[grp.key] ?? [];
+            return (
+              <section key={grp.key} aria-labelledby={`f-cf-${grp.key}`} className="border-t border-line pt-4">
+                <div className="mb-1.5 flex items-center justify-between gap-2">
+                  <h3 id={`f-cf-${grp.key}`} className="flex items-center gap-2 text-sm font-semibold text-ink">
+                    <SlidersHorizontal aria-hidden className="size-4 text-muted" /> {grp.label}
+                  </h3>
+                  {selVals.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = { ...(draft.extra ?? {}) };
+                        delete next[grp.key];
+                        set({ extra: next });
+                      }}
+                      className="text-xs font-semibold text-brand-deep hover:underline"
+                    >
+                      {selVals.length} selected · Clear
+                    </button>
+                  )}
+                </div>
+                <ul className="max-h-40 space-y-1 overflow-y-auto rounded-control border border-line bg-canvas/50 p-1.5">
+                  {grp.values.map((v) => {
+                    const active = selVals.includes(v.value);
+                    return (
+                      <li key={v.value}>
+                        <button
+                          type="button"
+                          onClick={() => toggleExtraValue(grp.key, v.value)}
+                          className={cn(
+                            "flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-left text-xs transition",
+                            active ? "bg-brand-soft font-semibold text-brand-deep" : "text-ink hover:bg-panel",
+                          )}
+                        >
+                          <span
+                            aria-hidden
+                            className={cn(
+                              "grid size-4 shrink-0 place-items-center rounded border transition",
+                              active ? "border-brand bg-brand text-on-brand" : "border-line-strong bg-panel",
+                            )}
+                          >
+                            {active && <Check className="size-3" />}
+                          </span>
+                          <span className="min-w-0 flex-1 truncate">{v.label}</span>
+                          {v.hint && (
+                            <span className={cn("shrink-0 text-[11px]", active ? "text-brand-deep" : "text-muted")}>
+                              {v.hint}
+                            </span>
+                          )}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </section>
+            );
+          })}
         </div>
       </Sheet>
     </>
@@ -427,6 +590,27 @@ export function ActiveFilters({
       text: p,
       drop: () => ({ ...value, products: value.products.filter((x) => x !== p) }),
     })),
+    ...value.tags.map((t) => ({
+      key: `t:${t}`,
+      icon: <Tag className="size-3" />,
+      text: name(options.tags, t),
+      drop: () => ({ ...value, tags: value.tags.filter((x) => x !== t) }),
+    })),
+    ...Object.entries(value.extra ?? {}).flatMap(([k, vals]) => {
+      const grpLabel = options.customFields?.find((g) => g.key === k)?.label ?? k;
+      return vals.map((v) => ({
+        key: `cf:${k}:${v}`,
+        icon: <SlidersHorizontal className="size-3" />,
+        text: `${grpLabel}: ${v}`,
+        drop: () => {
+          const next = { ...(value.extra ?? {}) };
+          const rem = (next[k] ?? []).filter((x) => x !== v);
+          if (rem.length) next[k] = rem;
+          else delete next[k];
+          return { ...value, extra: next };
+        },
+      }));
+    }),
     ...(value.area
       ? [
           {
@@ -456,7 +640,7 @@ export function ActiveFilters({
       ))}
       <button
         type="button"
-        onClick={() => go({ ...value, products: [], customers: [], tags: [], area: "", campaign: "" })}
+        onClick={() => go({ ...value, products: [], customers: [], tags: [], extra: {}, area: "", campaign: "" })}
         className="px-1.5 text-xs font-semibold text-muted hover:text-ink"
       >
         Clear all

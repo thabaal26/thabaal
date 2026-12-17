@@ -6,6 +6,7 @@ import { getCatalogWithProducts } from "@/lib/catalog";
 import { getCatalogDemandSummary } from "@/lib/catalog-demand";
 import { db } from "@/lib/db";
 import { fmtNumber } from "@/lib/format";
+import { clientNumbers, numberLabel } from "@/lib/senders";
 import { getScope } from "@/lib/session";
 import { CatalogueManager } from "./catalogue-manager";
 import { PortalPage, T } from "../portal-ui";
@@ -29,16 +30,33 @@ export default async function CataloguePage({ searchParams }: PageProps<"/dashbo
     );
   }
 
+  const clientId = scope.clientId;
   const sp = await searchParams;
   const currentView = sp.view === "demand" ? "demand" : "catalogue";
+  const reqSender = typeof sp.sender === "string" ? sp.sender : undefined;
 
-  const [client, { catalogId, products, commerceManagerUrl, isLive, readError }] = await Promise.all([
+  const [client, numbers] = await Promise.all([
     db.client.findUnique({
-      where: { id: scope.clientId },
+      where: { id: clientId },
       select: { id: true, name: true },
     }),
-    getCatalogWithProducts(scope.clientId),
+    clientNumbers(clientId),
   ]);
+  const selectedSenderId = (reqSender && numbers.find((n) => n.id === reqSender)?.id) || numbers[0]?.id || null;
+
+  const [{ catalogId, products, commerceManagerUrl, isLive, readError }, ...otherCatalogs] = await Promise.all([
+    getCatalogWithProducts(clientId, selectedSenderId),
+    ...(numbers.length > 1
+      ? numbers.map(async (n) => ({
+          senderId: n.id,
+          label: numberLabel(n),
+          ...(await getCatalogWithProducts(clientId, n.id).catch(() => ({ catalogId: null, products: [], isLive: false }))),
+        }))
+      : []),
+  ]);
+  const catalogAccounts = numbers.length > 1
+    ? otherCatalogs.map((c) => ({ senderId: c.senderId, label: c.label, catalogId: c.catalogId, count: c.products.length, isLive: c.isLive }))
+    : [];
 
   const demandSummary = await getCatalogDemandSummary(scope.clientId, products);
 
@@ -150,6 +168,8 @@ export default async function CataloguePage({ searchParams }: PageProps<"/dashbo
             isLive={isLive}
             canManage={scope.canManage}
             demandBySku={demandSummary.demandBySku}
+            catalogAccounts={catalogAccounts}
+            selectedSenderId={selectedSenderId}
           />
         </>
       )}
