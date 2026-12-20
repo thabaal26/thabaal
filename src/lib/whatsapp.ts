@@ -288,21 +288,29 @@ export async function sendMediaMessage(
   to: string,
   mediaUrl: string,
   caption?: string,
-  options?: { bizOpaqueCallbackData?: string | null; replyToMessageId?: string | null },
+  options?: {
+    bizOpaqueCallbackData?: string | null;
+    replyToMessageId?: string | null;
+    mediaType?: "image" | "document" | "video" | "audio";
+    filename?: string | null;
+    mimeType?: string | null;
+  },
 ): Promise<{ id: string; simulated: boolean }> {
   if (!(await isOutboundLiveAllowed(cfg, "media message"))) return offline(cfg);
-  const isPdf = /\.pdf(\?|$)/i.test(mediaUrl);
-  const type = isPdf ? "document" : "image";
+  const inferredPdf = Boolean(options?.mimeType?.toLowerCase().includes("pdf")) || /\.pdf(\?|$)/i.test(mediaUrl);
+  const type = options?.mediaType ?? (inferredPdf ? "document" : "image");
+  const safeFilename = (options?.filename ?? "attachment.pdf").replace(/[^\w.\- ]+/g, "_").slice(0, 80) || "attachment.pdf";
   const signedUrl = await signMediaUrlIfNeeded(mediaUrl, cfg.clientId);
   const normalizedUrl = absoluteUrl(signedUrl) ?? signedUrl;
   const mediaId = await uploadWhatsAppMedia(cfg, mediaUrl);
-  const payload = isPdf
-    ? mediaId
-      ? { id: mediaId, ...(caption ? { caption } : {}), filename: "attachment.pdf" }
-      : { link: normalizedUrl, ...(caption ? { caption } : {}), filename: "attachment.pdf" }
-    : mediaId
-      ? { id: mediaId, ...(caption ? { caption } : {}) }
-      : { link: normalizedUrl, ...(caption ? { caption } : {}) };
+  const payload =
+    type === "document"
+      ? mediaId
+        ? { id: mediaId, ...(caption ? { caption } : {}), filename: safeFilename }
+        : { link: normalizedUrl, ...(caption ? { caption } : {}), filename: safeFilename }
+      : mediaId
+        ? { id: mediaId, ...(caption ? { caption } : {}) }
+        : { link: normalizedUrl, ...(caption ? { caption } : {}) };
   const bodyPayload: Record<string, unknown> = {
     messaging_product: "whatsapp",
     recipient_type: "individual",
@@ -671,6 +679,77 @@ export async function sendLocationRequest(cfg: WaConfig, to: string, body: strin
     }),
   });
   return { id: res.messages[0].id, simulated: false };
+}
+
+/** Sends a native Meta WhatsApp Flow interactive message with a cryptographically signed flow_token (V3-C). */
+export async function sendWhatsAppFlowMessage(
+  cfg: WaConfig,
+  to: string,
+  opts: {
+    body: string;
+    footer?: string | null;
+    metaFlowId: string;
+    flowToken: string;
+    ctaText: string;
+    initialScreen?: string | null;
+    data?: Record<string, unknown>;
+    draftMode?: boolean;
+  },
+): Promise<{ id: string; simulated: boolean }> {
+  if (!(await isOutboundLiveAllowed(cfg, "whatsapp flow"))) return offline(cfg);
+  const res = await graph<{ messages: { id: string }[] }>(cfg, `${cfg.phoneNumberId}/messages`, {
+    method: "POST",
+    body: JSON.stringify({
+      messaging_product: "whatsapp",
+      recipient_type: "individual",
+      to,
+      type: "interactive",
+      interactive: {
+        type: "flow",
+        body: { text: opts.body.slice(0, 1024) },
+        ...(opts.footer ? { footer: { text: opts.footer.slice(0, 60) } } : {}),
+        action: {
+          name: "flow",
+          parameters: {
+            flow_message_version: "3",
+            flow_token: opts.flowToken.slice(0, 200),
+            flow_id: opts.metaFlowId.trim(),
+            flow_cta: opts.ctaText.trim().slice(0, 30),
+            mode: opts.draftMode ? "draft" : "published",
+            flow_action: "navigate",
+            flow_action_payload: {
+              screen: opts.initialScreen?.trim() || "START",
+              ...(opts.data && Object.keys(opts.data).length ? { data: opts.data } : {}),
+            },
+          },
+        },
+      },
+    }),
+  });
+  return { id: res.messages[0].id, simulated: false };
+}
+
+/** Best-effort Meta capability: marks inbound customer message read and optionally shows typing indicator (V3-C). */
+export async function markMessageReadAndTyping(
+  cfg: WaConfig,
+  inboundMessageId: string,
+  showTyping = true,
+): Promise<boolean> {
+  if (!cfg.live || !cfg.token || !cfg.phoneNumberId || !inboundMessageId) return false;
+  try {
+    await graph(cfg, `${cfg.phoneNumberId}/messages`, {
+      method: "POST",
+      body: JSON.stringify({
+        messaging_product: "whatsapp",
+        status: "read",
+        message_id: inboundMessageId,
+        ...(showTyping ? { typing_indicator: { type: "text" } } : {}),
+      }),
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export type MetaTemplate = {

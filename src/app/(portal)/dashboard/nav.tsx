@@ -48,7 +48,7 @@ export const NAV: NavItem[] = [
 
   { href: "/dashboard/customers", label: "Customers", short: "Customers", icon: Users, group: "Grow", ta: "வாடிக்கையாளர்கள்", also: ["/dashboard/refills"] },
   { href: "/dashboard/catalogue", label: "Products", short: "Products", icon: Tag, group: "Grow", ta: "பொருட்கள்" },
-  { href: "/dashboard/campaigns", label: "Campaigns", short: "Campaigns", icon: Megaphone, group: "Grow", ta: "பிரச்சாரங்கள்", also: ["/dashboard/messages"] },
+  { href: "/dashboard/campaigns", label: "Campaigns", short: "Campaigns", icon: Megaphone, group: "Grow", ta: "பிரச்சாரங்கள்", also: ["/dashboard/messages", "/dashboard/automations"] },
   { href: "/dashboard/templates", label: "Templates", short: "Templates", icon: FileText, group: "Grow", ta: "டெம்ப்ளேட்கள்" },
 
   { href: "/dashboard/report", label: "Reports", short: "Reports", icon: BarChart3, group: "Understand", ta: "அறிக்கைகள்" },

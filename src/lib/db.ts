@@ -156,5 +156,6 @@ type Db = ReturnType<typeof makeClient>;
 const globalForPrisma = globalThis as unknown as { prisma?: Db };
 
 export const db = globalForPrisma.prisma ?? makeClient();
+export type DbTx = Parameters<Parameters<typeof db.$transaction>[0]>[0];
 
 if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = db;

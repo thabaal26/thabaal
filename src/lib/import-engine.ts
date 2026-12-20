@@ -2,7 +2,7 @@ import "server-only";
 import fs from "node:fs";
 import { parse } from "csv-parse";
 import Excel from "exceljs";
-import { fieldKey, MAX_FIELDS, readFields, type CustomField } from "./custom-fields";
+import { fieldKey, MAX_FIELDS, RESERVED_FIELD_KEYS, readFields, type CustomField } from "./custom-fields";
 import { db } from "./db";
 import { normalizePhone, readPhones } from "./phone";
 import { getSpoolFilePath } from "./import-storage";
@@ -383,6 +383,7 @@ export async function stageImportFile(
     if (activeCustomCols.length > 0) {
       const built: Record<string, string> = {};
       for (const col of activeCustomCols) {
+        if (RESERVED_FIELD_KEYS.has(col.key.toLowerCase())) continue;
         const val = (cells[col.colIndex] ?? "").trim().slice(0, 200);
         if (val) built[col.key] = val;
       }
@@ -616,7 +617,12 @@ export async function commitImportBatch(batchId: string, clientId: string): Prom
       "region" = COALESCE(NULLIF(BTRIM(COALESCE(s."region", '')), ''), c."region"),
       "purchases" = COALESCE(NULLIF(BTRIM(COALESCE(s."rawRowData"->>'purchases', '')), ''), c."purchases"),
       "extra" = CASE
-        WHEN s."extra" IS NOT NULL THEN COALESCE(c."extra", '{}'::jsonb) || s."extra"
+        WHEN s."extra" IS NOT NULL THEN
+          CASE
+            WHEN COALESCE(c."extra", '{}'::jsonb) ? 'automation' THEN
+              jsonb_set(COALESCE(c."extra", '{}'::jsonb) || (s."extra" - 'automation'), '{automation}', c."extra"->'automation', true)
+            ELSE COALESCE(c."extra", '{}'::jsonb) || (s."extra" - 'automation')
+          END
         ELSE c."extra"
       END,
       "name" = CASE
@@ -649,7 +655,7 @@ export async function commitImportBatch(batchId: string, clientId: string): Prom
     for (const col of customColsToRegister) {
       const k = fieldKey(col.key || col.label);
       const lbl = (col.label || "").trim().slice(0, 40);
-      if (!k || !lbl || haveCustomerKeys.has(k)) continue;
+      if (!k || !lbl || RESERVED_FIELD_KEYS.has(k.toLowerCase()) || haveCustomerKeys.has(k)) continue;
       if (merged.filter((f) => f.on === "customer").length >= MAX_FIELDS) break;
       haveCustomerKeys.add(k);
       merged.push({ key: k, label: lbl, type: "text", on: "customer" });

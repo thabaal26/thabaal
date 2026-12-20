@@ -4,7 +4,9 @@ import { db } from "@/lib/db";
 import { formatPhone, MAX_NUMBERS, readPhones } from "@/lib/phone";
 import { asPerson, linkCustomers, LOYALTY_ORDER_SELECT, numbersNote, otherNumbers, setOtherNumbers } from "@/lib/linked-numbers";
 import { defaultRegion, homeCityOf, regionsFor } from "@/lib/regions";
-import { cleanValues, readFields, readValues } from "@/lib/custom-fields";
+import { cleanValues, readFields } from "@/lib/custom-fields";
+import { atomicMergeCustomerExtra } from "@/lib/customer-extra-store";
+import { mergeFlatCustomFieldsPreservingReserved } from "@/lib/engine/field-registry";
 import { owned, requireManager, requireUser } from "@/lib/session";
 import { revokeTokensForImages } from "@/lib/media-token";
 import { safeRevalidatePath } from "@/lib/safe-revalidate";
@@ -73,14 +75,16 @@ export async function saveCustomer(id: string | null, input: CustomerInput): Pro
   const region = input.region !== undefined ? await regionToSave(clientId, input.region, location) : undefined;
   const purchases = input.purchases !== undefined ? (input.purchases.trim() || null) : undefined;
 
-  // Custom fields: check the typed values; values of fields no longer shown are kept.
-  let extra: Record<string, string> | undefined;
+  // Custom fields: check the typed values cleanly before atomic row-locked merge.
+  let extraPatch: { definedFieldKeys: string[]; flatPatch: Record<string, string> } | undefined;
   if (input.extra !== undefined) {
     const fields = readFields((await db.client.findUnique({ where: { id: clientId }, select: { customFields: true } }))?.customFields, "customer");
     const checked = cleanValues(fields, input.extra);
     if ("error" in checked) return { ok: false, message: checked.error };
-    const kept = Object.fromEntries(Object.entries(readValues(existing?.extra)).filter(([k]) => !fields.some((f) => f.key === k)));
-    extra = { ...kept, ...checked.values };
+    extraPatch = {
+      definedFieldKeys: fields.map((f) => f.key),
+      flatPatch: checked.values,
+    };
   }
 
   const existingLoyaltyTags = (existing?.tags ?? []).filter((t) => t.trim().toLowerCase().startsWith("loyalty-bonus:"));
@@ -92,16 +96,39 @@ export async function saveCustomer(id: string | null, input: CustomerInput): Pro
     ...(locationRaw !== undefined && { locationRaw }),
     ...(region !== undefined && { region }),
     ...(purchases !== undefined && { purchases }),
-    ...(extra !== undefined && { extra }),
   };
 
   let savedId = id;
   if (id) {
-    await db.customer.update({ where: { id }, data });
+    if (extraPatch) {
+      const res = await atomicMergeCustomerExtra({
+        clientId,
+        customerId: id,
+        definedFieldKeys: extraPatch.definedFieldKeys,
+        flatPatch: extraPatch.flatPatch,
+        removeUnsetDefinedKeys: true,
+        extraScalarUpdates: data,
+      });
+      if (!res.ok) return { ok: false, message: "Customer not found." };
+    } else {
+      await db.customer.update({ where: { id }, data });
+    }
     safeRevalidatePath(`/dashboard/customers/${id}`);
   } else {
     if (!input.optInSource?.trim()) return { ok: false, message: "Note how the customer agreed to WhatsApp messages; Meta requires it." };
-    savedId = (await db.customer.create({ data: { ...data, clientId, optInSource: input.optInSource.trim(), optInAt: new Date() }, select: { id: true } })).id;
+    const initialExtra = extraPatch
+      ? mergeFlatCustomFieldsPreservingReserved({
+          currentExtra: null,
+          definedFieldKeys: extraPatch.definedFieldKeys,
+          flatPatch: extraPatch.flatPatch,
+        })
+      : undefined;
+    savedId = (
+      await db.customer.create({
+        data: { ...data, ...(initialExtra ? { extra: initialExtra } : {}), clientId, optInSource: input.optInSource.trim(), optInAt: new Date() },
+        select: { id: true },
+      })
+    ).id;
   }
   const note = others ? numbersNote(await setOtherNumbers(clientId, savedId!, others), formatPhone) : "";
   safeRevalidatePath("/dashboard/customers");
@@ -310,10 +337,9 @@ export async function importCustomers(
   const clientId = s.clientId;
   const existing = await db.customer.findMany({
     where: { clientId, phone: { in: [...rows.keys()] } },
-    select: { phone: true, tags: true, extra: true, deletedAt: true, optedOut: true },
+    select: { id: true, phone: true, tags: true, deletedAt: true, optedOut: true },
   });
   const known = new Map(existing.map((c) => [c.phone, c]));
-  const knownExtra = new Map(existing.map((c) => [c.phone, readValues(c.extra)]));
   const fresh = [...rows].filter(([p]) => !known.has(p));
   const optInAt = new Date();
   await db.customer.createMany({
@@ -330,15 +356,26 @@ export async function importCustomers(
       if (shouldRestore) restoredCount++;
 
       // OD-03 MANDATORY RULE: Never modify or reset optedOut! Preserve existing consent status.
-      await db.customer.update({
-        where: { clientId_phone: { clientId, phone } },
-        data: {
-          name: r.name,
-          tags: [...new Set([...cust.tags, ...r.tags])],
-          ...(shouldRestore && { deletedAt: null, deletedBy: null, deleteReason: null }),
-          ...(Object.keys(r.fields).length && { extra: { ...knownExtra.get(phone), ...r.fields } }),
-        },
-      });
+      const scalarUpdates = {
+        name: r.name,
+        tags: [...new Set([...cust.tags, ...r.tags])],
+        ...(shouldRestore && { deletedAt: null, deletedBy: null, deleteReason: null }),
+      };
+      if (Object.keys(r.fields).length > 0) {
+        await atomicMergeCustomerExtra({
+          clientId,
+          customerId: cust.id,
+          definedFieldKeys: Object.keys(r.fields),
+          flatPatch: r.fields,
+          removeUnsetDefinedKeys: false,
+          extraScalarUpdates: scalarUpdates,
+        });
+      } else {
+        await db.customer.update({
+          where: { clientId_phone: { clientId, phone } },
+          data: scalarUpdates,
+        });
+      }
     }
   }
   let linked = 0;

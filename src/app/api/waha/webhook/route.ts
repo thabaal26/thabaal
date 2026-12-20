@@ -1,9 +1,11 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
 import { db } from "@/lib/db";
-import { wahaWebhookKey } from "@/lib/provider";
+import { getSettings, wahaWebhookKey } from "@/lib/provider";
 import { recordReply } from "@/lib/replies";
 import { mapAck } from "@/lib/waha";
+import { runBotEngine } from "@/lib/engine/flow-runner";
+import { isWahaBotAutomationEnabled, normalizeWahaInboundPayload } from "@/lib/engine/waha-adapter";
 
 export const dynamic = "force-dynamic";
 
@@ -101,76 +103,69 @@ export async function POST(req: NextRequest) {
         });
       }
     }
-  } else if (e.event === "message") {
-    const p = (e as Extract<Event, { event: "message" }>).payload;
-
-    // Freshness filtering must check the timestamp inside the HMAC-verified body (WEB-04)
-    if (p.timestamp) {
-      const bodyTs = p.timestamp > 1e11 ? p.timestamp : p.timestamp * 1000;
-      if (Math.abs(Date.now() - bodyTs) > 5 * 60 * 1000) {
-        return new NextResponse("Webhook body timestamp expired", { status: 401 });
-      }
-    }
-
-    // Suppress own-session echoes
-    if (p.fromMe) {
-      return NextResponse.json({ ok: true, ignored: "fromMe" });
-    }
-
-    // Replay Protection (WEB-04): Durable idempotency via database uniqueness
-    if (p.id) {
-      const existingReply = await db.reply.findUnique({
-        where: { waMessageId: p.id },
-        select: { id: true },
-      });
-      if (existingReply) {
-        return NextResponse.json({ ok: true, duplicate: true, eventId: p.id });
-      }
-    }
-
-    const phone = p.from.split("@")[0];
-    if (!p.from.endsWith("@g.us")) {
-      // Resolve tenant ownership strictly from explicit WAHA session-to-tenant mapping (WEB-01)
-      // Per-tenant WhatsAppNumber.label / phoneNumberId is authoritative.
-      // Conflicting or duplicate session mappings across tenants must strictly fail closed.
-      let resolvedClientId: string | null = null;
-      let resolvedSenderId: string | null = null;
-
-      if (sessionName) {
-        const matchedNumbers = await db.whatsAppNumber.findMany({
-          where: {
-            OR: [
-              { label: sessionName },
-              { phoneNumberId: sessionName },
-            ],
-          },
-          select: { id: true, clientId: true },
-        });
-
-        if (matchedNumbers.length === 1 && matchedNumbers[0].clientId) {
-          resolvedClientId = matchedNumbers[0].clientId;
-          resolvedSenderId = matchedNumbers[0].id;
-        } else if (matchedNumbers.length > 1) {
-          console.warn(`[WAHA WEBHOOK] Ambiguous session mapping: '${sessionName}' matches ${matchedNumbers.length} numbers across tenants. Failing closed (WEB-01).`);
-          return new NextResponse("Conflict: Ambiguous session mapping", { status: 409 });
-        } else {
-          console.warn(`[WAHA WEBHOOK] Unmapped session '${sessionName}'. Failed-closed without customer mutation (WEB-01).`);
+  } else {
+    const p = normalizeWahaInboundPayload(e.event, e);
+    if (p) {
+      // Freshness filtering must check the timestamp inside the HMAC-verified body (WEB-04)
+      if (p.timestampSec) {
+        if (Math.abs(Date.now() - p.timestampSec * 1000) > 5 * 60 * 1000) {
+          return new NextResponse("Webhook body timestamp expired", { status: 401 });
         }
       }
 
-      if (OPT_OUT.test(p.body ?? "")) {
-        if (resolvedClientId) {
+      // Suppress own-session echoes (critical for message.any)
+      if (p.fromMe) {
+        return NextResponse.json({ ok: true, ignored: "fromMe" });
+      }
+
+      // Replay Protection (WEB-04): Durable idempotency via database uniqueness
+      if (p.providerMessageId) {
+        const existingReply = await db.reply.findUnique({
+          where: { waMessageId: p.providerMessageId },
+          select: { id: true },
+        });
+        if (existingReply) {
+          return NextResponse.json({ ok: true, duplicate: true, eventId: p.providerMessageId });
+        }
+      }
+
+      const phone = p.phone;
+      if (!p.isGroup) {
+        let resolvedClientId: string | null = null;
+        let resolvedSenderId: string | null = null;
+
+        if (p.sessionName) {
+          const matchedNumbers = await db.whatsAppNumber.findMany({
+            where: {
+              OR: [
+                { label: p.sessionName },
+                { phoneNumberId: p.sessionName },
+              ],
+            },
+            select: { id: true, clientId: true },
+          });
+
+          if (matchedNumbers.length === 1 && matchedNumbers[0].clientId) {
+            resolvedClientId = matchedNumbers[0].clientId;
+            resolvedSenderId = matchedNumbers[0].id;
+          } else if (matchedNumbers.length > 1) {
+            console.warn(`[WAHA WEBHOOK] Ambiguous session mapping: '${p.sessionName}' matches ${matchedNumbers.length} numbers across tenants. Failing closed (WEB-01).`);
+            return new NextResponse("Conflict: Ambiguous session mapping", { status: 409 });
+          } else {
+            console.warn(`[WAHA WEBHOOK] Unmapped session '${p.sessionName}'. Failed-closed without customer mutation (WEB-01).`);
+          }
+        }
+
+        const isOptOut = OPT_OUT.test(p.text ?? "");
+        if (isOptOut && resolvedClientId) {
           const matched = await db.customer.findMany({ where: { phone, clientId: resolvedClientId } });
           for (const c of matched) {
-            // Shared atomic coordination with dispatch claim via Customer row lock
             await db.$transaction(async (tx) => {
               await tx.$queryRaw`SELECT "id" FROM "Customer" WHERE "id" = ${c.id} FOR UPDATE`;
               await tx.customer.update({
                 where: { id: c.id },
                 data: { optedOut: true, optInAt: null, optInSource: null },
               });
-              // Safely suppress pending marketing messages without deleting history or non-marketing messages.
-              // Excludes messages already claimed into external SUBMITTING flight.
               await tx.message.updateMany({
                 where: {
                   customerId: c.id,
@@ -188,19 +183,46 @@ export async function POST(req: NextRequest) {
             }).catch(() => {});
           }
         }
-      }
 
-      const text = p.body?.trim() || (p.hasMedia ? "[Photo or file]" : "");
-      if (resolvedClientId) {
-        await recordReply({
-          phone,
-          text,
-          kind: p.body?.trim() ? "text" : "media",
-          waMessageId: p.id,
-          anyClient: false,
-          phoneNumberId: sessionName,
-          at: p.timestamp ? new Date(p.timestamp * 1000) : undefined,
-        });
+        if (resolvedClientId && p.text) {
+          await recordReply({
+            phone,
+            text: p.text,
+            kind: p.kind,
+            waMessageId: p.providerMessageId,
+            anyClient: false,
+            phoneNumberId: p.sessionName,
+            at: p.timestampSec ? new Date(p.timestampSec * 1000) : undefined,
+          });
+
+          if (!isOptOut && isWahaBotAutomationEnabled()) {
+            const settings = await getSettings();
+            if (settings.provider === "LOCAL") {
+              const cust = await db.customer.findUnique({
+                where: { clientId_phone: { clientId: resolvedClientId, phone } },
+                select: { id: true, clientId: true, phone: true, name: true, optedOut: true, tags: true },
+              });
+              if (cust && !cust.optedOut) {
+                await runBotEngine(
+                  cust,
+                  {
+                    providerMessageId: p.providerMessageId,
+                    providerTimestamp: p.timestampSec || Math.floor(Date.now() / 1000),
+                    kind: p.kind,
+                    text: p.text,
+                    ...(p.hasMedia && p.mediaUrl ? { media: { id: p.mediaUrl, type: "media", mimeType: p.mediaType } } : {}),
+                  },
+                  {
+                    signed: true,
+                    phoneNumberId: p.sessionName,
+                    senderNumberId: resolvedSenderId ?? undefined,
+                    provider: "LOCAL",
+                  },
+                ).catch((err) => console.error("[WAHA WEBHOOK] runBotEngine error:", err));
+              }
+            }
+          }
+        }
       }
     }
   }

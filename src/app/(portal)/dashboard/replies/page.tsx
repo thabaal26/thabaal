@@ -17,6 +17,7 @@ import "./chats.css";
 import { templateLabel } from "@/lib/plain-error";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { chatAutomation } from "@/lib/engine/conversation";
+import { extractAutomationFields } from "@/lib/engine/field-registry";
 import { groupKey } from "@/lib/engagement-segments";
 import { getChatThreadByPick, listQualifyingChatThreads } from "@/lib/chat-threads";
 import { resolveHistoricalTemplate, type TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
@@ -85,6 +86,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
   let regions: string[] = [];
   let customFields = readFields(null, "customer");
   let defaultImageUrl: string | null = null;
+  let tenantTimezone = "Asia/Kolkata";
 
   if (selected) {
     if (scope.clientId) {
@@ -174,7 +176,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           optedOut: true,
           unreachable: true,
           deletedAt: true,
-          client: { select: { name: true, homeCity: true, customFields: true, defaultImageUrl: true } },
+          client: { select: { name: true, homeCity: true, customFields: true, defaultImageUrl: true, timezone: true } },
           _count: { select: { orders: true } },
           orders: { orderBy: { createdAt: "desc" }, take: 5, select: { id: true, number: true, ref: true, total: true, currency: true, status: true, createdAt: true } },
         },
@@ -228,6 +230,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
       regions = regionsFor(homeCityOf(info.client));
       customFields = readFields(info.client.customFields, "customer");
       defaultImageUrl = info.client.defaultImageUrl ?? null;
+      tenantTimezone = info.client.timezone || "Asia/Kolkata";
 
       profile = {
         id: info.id,
@@ -239,6 +242,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         purchases: info.purchases ?? "",
         tags: info.tags,
         extra: readValues(info.extra),
+        capturedAutomation: extractAutomationFields(info.extra),
         optInSource: info.optInSource ?? null,
         since: info.createdAt,
         updatedAt: info.updatedAt.toISOString(),
@@ -247,7 +251,12 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         isArchived: info.deletedAt != null,
         orderCount: info._count.orders,
         orders: info.orders,
-        automation: { paused: automation.paused, until: automation.until, reason: automation.reason },
+        automation: {
+          paused: automation.paused,
+          until: automation.until,
+          reason: automation.reason,
+          handoffContext: automation.handoffContext,
+        },
       };
     }
 
@@ -426,6 +435,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         regions={regions}
         customFields={customFields}
         defaultImageUrl={defaultImageUrl}
+        tenantTimezone={tenantTimezone}
       />
     </PortalPage>
   );

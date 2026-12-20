@@ -16,6 +16,8 @@ import { applyFailure } from "@/lib/rules";
 import { money, orderRef, orderWhereRef, recordOrder } from "@/lib/orders";
 import { ORDER_REF_RE } from "@/lib/order-ref";
 import { metaReplyContent, receivingNumber, recordReply } from "@/lib/replies";
+import { resolveAndTranscribeVoiceNote } from "@/lib/engine/voice-stt";
+import { verifyFlowSessionToken } from "@/lib/engine/wa-flows-crypto";
 import { ADDRESS_FORM, askNewAddress, confirmSavedAddress, handleAddressReply, sendAddressFallback } from "@/lib/delivery-address";
 import { confirmCod } from "@/lib/cod";
 import { afterNewOrder } from "@/lib/order-intake";
@@ -32,6 +34,8 @@ import { chargeMessage } from "@/lib/wallet";
 import { applyOwnerStatus } from "@/lib/owner-messages";
 import { claimInbound, markProcessed, releaseInbound } from "@/lib/engine/inbound";
 import { handleButtonTap } from "@/lib/engine/buttons";
+import { parseFlowPayload } from "@/lib/engine/flow-engine-core";
+import { runBotEngine } from "@/lib/engine/flow-runner";
 import { normalizePhone } from "@/lib/phone";
 
 export const dynamic = "force-dynamic";
@@ -694,7 +698,28 @@ export async function POST(req: NextRequest) {
           await inMemo(async () => {
             const base = metaReplyContent(m);
             const phoneNumberId = v.metadata?.phone_number_id;
-            const { text, kind, media, handledAsPayment } = await detectAndApplyUpiPayment(m, phoneNumberId, base, signed);
+            const { text: payText, kind, media, handledAsPayment } = await detectAndApplyUpiPayment(m, phoneNumberId, base, signed);
+            let text = payText;
+            let voiceTranscript: string | null = null;
+            let voiceClassification: "PUBLIC_BUSINESS" | "GENERAL" | "SENSITIVE" | null = null;
+            if (m.type === "audio" && m.audio?.id && signed && !handledAsPayment) {
+              const { number } = await receivingNumber(phoneNumberId).catch(() => ({ number: null }));
+              if (number?.clientId) {
+                const stt = await resolveAndTranscribeVoiceNote({
+                  clientId: number.clientId,
+                  phoneNumberId,
+                  sourceMessageId: inboundId || String(m.id || ""),
+                  mediaId: String(m.audio.id),
+                  mimeType: m.audio.mime_type ? String(m.audio.mime_type) : null,
+                }).catch(() => ({ ok: false as const, reason: "stt_error" }));
+                if (stt.ok) {
+                  voiceTranscript = stt.result.text;
+                  voiceClassification = stt.result.classification;
+                  // Keep raw audio playable cleanly while attaching verified transcript for staff/bot audit
+                  text = `[Voice Note]: ${stt.result.text}`;
+                }
+              }
+            }
             if (m.interactive?.type === "call_permission_reply") await applyCallPermission(m.from, phoneNumberId, m.interactive.call_permission_reply ?? {});
             // "JOIN van" from an opt-in QR code or link: add them as an opted-in customer first.
             const join = JOIN_RE.exec(text);
@@ -730,7 +755,9 @@ export async function POST(req: NextRequest) {
 
             // A tapped template button the business mapped to an action (lib/engine/buttons.ts): in engine mode that
             // action answers instead of the built-in replies; in legacy and shadow modes nothing changes here.
-            if (customer && kind === "button" && !handledAsPayment && (await handleButtonTap(customer, m, { inboundId, phoneNumberId, signed }).catch((e) => (console.error("Button action failed", e), false)))) return;
+            const inboundActionVal = m.button?.payload ?? m.interactive?.button_reply?.id ?? m.interactive?.list_reply?.id ?? null;
+            const isFlowBtn = typeof inboundActionVal === "string" && Boolean(parseFlowPayload(inboundActionVal));
+            if (customer && kind === "button" && !handledAsPayment && !isFlowBtn && (await handleButtonTap(customer, m, { inboundId, phoneNumberId, signed }).catch((e) => (console.error("Button action failed", e), false)))) return;
 
             // The shop takes orders and payments on its main number (Payment settings › How orders work): no carts,
             // payments or order replies here; the customer is told to call it (with the price list when asked) or gets a
@@ -871,15 +898,91 @@ export async function POST(req: NextRequest) {
               });
             }
 
-            // The delivery address: WhatsApp's address form, a shared location, or typed while we wait for it.
-            if (customer && !handledAsPayment && !handledByOrderButton && kind !== "button" && m.type !== "order") {
-              if (await handleAddressReply(customer, m, text).catch((e) => (console.error("Address reply failed", e), false))) handledByOrderButton = true;
+            // Check if nfm_reply carries a signed BotFlow flow_token before falling back to cart address matching.
+            let verifiedFlowReply: {
+              flowToken: string | null;
+              responseJson: string;
+              verifiedClientId: string | null;
+              verifiedSessionId: string | null;
+              verifiedNodeId: string | null;
+            } | null = null;
+            if (m.interactive?.nfm_reply?.response_json) {
+              try {
+                const parsedNfm = JSON.parse(m.interactive.nfm_reply.response_json) as { flow_token?: unknown };
+                const rawToken = typeof parsedNfm?.flow_token === "string" ? parsedNfm.flow_token : null;
+                const verifiedTok = rawToken ? verifyFlowSessionToken(rawToken) : null;
+                if (verifiedTok && customer && verifiedTok.clientId === customer.clientId) {
+                  verifiedFlowReply = {
+                    flowToken: rawToken,
+                    responseJson: m.interactive.nfm_reply.response_json,
+                    verifiedClientId: verifiedTok.clientId,
+                    verifiedSessionId: verifiedTok.sessionId,
+                    verifiedNodeId: verifiedTok.nodeId,
+                  };
+                }
+              } catch {}
             }
 
-            // Said hi, asked about products or prices (e.g. tapped "Send price list"), or wrote for the first time
-            // today: reply with the free catalogue message (at most once every 12 hours).
+            // Check if customer currently sits inside a multi-step BotFlow prompt before matching cart address fallback.
+            const activeConv =
+              customer && !handledAsPayment && !handledByOrderButton && (!m.interactive?.nfm_reply || verifiedFlowReply != null)
+                ? await db.conversation.findUnique({ where: { customerId: customer.id }, select: { activeNodeId: true, flowExpiresAt: true } }).catch(() => null)
+                : null;
+            const hasActiveFlowSession = Boolean(activeConv?.activeNodeId && (!activeConv.flowExpiresAt || activeConv.flowExpiresAt > new Date()));
+
+            const tryHandleAddress = async () => {
+              if (customer && !handledAsPayment && !handledByOrderButton && kind !== "button" && m.type !== "order") {
+                if (await handleAddressReply(customer, m, text).catch((e) => (console.error("Address reply failed", e), false))) handledByOrderButton = true;
+              }
+            };
+
+            // Native WhatsApp address form and non-flow address replies run before fallback prompts.
+            if (!hasActiveFlowSession) await tryHandleAddress();
+
+            // Multi-tenant Chatbot Flow Engine + Tenant Knowledge lookup (respects legacy/shadow/engine mode & locks).
             const isSystemOrPayment = handledAsPayment || handledByOrderButton || m.type === "order" || m.type === "errors" || m.type === "unsupported" || m.type === "payment";
             if (customer && !isSystemOrPayment) {
+              const inboundMimeType = m.image?.mime_type ?? m.document?.mime_type ?? m.video?.mime_type ?? m.audio?.mime_type ?? undefined;
+              const mediaWithMeta = media ? { id: media.id, type: media.type, ...(inboundMimeType ? { mimeType: inboundMimeType } : {}) } : null;
+              const flowHandled = await runBotEngine(
+                customer,
+                {
+                  kind: voiceTranscript && voiceClassification !== "SENSITIVE" ? "text" : kind,
+                  rawType: m.type ? String(m.type) : null,
+                  text: voiceTranscript ?? text,
+                  voiceClassification,
+                  buttonPayload: typeof inboundActionVal === "string" ? inboundActionVal : null,
+                  media: mediaWithMeta,
+                  location:
+                    m.type === "location" && m.location && m.location.latitude != null && m.location.longitude != null
+                      ? {
+                          latitude: Number(m.location.latitude),
+                          longitude: Number(m.location.longitude),
+                          name: m.location.name ?? null,
+                          address: m.location.address ?? null,
+                        }
+                      : null,
+                  flowReply: verifiedFlowReply,
+                  providerMessageId: inboundId,
+                  providerTimestamp: m.timestamp ? Number(m.timestamp) || Math.floor(Date.now() / 1000) : Math.floor(Date.now() / 1000),
+                  referral: m.referral
+                    ? {
+                        source_type: m.referral.source_type ?? null,
+                        source_id: m.referral.source_id ?? null,
+                        headline: m.referral.headline ?? null,
+                        ctwa_clid: m.referral.ctwa_clid ?? null,
+                      }
+                    : null,
+                },
+                { signed, phoneNumberId },
+              ).catch((e) => (console.error("Flow engine failed", e), false));
+              if (flowHandled) return;
+            }
+
+            if (hasActiveFlowSession) await tryHandleAddress();
+
+            const skipLegacyAssistant = handledAsPayment || handledByOrderButton || m.type === "order" || m.type === "errors" || m.type === "unsupported" || m.type === "payment";
+            if (customer && !skipLegacyAssistant) {
               // What they asked for: prices, the catalogue, or a hello. An unknown campaign button counts as asking.
               const trigger = catalogueTrigger(text, kind) ?? (kind === "button" ? "asked" : null);
               // Their first message today is treated like a hello for the order's status (an open order is what they mean),

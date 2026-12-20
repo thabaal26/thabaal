@@ -2,8 +2,8 @@ import { formatInTimeZone } from "date-fns-tz";
 
 export const APP_TZ = process.env.APP_TIMEZONE ?? "Asia/Kolkata";
 
-export function fmtDate(d: Date | null | undefined, pattern = "d MMM yyyy, h:mm a") {
-  return d ? formatInTimeZone(d, APP_TZ, pattern) : "—";
+export function fmtDate(d: Date | null | undefined, pattern = "d MMM yyyy, h:mm a", tz: string = APP_TZ) {
+  return d ? formatInTimeZone(d, tz || APP_TZ, pattern) : "—";
 }
 
 export function fmtNumber(n: number) {

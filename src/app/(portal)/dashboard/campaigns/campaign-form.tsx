@@ -142,10 +142,14 @@ export function CampaignForm({
   // (with how many don't open offers, and the test numbers still in it).
   const multi = sendTo === "tags" && pick.tags.length > 1;
   const handPicked = c.includeIds.length > 0 || c.excludeIds.length > 0;
+  // Meta only sends a template from numbers in the account that approved it.
+  // Compute effective sender before audience counting so changing Default Number invalidates cached counts too.
+  const sender = numbers.find((n) => n.id === c.senderId) ?? numbers[0];
+  const effectiveSenderId = sender?.id ?? "";
   // Groups only once the business has campaign history; before that a first send goes to everyone eligible.
   const picked = segments.history ? (c.segments ?? []) : [];
   const serverSize = multi || handPicked || picked.length > 0;
-  const peopleKey = JSON.stringify([c.audienceTag, c.includeIds, c.excludeIds, picked, c.templateId]);
+  const peopleKey = JSON.stringify([c.audienceTag, c.includeIds, c.excludeIds, picked, c.templateId, c.senderId, effectiveSenderId]);
   const [counted, setCounted] = useState<{ key: string; n: number; unread: number; testIds: string[] } | null>(null);
   const [partition, setPartition] = useState<AudienceDetailedPartition | null>(null);
   const [inspectorOpen, setInspectorOpen] = useState(false);
@@ -156,7 +160,7 @@ export function CampaignForm({
     const t = setTimeout(async () => {
       const [rSimple, rDetailed] = await Promise.all([
         countCampaignAudience(id, c.audienceTag, { includeIds: c.includeIds, excludeIds: c.excludeIds, segments: picked, templateId: c.templateId }).catch(() => ({ ok: false, n: 0, unread: 0, testIds: [] })),
-        countCampaignAudienceDetailed(id, c.audienceTag, { includeIds: c.includeIds, excludeIds: c.excludeIds, segments: picked, templateId: c.templateId }).catch(() => null),
+        countCampaignAudienceDetailed(id, c.audienceTag, { includeIds: c.includeIds, excludeIds: c.excludeIds, segments: picked, templateId: c.templateId, senderId: c.senderId || null }).catch(() => null),
       ]);
       setCounted({ key: peopleKey, n: rSimple.ok ? rSimple.n : -1, unread: rSimple.unread ?? 0, testIds: rSimple.testIds ?? [] }); // -1: couldn't count
       if (rDetailed && rDetailed.ok) {
@@ -164,7 +168,7 @@ export function CampaignForm({
       }
     }, 300);
     return () => clearTimeout(t);
-    // peopleKey stands for audienceTag, includeIds, excludeIds, picked groups and templateId.
+    // peopleKey stands for audienceTag, includeIds, excludeIds, picked groups, templateId, senderId and effectiveSenderId.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [peopleKey, id]);
   const counting = serverSize && counted?.key !== peopleKey;
@@ -198,8 +202,6 @@ export function CampaignForm({
   const leaveOut = (ids: string[]) => set({ excludeIds: [...new Set([...c.excludeIds, ...ids])], includeIds: c.includeIds.filter((x) => !ids.includes(x)) });
   const nameOf = (pid: string) => names.get(pid)?.name ?? (isTa ? "வாடிக்கையாளர்" : "Customer");
 
-  // Meta only sends a template from numbers in the account that approved it.
-  const sender = numbers.find((n) => n.id === c.senderId) ?? numbers[0];
   const usable = sender ? templates.filter((t) => !t.businessAccountId || t.businessAccountId === sender.businessAccountId) : templates;
   const chosen = usable.find((t) => t.id === c.templateId);
   const isMarketing = chosen?.category === "MARKETING";
@@ -526,6 +528,51 @@ export function CampaignForm({
                       <p className="tabular mt-0.5 text-lg font-bold text-rose-700 dark:text-rose-400">{partition.excluded.total.toLocaleString("en-IN")}</p>
                       <p className="text-2xs text-rose-600/80 dark:text-rose-400/70">{isTa ? "STOP / பிழைகள்" : "Opt-out / Blocked"}</p>
                     </div>
+                  </div>
+                )}
+
+                {partition && isMarketing && (numbers.length > 1 || partition.marketingGap.scope === "PER_NUMBER" || partition.marketingGap.unattributedCount > 0) && (
+                  <div
+                    data-testid="multi-number-gap-breakdown"
+                    className="rounded-control border border-line bg-sunken/40 p-2.5 text-2xs space-y-1.5"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-ink">
+                        {isTa ? "நம்பர் வாரியான கூல்டவுன் விபரம்" : "Sender-Aware Cooldown Breakdown"}
+                        {partition.marketingGap.effectiveSenderLabel ? ` · ${partition.marketingGap.effectiveSenderLabel}` : ""}
+                      </span>
+                      <span className={`pill ${partition.marketingGap.scope === "PER_NUMBER" ? "info" : "mute"}`}>
+                        {partition.marketingGap.scope === "PER_NUMBER" ? "PER_NUMBER" : "PORTFOLIO"}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-muted">
+                      <span>
+                        {isTa ? "இந்த நம்பரில்:" : "This number:"}{" "}
+                        <b className="text-ink tabular">{partition.marketingGap.thisNumberCount.toLocaleString("en-IN")}</b>
+                      </span>
+                      <span>
+                        {isTa ? "பிற நம்பரில்:" : "Another number:"}{" "}
+                        <b className="text-ink tabular">{partition.marketingGap.otherNumberCount.toLocaleString("en-IN")}</b>
+                        {partition.marketingGap.scope === "PER_NUMBER" && partition.marketingGap.otherNumberCount > 0
+                          ? (isTa ? " (இந்த நம்பருக்கு புதியது)" : " (new to this number)")
+                          : ""}
+                      </span>
+                      {partition.marketingGap.unattributedCount > 0 && (
+                        <span>
+                          {isTa ? "பழைய பதிவு (நம்பர் தெரியாது):" : "Legacy unknown sender:"}{" "}
+                          <b className="text-ink tabular">{partition.marketingGap.unattributedCount.toLocaleString("en-IN")}</b>
+                        </span>
+                      )}
+                      <span>
+                        {isTa ? "Meta நிறுத்தம் (அனைத்து நம்பர்களுக்கும்):" : "Meta holdbacks (all numbers):"}{" "}
+                        <b className="text-ink tabular">{partition.metaHoldback.count.toLocaleString("en-IN")}</b>
+                      </span>
+                    </div>
+                    <p className="text-muted leading-snug">
+                      {isTa
+                        ? "Thabaal-ன் இந்த நம்பர் கூல்டவுனில் தகுதி பெற்றாலும், Meta-வின் 131049/130472, STOP, மற்றும் unreachable கட்டுப்பாடுகள் எல்லா நம்பர்களுக்கும் தொடர்ந்து பொருந்தும்."
+                        : "Eligible under Thabaal's cooldown for this number. Meta's recipient-level marketing restrictions (131049/130472), STOP opt-outs, and unreachable flags still apply across all numbers."}
+                    </p>
                   </div>
                 )}
 

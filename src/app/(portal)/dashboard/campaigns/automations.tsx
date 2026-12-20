@@ -283,6 +283,22 @@ export function Automations({ data, canManage }: { data: AutomationsData; canMan
           </div>
           {ALWAYS}
         </div>
+
+        <div className="row">
+          <div className="grow">
+            <div className="t">
+              <T ta="சாட்பாட் உருவாக்கி & நேரலை சோதனை">Chatbot Builder &amp; Live Simulator</T> <Cat c="Custom" ta="தனிப்பயன்" />
+            </div>
+            <div className="muted small">
+              <T ta="உங்கள் வணிகத்திற்கான வரவேற்பு மெனு, PDF கையேடுகள், ஆவணம் பெறுதல் மற்றும் FAQ பதில்களை உருவாக்கிச் சோதிக்கவும்.">
+                Create starter welcome menus, attach PDF brochures, collect multi-page documents, manage FAQs, and simulate replies safely before publishing.
+              </T>
+            </div>
+          </div>
+          <Link className="btn sm primary" href="/dashboard/automations">
+            <T ta="சாட்பாட் திற">Open Builder</T>
+          </Link>
+        </div>
       </div>
     </ScrollReveal>
   );

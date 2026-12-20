@@ -218,3 +218,82 @@ export function pushOrderToSheet(orderId: string, event: "NEW_ORDER" | "ORDER_UP
     });
   });
 }
+
+/** Prevents spreadsheet formula injection (=, +, -, @, tab, cr) in untrusted customer inputs. */
+export function escapeSheetCell(raw: unknown): string {
+  const s = String(raw ?? "").replace(/[\r\n]+/g, " ").trim().slice(0, 500);
+  if (!s) return "";
+  return /^[=+\-@\t\r]/.test(s) ? `'${s}` : s;
+}
+
+/**
+ * Post-commit idempotent export of consented chatbot lead capture mappings to the tenant's Google Sheet.
+ * Never executes inside DB locks and never falls back to arbitrary user-provided URLs.
+ */
+export async function pushAutomationLeadToSheet(opts: {
+  clientId: string;
+  customerId: string;
+  phone: string;
+  name: string;
+  idempotencyKey: string;
+  mappedValues: Record<string, string>;
+}): Promise<{ dispatched: boolean; skippedReason?: string }> {
+  const safeKey = opts.idempotencyKey.slice(0, 120);
+  const decisionInboundId = `sheet:${opts.clientId}:${safeKey}`;
+
+  const sanitizedFields: Record<string, string> = {};
+  for (const [col, val] of Object.entries(opts.mappedValues)) {
+    const cleanCol = col.trim().slice(0, 60);
+    if (!cleanCol) continue;
+    sanitizedFields[cleanCol] = escapeSheetCell(val);
+  }
+
+  const summary = Object.entries(sanitizedFields)
+    .map(([k, v]) => `${k}: ${v}`)
+    .join(" | ")
+    .slice(0, 380);
+
+  // Atomic idempotency claim via unique EngineDecision.inboundId (works with or without OAuth SheetLink)
+  try {
+    await db.engineDecision.create({
+      data: {
+        clientId: opts.clientId,
+        customerId: opts.customerId,
+        inboundId: decisionInboundId,
+        action: "sheet_push",
+        mode: "engine",
+        executed: true,
+        detail: summary || "Lead captured by chatbot",
+      },
+    });
+  } catch (err) {
+    if ((err as { code?: string })?.code === "P2002") {
+      return { dispatched: false, skippedReason: "duplicate_idempotency_key" };
+    }
+    throw err;
+  }
+
+  await logSheetActivity(opts.clientId, {
+    event: "Chatbot lead capture",
+    details: summary || "Lead captured by chatbot",
+    phone: escapeSheetCell(opts.phone),
+    customer: escapeSheetCell(opts.name),
+    orderRef: safeKey,
+    by: "Bot",
+  }).catch(() => {});
+
+  later(async () => {
+    await syncClientSheet(opts.clientId, 20_000).catch((e) => console.warn("[gsheet] sync failed", e));
+    const { hook } = await resolveHook(opts.clientId);
+    if (!hook) return;
+    await send(hook, "NEW_CHAT", {
+      idempotencyKey: safeKey,
+      phone: escapeSheetCell(opts.phone),
+      name: escapeSheetCell(opts.name),
+      source: "Chatbot Capture",
+      ...sanitizedFields,
+    });
+  });
+
+  return { dispatched: true };
+}

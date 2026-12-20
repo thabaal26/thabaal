@@ -726,9 +726,17 @@ export function SendingRulesForm({
   initial,
 }: {
   clientId: string;
-  initial: { marketingGapHours: number; quietFrom: string | null; quietTo: string | null; engagementDays?: number; inactiveAfterOffers?: number };
+  initial: {
+    marketingGapHours: number;
+    marketingGapScope?: "PORTFOLIO" | "PER_NUMBER";
+    quietFrom: string | null;
+    quietTo: string | null;
+    engagementDays?: number;
+    inactiveAfterOffers?: number;
+  };
 }) {
   const [gap, setGap] = useState(initial.marketingGapHours);
+  const [gapScope, setGapScope] = useState<"PORTFOLIO" | "PER_NUMBER">(initial.marketingGapScope === "PER_NUMBER" ? "PER_NUMBER" : "PORTFOLIO");
   const [days, setDays] = useState(initial.engagementDays ?? 90);
   const [offers, setOffers] = useState(initial.inactiveAfterOffers ?? 3);
   const [quietOn, setQuietOn] = useState(Boolean(initial.quietFrom && initial.quietTo));
@@ -740,7 +748,7 @@ export function SendingRulesForm({
       className="grid grid-cols-1 gap-4 md:grid-cols-[1fr_1.4fr_auto] md:items-end"
       onSubmit={(e) => {
         e.preventDefault();
-        submit(() => saveSendingRules(clientId, { marketingGapHours: gap, quietFrom: quietOn ? from : "", quietTo: quietOn ? to : "", engagementDays: days, inactiveAfterOffers: offers }));
+        submit(() => saveSendingRules(clientId, { marketingGapHours: gap, marketingGapScope: gapScope, quietFrom: quietOn ? from : "", quietTo: quietOn ? to : "", engagementDays: days, inactiveAfterOffers: offers }));
       }}
     >
       <div>
@@ -765,6 +773,26 @@ export function SendingRulesForm({
         </div>
       </div>
       <Button type="submit" loading={pending} size="sm" className="max-sm:w-full md:mb-px">Save rules</Button>
+      <div className="md:col-span-3 space-y-2">
+        <div>
+          <Label htmlFor={`gap-scope-${clientId}`} hint="multi-number clients">Marketing gap scope</Label>
+          <Picker
+            id={`gap-scope-${clientId}`}
+            title="Marketing gap scope"
+            value={gapScope}
+            onChange={(v) => setGapScope(v === "PER_NUMBER" ? "PER_NUMBER" : "PORTFOLIO")}
+            options={[
+              { value: "PORTFOLIO", label: "Shared across all numbers (Recommended)", hint: "Safest default to protect number quality across the business portfolio" },
+              { value: "PER_NUMBER", label: "Per sender number (Separate cooldown)", hint: "Internal gap tracked per number; STOP, unreachable & Meta 131049/130472 stay global" },
+            ]}
+          />
+        </div>
+        {gapScope === "PER_NUMBER" && (
+          <p className="rounded-control border border-amber-300/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
+            <strong>Warning:</strong> Only enable Per-Number cooldown when separate sender numbers represent distinct lines or branches. Meta&apos;s per-user marketing limits (<strong>131049 / 130472</strong>), <strong>STOP opt-outs</strong>, and <strong>unreachable</strong> flags always remain global across all numbers. Sending frequent offers from two numbers to the same person can lower sender quality to YELLOW/RED.
+          </p>
+        )}
+      </div>
       {/* Engagement groups in campaigns (lib/engagement-segments.ts). */}
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 md:col-span-3">
         <div>

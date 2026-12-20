@@ -165,8 +165,21 @@ export function locationText(shop: ShopInfo, closedOpensAt: string | null) {
 }
 
 /** A thank-you. */
-export const thanksText = (shop: ShopInfo, name: string) => `You're most welcome${comma(name)}! 😊 Thank you for choosing ${bold(shop.name)}.`;
+export const thanksText = (shop: ShopInfo, name: string, lang: "en" | "ta" = "en") =>
+  lang === "ta"
+    ? `மிக்க நன்றி${comma(name)}! 😊 ${bold(shop.name)}-ஐத் தேர்ந்தெடுத்ததற்கு நன்றி.`
+    : `You're most welcome${comma(name)}! 😊 Thank you for choosing ${bold(shop.name)}.`;
 
 /** Anything else: received, and the team will reply. */
-export const receivedText = (shop: ShopInfo, name: string, closedOpensAt: string | null) =>
-  `Thanks for reaching out to ${bold(shop.name)}${comma(name)}! 🙏 Our team will reply ${whenTeam(closedOpensAt)}.${browseHint(shop)}`;
+export const receivedText = (shop: ShopInfo, name: string, closedOpensAt: string | null, lang: "en" | "ta" = "en") =>
+  lang === "ta"
+    ? `${bold(shop.name)}-க்குத் தொடர்பு கொண்டதற்கு நன்றி${comma(name)}! 🙏 எங்கள் குழு ${closedOpensAt ? `${bold(closedOpensAt)}-க்குத் திறந்ததும்` : "விரைவில்"} பதில் அளிக்கும்.`
+    : `Thanks for reaching out to ${bold(shop.name)}${comma(name)}! 🙏 Our team will reply ${whenTeam(closedOpensAt)}.${browseHint(shop)}`;
+
+/** Chooses "ta" when customer wrote in Tamil Unicode or workspace defaults to TA. */
+export function resolveReplyLanguage(customerText: string, clientLocale?: string | null): "en" | "ta" {
+  const mode = (clientLocale ?? "AUTO").toUpperCase();
+  if (mode === "TA") return "ta";
+  if (mode === "EN") return "en";
+  return /[\u0B80-\u0BFF]/.test(customerText) ? "ta" : "en";
+}

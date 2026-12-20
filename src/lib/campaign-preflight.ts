@@ -3,7 +3,8 @@ import type { Prisma } from "@prisma/client";
 import { db } from "./db";
 import { audienceWhere, campaignAudienceWhere, type AudienceFilter } from "./audiences";
 import { AUDIENCE_PREFIX, decodeTags } from "./audience-tags";
-import { senderFor } from "./senders";
+import { resolveEffectiveSender } from "./senders";
+import { buildMarketingGapPolicy, classifyGapSource, marketingGapMessageSenderWhere, normalizeMarketingGapScope, type MarketingGapScope } from "./marketing-gap";
 import { unmappedVars, type VarMap } from "./template";
 import { isQuietTime, recentlyMarketed } from "./rules";
 import { planCapacityBlock } from "./subscription";
@@ -96,6 +97,7 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
           quietFrom: true,
           quietTo: true,
           marketingGapHours: true,
+          marketingGapScope: true,
           planRequired: true,
         },
       },
@@ -138,12 +140,15 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
     }
   }
 
-  // 2. Sender Number & Ownership Validation
-  const { number: senderNumber } = await senderFor(clientId, campaign.senderId || null);
+  // 2. Sender Number & Ownership Validation (strict — never falls back on foreign/deleted explicit senderId)
+  const senderRes = await resolveEffectiveSender(clientId, campaign.senderId || null);
+  const senderNumber = senderRes.status === "resolved" ? senderRes.number : null;
   let senderOwned = false;
   let senderActive = false;
 
-  if (!senderNumber) {
+  if (senderRes.status === "invalid_sender") {
+    blockingIssues.push(senderRes.reason);
+  } else if (!senderNumber) {
     blockingIssues.push("No active WhatsApp sender number found for this workspace.");
   } else {
     senderOwned = senderNumber.clientId === clientId;
@@ -183,6 +188,30 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
     where: { clientId, deletedAt: null },
   });
 
+  const marketingGapHours = client.marketingGapHours ?? 72;
+  const now = new Date();
+  const gapPolicy = buildMarketingGapPolicy({
+    scope: client.marketingGapScope,
+    effectiveSenderId: senderNumber?.id ?? null,
+    gapHours: marketingGapHours,
+    evaluatedAt: now,
+  });
+  const gapCutoff = new Date(now.getTime() - marketingGapHours * 3_600_000);
+  const recentMarketingForPreflight = isMarketing && marketingGapHours > 0
+    ? await db.message.findMany({
+        where: {
+          customer: { clientId },
+          status: { in: ["SENT", "DELIVERED", "READ"] },
+          sentAt: { gte: gapCutoff },
+          template: { category: "MARKETING" },
+          ...marketingGapMessageSenderWhere(gapPolicy),
+        },
+        select: { customerId: true },
+        distinct: ["customerId"],
+      })
+    : [];
+  const recentlyMarketedSet = new Set(recentMarketingForPreflight.map((r) => r.customerId));
+
   const allTenantRows = await db.customer.findMany({
     where: { clientId },
     select: {
@@ -198,12 +227,6 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
       purchases: true,
       location: true,
       region: true,
-      messages: {
-        where: { run: { campaign: { template: { category: "MARKETING" } } } },
-        orderBy: { createdAt: "desc" },
-        take: 1,
-        select: { createdAt: true },
-      },
     },
   });
 
@@ -220,8 +243,6 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
   let quietHourExclusions = 0;
 
   const excludeSet = new Set(campaign.excludeIds || []);
-  const marketingGapHours = client.marketingGapHours ?? 72;
-  const now = new Date();
 
   // Audience query criteria (without marketing consent constraint, to measure raw intended audience)
   const audienceWhereClause = await campaignAudienceWhere(clientId, campaign.audienceTag, campaign, { requirePositiveConsent: false });
@@ -295,14 +316,10 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
       continue;
     }
 
-    // Marketing gap protection
-    if (isMarketing && c.messages && c.messages.length > 0) {
-      const lastMsgDate = c.messages[0].createdAt;
-      const hoursSince = (now.getTime() - lastMsgDate.getTime()) / (1000 * 60 * 60);
-      if (hoursSince < marketingGapHours) {
-        excludedRecentlyMarketed++;
-        continue;
-      }
+    // Marketing gap protection (uses sentAt + SENT/DELIVERED/READ + PORTFOLIO/PER_NUMBER scope)
+    if (isMarketing && recentlyMarketedSet.has(c.id)) {
+      excludedRecentlyMarketed++;
+      continue;
     }
 
     if (isQuietNow && isMarketing) {
@@ -441,10 +458,17 @@ export type AudienceDetailedPartition = {
   };
   marketingGap: {
     count: number;
+    scope: MarketingGapScope;
+    effectiveSenderId: string | null;
+    effectiveSenderLabel: string | null;
+    thisNumberCount: number;
+    otherNumberCount: number;
+    unattributedCount: number;
     earliestUnlockAt: string | null;
     latestUnlockAt: string | null;
     buckets: { label: string; count: number }[];
   };
+  senderResolutionError?: string;
   metaHoldback: {
     count: number;
     explanation: string;
@@ -475,14 +499,43 @@ export type AudienceDetailedPartition = {
 export async function partitionAudienceDetailed(
   clientId: string,
   audienceTag?: string | null,
-  people: { includeIds?: string[]; excludeIds?: string[]; segments?: string[]; templateId?: string; skipUnread?: boolean; isCohortFrozen?: boolean } = {},
+  people: { includeIds?: string[]; excludeIds?: string[]; segments?: string[]; templateId?: string; senderId?: string | null; skipUnread?: boolean; isCohortFrozen?: boolean } = {},
 ): Promise<AudienceDetailedPartition> {
-  const [client, template] = await Promise.all([
-    db.client.findUnique({ where: { id: clientId }, select: { marketingGapHours: true } }),
+  const [client, template, senderRes] = await Promise.all([
+    db.client.findUnique({ where: { id: clientId }, select: { marketingGapHours: true, marketingGapScope: true } }),
     people.templateId ? db.template.findUnique({ where: { id: people.templateId, clientId }, select: { category: true } }) : null,
+    resolveEffectiveSender(clientId, people.senderId || null),
   ]);
   const gapHours = client?.marketingGapHours ?? 72;
+  const scope = normalizeMarketingGapScope(client?.marketingGapScope);
   const isMarketing = template ? template.category === "MARKETING" : true;
+  if (senderRes.status === "invalid_sender") {
+    return {
+      ok: false,
+      total: 0,
+      eligibleNow: 0,
+      dispositions: { eligibleNow: 0, internalCooldown: 0, providerReassessment: 0, campaignSuppressed: 0, permanentlyExcluded: 0, needsReview: 0 },
+      marketingGap: {
+        count: 0,
+        scope,
+        effectiveSenderId: null,
+        effectiveSenderLabel: null,
+        thisNumberCount: 0,
+        otherNumberCount: 0,
+        unattributedCount: 0,
+        earliestUnlockAt: null,
+        latestUnlockAt: null,
+        buckets: [],
+      },
+      metaHoldback: { count: 0, explanation: "" },
+      excluded: { total: 0, optedOut: 0, unreachable: 0, invalidPhone: 0, dormant: 0 },
+      unread: 0,
+      testIds: [],
+      senderResolutionError: senderRes.reason,
+    };
+  }
+  const effectiveSenderId = senderRes.status === "resolved" ? senderRes.number.id : null;
+  const effectiveSenderLabel = senderRes.status === "resolved" ? senderRes.number.label : null;
 
   const pick = decodeTags(audienceTag);
   let audienceBase: Prisma.CustomerWhereInput = { clientId, deletedAt: null };
@@ -560,7 +613,18 @@ export async function partitionAudienceDetailed(
         permanentlyExcluded: excludedTotal,
         needsReview: 0,
       },
-      marketingGap: { count: 0, earliestUnlockAt: null, latestUnlockAt: null, buckets: [] },
+      marketingGap: {
+        count: 0,
+        scope,
+        effectiveSenderId,
+        effectiveSenderLabel,
+        thisNumberCount: 0,
+        otherNumberCount: 0,
+        unattributedCount: 0,
+        earliestUnlockAt: null,
+        latestUnlockAt: null,
+        buckets: [],
+      },
       metaHoldback: { count: 0, explanation: "No customers held back by Meta." },
       excluded: { total: excludedTotal, optedOut: optedOutCount, unreachable: unreachableCount, invalidPhone: invalidPhoneCount, dormant: dormantCount },
       unread: 0,
@@ -570,6 +634,9 @@ export async function partitionAudienceDetailed(
 
   // 2. Marketing gap, Meta holdback, and unread suppression on valid candidates
   let gapCount = 0;
+  let thisNumberCount = 0;
+  let otherNumberCount = 0;
+  let unattributedCount = 0;
   let meta131049Count = 0;
   let meta130472Count = 0;
   let unreadSuppressedCount = 0;
@@ -590,23 +657,38 @@ export async function partitionAudienceDetailed(
         sentAt: { gte: gapCutoff },
         template: { category: "MARKETING" },
       },
-      select: { customerId: true, sentAt: true },
+      select: { customerId: true, sentAt: true, senderId: true },
       orderBy: { sentAt: "asc" },
     });
 
-    const gapCustomerMap = new Map<string, Date>();
+    const senderListByCustomer = new Map<string, (string | null)[]>();
+    const latestActiveGapMap = new Map<string, Date>();
     for (const m of recentGapMessages) {
-      if (m.customerId && m.sentAt) {
-        const prev = gapCustomerMap.get(m.customerId);
-        if (!prev || m.sentAt > prev) {
-          gapCustomerMap.set(m.customerId, m.sentAt);
-        }
+      if (!m.customerId || !m.sentAt) continue;
+      const arr = senderListByCustomer.get(m.customerId) ?? [];
+      arr.push(m.senderId ?? null);
+      senderListByCustomer.set(m.customerId, arr);
+
+      const countsForScope =
+        scope === "PORTFOLIO" || !effectiveSenderId || m.senderId === effectiveSenderId || m.senderId === null;
+      if (countsForScope) {
+        const prevActive = latestActiveGapMap.get(m.customerId);
+        if (!prevActive || m.sentAt > prevActive) latestActiveGapMap.set(m.customerId, m.sentAt);
       }
     }
-    gapCount = gapCustomerMap.size;
+
+    for (const [, sids] of senderListByCustomer) {
+      const bucket = classifyGapSource(sids, effectiveSenderId);
+      if (bucket === "this_number") thisNumberCount++;
+      else if (bucket === "unattributed") unattributedCount++;
+      else if (bucket === "other_number") otherNumberCount++;
+    }
+
+    const blockingGapMap = latestActiveGapMap;
+    gapCount = blockingGapMap.size;
 
     if (gapCount > 0) {
-      const unlockDates = Array.from(gapCustomerMap.values()).map(
+      const unlockDates = Array.from(blockingGapMap.values()).map(
         (sentAt) => new Date(sentAt.getTime() + gapHours * 3_600_000)
       );
       unlockDates.sort((a, b) => a.getTime() - b.getTime());
@@ -630,8 +712,8 @@ export async function partitionAudienceDetailed(
       if (b72 > 0) buckets.push({ label: "48 to 72 hours", count: b72 });
     }
 
-    // Meta holdback: candidates NOT in gapCustomerMap
-    const nonGapCandidateIds = validCandidateIds.filter((id) => !gapCustomerMap.has(id));
+    // Meta holdback (131049 / 130472) is ALWAYS customer-wide across all numbers (NEVER filtered by senderId)
+    const nonGapCandidateIds = validCandidateIds.filter((id) => !blockingGapMap.has(id));
     if (nonGapCandidateIds.length > 0) {
       const [held131049, held130472] = await Promise.all([
         db.message.findMany({
@@ -686,6 +768,12 @@ export async function partitionAudienceDetailed(
     },
     marketingGap: {
       count: gapCount,
+      scope,
+      effectiveSenderId,
+      effectiveSenderLabel,
+      thisNumberCount,
+      otherNumberCount,
+      unattributedCount,
       earliestUnlockAt,
       latestUnlockAt,
       buckets,

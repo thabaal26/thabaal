@@ -2,7 +2,8 @@
 
 import { revalidatePath } from "next/cache";
 import { db } from "@/lib/db";
-import { cleanValues, readFields, readValues } from "@/lib/custom-fields";
+import { cleanValues, readFields } from "@/lib/custom-fields";
+import { atomicMergeCustomerExtraInTx, atomicResolveAutomationCapture } from "@/lib/customer-extra-store";
 import { kickSheetSync } from "@/lib/gsheet/sync";
 import { formatPhone, MAX_NUMBERS, readPhones } from "@/lib/phone";
 import { numbersNote, otherNumbers, setOtherNumbers } from "@/lib/linked-numbers";
@@ -89,6 +90,7 @@ export async function updateChatCustomerProfile(
 
   const updateData: Record<string, unknown> = {};
   const fieldErrors: Record<string, string> = {};
+  let pendingExtraPatch: { definedFieldKeys: string[]; flatPatch: Record<string, string> } | null = null;
 
   if (input.profile) {
     if (input.profile.name !== undefined) {
@@ -133,10 +135,10 @@ export async function updateChatCustomerProfile(
       if ("error" in checked) {
         fieldErrors.extra = checked.error;
       } else {
-        const kept = Object.fromEntries(
-          Object.entries(readValues(existing.extra)).filter(([k]) => !fields.some((f) => f.key === k)),
-        );
-        updateData.extra = { ...kept, ...checked.values };
+        pendingExtraPatch = {
+          definedFieldKeys: fields.map((f) => f.key),
+          flatPatch: checked.values,
+        };
       }
     }
   }
@@ -214,11 +216,27 @@ export async function updateChatCustomerProfile(
     return { ok: false, message: firstErr, fieldErrors };
   }
 
-  if (Object.keys(updateData).length === 0 && linkedOthers === null) {
+  if (Object.keys(updateData).length === 0 && !pendingExtraPatch && linkedOthers === null) {
     return { ok: true, message: "No changes to save.", updatedAt: existing.updatedAt.toISOString() };
   }
 
   const saved = await db.$transaction(async (tx) => {
+    if (pendingExtraPatch) {
+      const merged = await atomicMergeCustomerExtraInTx(tx, {
+        clientId: existing.clientId,
+        customerId: existing.id,
+        definedFieldKeys: pendingExtraPatch.definedFieldKeys,
+        flatPatch: pendingExtraPatch.flatPatch,
+        removeUnsetDefinedKeys: true,
+        expectedUpdatedAt: input.expectedUpdatedAt ? new Date(input.expectedUpdatedAt) : null,
+        extraScalarUpdates: updateData,
+      });
+      if (!merged.ok) {
+        throw new Error("CONCURRENT_UPDATE");
+      }
+      return { id: existing.id, updatedAt: merged.updatedAt };
+    }
+
     // Re-check ownership & concurrency atomically inside the transaction
     const guard = await tx.customer.updateMany({
       where: {
@@ -261,5 +279,64 @@ export async function updateChatCustomerProfile(
     ok: true,
     message: `Saved profile updates.${linkNote}`,
     updatedAt: saved.updatedAt.toISOString(),
+  };
+}
+
+/** Resolves a chatbot-captured field or conflict inside Customer.extra.automation with CAS & row locking. */
+export async function resolveAutomationCaptureAction(input: {
+  customerId: string;
+  fieldKey: string;
+  decision: "CONFIRM_PENDING" | "KEEP_EXISTING" | "DISMISS_PENDING" | "MARK_VERIFIED";
+  expectedPendingValue?: string | null;
+  expectedValue?: string | null;
+}): Promise<UpdateChatCustomerProfileResult> {
+  const scope = await getScope();
+  if (scope.planLocked) return { ok: false, message: PLAN_LOCKED_MESSAGE };
+  if (!scope.canOperate) {
+    return { ok: false, message: "Your login can view chats but cannot verify customer fields." };
+  }
+
+  const customer = await db.customer.findFirst({
+    where: { id: input.customerId, ...owned(scope) },
+    select: { id: true, clientId: true, client: { select: { customFields: true } } },
+  });
+  if (!customer) return { ok: false, message: "Customer not found." };
+
+  const res = await atomicResolveAutomationCapture({
+    clientId: customer.clientId,
+    customerId: customer.id,
+    fieldKey: input.fieldKey,
+    decision: input.decision,
+    expectedPendingValue: input.expectedPendingValue,
+    expectedValue: input.expectedValue,
+    tenantCustomFields: readFields(customer.client.customFields, "customer"),
+  });
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      message:
+        res.reason === "STALE_CONFLICT"
+          ? "This captured value was updated elsewhere just now. Refresh to view the latest details."
+          : "Captured field record not found.",
+    };
+  }
+
+  try {
+    revalidatePath("/dashboard/replies");
+    revalidatePath("/dashboard/customers");
+    revalidatePath(`/dashboard/customers/${customer.id}`);
+  } catch {}
+  kickSheetSync(customer.clientId);
+
+  return {
+    ok: true,
+    message:
+      input.decision === "CONFIRM_PENDING"
+        ? "Confirmed updated value from chatbot."
+        : input.decision === "MARK_VERIFIED"
+          ? "Marked chatbot detail verified."
+          : "Kept existing CRM detail and cleared pending alert.",
+    updatedAt: res.updatedAt,
   };
 }

@@ -6,7 +6,7 @@
 import type { ClientPlanPreset } from "./client-sections";
 import type { CustomField } from "./custom-fields";
 
-export type BusinessTypeId = "retail" | "restaurant" | "service" | "wholesale" | "other";
+export type BusinessTypeId = "retail" | "pharmacy" | "restaurant" | "service" | "consulting" | "wholesale" | "other";
 
 export type BusinessType = {
   id: BusinessTypeId;
@@ -27,6 +27,16 @@ export const BUSINESS_TYPES: readonly BusinessType[] = [
     starterFields: [{ key: "birthday", label: "Birthday", type: "date", on: "customer" }],
   },
   {
+    id: "pharmacy",
+    label: "Pharmacy / medical store",
+    description: "Collects prescription photos or PDFs, medicine enquiries and local deliveries.",
+    preset: "full",
+    starterFields: [
+      { key: "doctor_name", label: "Doctor name", type: "text", on: "order" },
+      { key: "prescription_ref", label: "Prescription note", type: "text", on: "order" },
+    ],
+  },
+  {
     id: "restaurant",
     label: "Restaurant / food",
     description: "Menu orders, delivery or pickup, and offers.",
@@ -44,6 +54,16 @@ export const BUSINESS_TYPES: readonly BusinessType[] = [
     starterFields: [
       { key: "preferred_time", label: "Preferred time", type: "text", on: "customer" },
       { key: "last_visit", label: "Last visit", type: "date", on: "customer" },
+    ],
+  },
+  {
+    id: "consulting",
+    label: "Finance / consulting / agency",
+    description: "Shares service brochures, collects KYC/PDF documents and books callbacks.",
+    preset: "templates_campaigns",
+    starterFields: [
+      { key: "service_type", label: "Service needed", type: "text", on: "customer" },
+      { key: "document_status", label: "Documents status", type: "select", options: ["Pending", "Received", "Verified"], on: "customer" },
     ],
   },
   {

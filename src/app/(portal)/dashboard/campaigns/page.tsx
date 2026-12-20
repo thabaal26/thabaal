@@ -6,6 +6,8 @@ import { templateLabel } from "@/lib/plain-error";
 import { computeNextRun, DAYS } from "@/lib/schedule";
 import { getScope, owned } from "@/lib/session";
 import { INDIA_GST_RATE, RATES, spendSummary } from "@/lib/spend";
+import { resolveEffectiveSender } from "@/lib/senders";
+import { buildMarketingGapPolicy } from "@/lib/marketing-gap";
 import { alreadyReachedWhere, campaignAudienceWhere, offerSkipWhere } from "@/lib/audiences";
 import { readPaySettings, waPayOn } from "@/lib/pay-settings";
 import { Automations } from "./automations";
@@ -46,7 +48,7 @@ export default async function CampaignsPage() {
     db.campaign.findMany({
       where: owned(scope),
       include: {
-        client: { select: { name: true, quietFrom: true, quietTo: true, marketingGapHours: true } },
+        client: { select: { name: true, quietFrom: true, quietTo: true, marketingGapHours: true, marketingGapScope: true } },
         template: { select: { id: true, name: true, status: true, category: true, body: true, buttons: true } },
         runs: { orderBy: { startedAt: "desc" }, take: 1 },
         _count: { select: { runs: true } },
@@ -134,11 +136,18 @@ export default async function CampaignsPage() {
         const isMarketing = c.template.category === "MARKETING";
         const audienceWhereClause = await campaignAudienceWhere(c.clientId, c.audienceTag?.trim() || null, c, { requirePositiveConsent: isMarketing });
         const at = c.nextRunAt && c.nextRunAt > now ? c.nextRunAt : now;
+        const senderRes = await resolveEffectiveSender(c.clientId, c.senderId);
+        const gapPolicy = buildMarketingGapPolicy({
+          scope: c.client.marketingGapScope,
+          effectiveSenderId: senderRes.status === "resolved" ? senderRes.number.id : null,
+          gapHours: c.client.marketingGapHours,
+          evaluatedAt: at,
+        });
         const skip =
           s === "scheduled"
             ? [
-                ...(c.template.category === "MARKETING" ? [offerSkipWhere(c.client.marketingGapHours, at)] : []),
-                ...(c.scheduleType === "ONCE" && c._count.runs ? [alreadyReachedWhere(c.id, at)] : []),
+                ...(c.template.category === "MARKETING" ? [offerSkipWhere(gapPolicy.gapHours, at, gapPolicy)] : []),
+                ...(c.scheduleType === "ONCE" && c._count.runs ? [alreadyReachedWhere(c.id, at, c.originCampaignId)] : []),
               ]
             : [];
         // Both counts together; a failure in either falls back as before.

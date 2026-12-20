@@ -8,6 +8,7 @@ import { INACTIVE_TAG } from "./schedule";
 import { SKIP_CODES, SKIP_DAYS } from "./held";
 import { withSamePerson } from "./linked-numbers";
 import { cleanSegments, segmentCustomerIds } from "./engagement-segments";
+import { marketingGapMessageSenderWhere, type MarketingGapPolicy } from "./marketing-gap";
 
 // Saved audiences: a named filter over a client's customers that campaigns can send to.
 // Campaigns store it as audienceTag "aud:<id>"; tags work too (see src/lib/audience-tags.ts).
@@ -170,11 +171,25 @@ export async function campaignAudienceWhere(
 
 /**
  * Customers a campaign starting at `at` would skip at send time (lib/dispatcher.ts): they got an offer within the
- * business's gap between offers, or Meta held one back from them lately (lib/held.ts).
+ * business's gap between offers (respecting PORTFOLIO vs PER_NUMBER scope), or Meta held one back from them lately (lib/held.ts).
+ * Meta 131049/130472 holdbacks are ALWAYS global across all sender numbers.
  */
-export function offerSkipWhere(gapHours: number, at: Date): Prisma.CustomerWhereInput {
-  const recent: Prisma.MessageWhereInput[] = [{ status: "FAILED", errorCode: { in: SKIP_CODES }, failedAt: { gt: new Date(at.getTime() - SKIP_DAYS * DAY) } }];
-  if (gapHours > 0) recent.push({ status: { in: ["SENT", "DELIVERED", "READ"] }, sentAt: { gte: new Date(at.getTime() - gapHours * 3_600_000) }, template: { category: "MARKETING" } });
+export function offerSkipWhere(
+  gapHours: number,
+  at: Date,
+  policy?: Pick<MarketingGapPolicy, "mode" | "effectiveSenderId"> | null,
+): Prisma.CustomerWhereInput {
+  const recent: Prisma.MessageWhereInput[] = [
+    { status: "FAILED", errorCode: { in: SKIP_CODES }, failedAt: { gt: new Date(at.getTime() - SKIP_DAYS * DAY) } },
+  ];
+  if (gapHours > 0) {
+    recent.push({
+      status: { in: ["SENT", "DELIVERED", "READ"] },
+      sentAt: { gte: new Date(at.getTime() - gapHours * 3_600_000) },
+      template: { category: "MARKETING" },
+      ...marketingGapMessageSenderWhere(policy),
+    });
+  }
   return { messages: { some: { OR: recent } } };
 }
 
@@ -182,13 +197,29 @@ export function offerSkipWhere(gapHours: number, at: Date): Prisma.CustomerWhere
 export const RESUME_WITHIN_DAYS = 7;
 
 /**
- * Customers this campaign already reached lately (Meta accepted its message in the last RESUME_WITHIN_DAYS). A
- * one-time campaign sent again soon, say after it was stopped, goes only to the rest: nobody gets the same offer
- * twice. Reused later (a new date next month), it goes to everyone again.
+ * Customers this campaign (or its split-child origin family) already reached lately (Meta accepted its message in the last RESUME_WITHIN_DAYS).
+ * Prevents resending the same ONCE offer if a campaign's senderId changes or a recipient is moved into a split child draft.
  */
-export function alreadyReachedWhere(campaignId: string, now = new Date()): Prisma.CustomerWhereInput {
+export function alreadyReachedWhere(
+  campaignId: string,
+  now = new Date(),
+  originCampaignId?: string | null,
+): Prisma.CustomerWhereInput {
   const since = new Date(now.getTime() - RESUME_WITHIN_DAYS * DAY);
-  return { messages: { some: { status: { in: ["SENT", "DELIVERED", "READ"] }, sentAt: { gte: since }, run: { campaignId } } } };
+  const familyId = originCampaignId?.trim() || campaignId;
+  return {
+    messages: {
+      some: {
+        status: { in: ["SENT", "DELIVERED", "READ"] },
+        sentAt: { gte: since },
+        run: {
+          campaign: {
+            OR: [{ id: familyId }, { originCampaignId: familyId }, { id: campaignId }],
+          },
+        },
+      },
+    },
+  };
 }
 
 /** The customer filter for a campaign's audienceTag alone. */

@@ -8,7 +8,8 @@ import { fmtDate } from "@/lib/format";
 import { allowance } from "@/lib/limits";
 import { deliver, getSettings, readiness, templateSendable, wahaConfig } from "@/lib/provider";
 import { applyFailure, quietUntil, recentlyMarketed } from "@/lib/rules";
-import { senderFor } from "@/lib/senders";
+import { resolveEffectiveSender, senderFor } from "@/lib/senders";
+import { buildMarketingGapPolicy } from "@/lib/marketing-gap";
 import { getScope, owned, requireManager, PLAN_LOCKED_MESSAGE } from "@/lib/session";
 import { sendImage, sendText, WahaError } from "@/lib/waha";
 import { sendMediaMessage, sendTextMessage } from "@/lib/whatsapp";
@@ -46,7 +47,10 @@ export async function sendToCustomer(
   const settings = await getSettings();
   if (!templateSendable(settings, t)) return { ok: false, message: "Only templates approved by Meta can be sent." };
 
-  const { number, cfg } = await senderFor(customer.clientId, senderId);
+  const senderRes = await resolveEffectiveSender(customer.clientId, senderId);
+  if (senderRes.status === "invalid_sender") return { ok: false, message: senderRes.reason };
+  const number = senderRes.status === "resolved" ? senderRes.number : null;
+  const cfg = senderRes.status === "resolved" ? senderRes.cfg : (await senderFor(customer.clientId, null)).cfg;
   // Meta only sends a template from numbers in the account that approved it.
   if (settings.provider === "META" && t.businessAccountId && number && t.businessAccountId !== number.businessAccountId)
     return { ok: false, message: "That template belongs to a different WhatsApp account. Pick a number from the same account." };
@@ -66,8 +70,21 @@ export async function sendToCustomer(
   if (t.category === "MARKETING" && !force) {
     const resume = quietUntil(customer.client);
     if (resume) return { ok: false, soft: true, message: `It's quiet hours (marketing is held until ${fmtDate(resume, "h:mm a")}). Send anyway?` };
-    const last = (await recentlyMarketed([customer.id], customer.client.marketingGapHours)).get(customer.id);
-    if (last) return { ok: false, soft: true, message: `${customer.name} already got an offer on ${fmtDate(last, "d MMM, h:mm a")}. Send another anyway?` };
+    const gapPolicy = buildMarketingGapPolicy({
+      scope: customer.client.marketingGapScope,
+      effectiveSenderId: number?.id ?? null,
+      gapHours: customer.client.marketingGapHours,
+    });
+    const last = (await recentlyMarketed([customer.id], gapPolicy.gapHours, gapPolicy)).get(customer.id);
+    if (last) {
+      return {
+        ok: false,
+        soft: true,
+        message: gapPolicy.mode === "PER_NUMBER"
+          ? `${customer.name} already got an offer from this number on ${fmtDate(last, "d MMM, h:mm a")}. Send another anyway?`
+          : `${customer.name} already got an offer on ${fmtDate(last, "d MMM, h:mm a")}. Send another anyway?`,
+      };
+    }
   }
 
   if (t.category !== "AUTHENTICATION") {

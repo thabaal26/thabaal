@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
-import { fromZonedTime } from "date-fns-tz";
+import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { db } from "../../src/lib/db";
 import {
   autoRenewView,
@@ -497,7 +497,8 @@ describe("Razorpay Auto-Pay Subscription Cancellation & Lifecycle Acceptance", (
     assert.ok(view);
     assert.equal(view?.plan, "growth");
     assert.equal(view?.cycle, "y");
-    // Verify mapped paidThroughDate is the Growth purchase, not the expired Starter one
-    assert.ok(view?.paidThroughLabel?.includes("2026") || view?.paidThroughLabel?.includes("Nov") || view?.paidThroughLabel?.includes("Dec"));
+    // Verify mapped paidThroughDate matches the Growth purchase cleanly across year boundaries
+    const expectedGrowthDate = formatInTimeZone(growthEnds, TZ, "d MMM yyyy");
+    assert.ok(view?.paidThroughLabel?.includes(expectedGrowthDate));
   });
 });

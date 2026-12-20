@@ -197,7 +197,7 @@ html.dark .thabaal-portal .wa-card-btn:hover{background-color:rgba(255,255,255,.
 
 /* ── Composer ── */
 .thabaal-portal .wa-comp{position:relative;background:var(--wa-bar);border-top:1px solid var(--line);padding:6px 10px 8px}
-.thabaal-portal .wa-qr{display:flex;gap:6px;overflow-x:auto;padding:2px 0 6px;scrollbar-width:none}
+.thabaal-portal .wa-qr{display:flex;flex-wrap:wrap;gap:6px;padding:2px 0 6px}
 .thabaal-portal .wa-qc{flex:none;display:inline-flex;align-items:center;gap:6px;min-height:30px;padding:3px 11px;border-radius:999px;border:1px solid var(--line);background:var(--card);color:var(--fg);font-size:13px;font-weight:600;cursor:pointer;text-decoration:none;white-space:nowrap}
 .thabaal-portal .wa-qc:hover{border-color:var(--mango)}
 .thabaal-portal .wa-qc:disabled{opacity:.6;cursor:default}

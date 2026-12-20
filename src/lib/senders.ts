@@ -19,6 +19,56 @@ export function numberConfig(n: Pick<WhatsAppNumber, "token" | "phoneNumberId" |
   return waConfig(n ? { token: n.token ?? clientToken, phoneNumberId: n.phoneNumberId, businessAccountId: n.businessAccountId } : null);
 }
 
+export type EffectiveSenderResolution =
+  | {
+      status: "resolved";
+      clientId: string;
+      number: WhatsAppNumber;
+      cfg: ReturnType<typeof waConfig>;
+    }
+  | {
+      status: "missing_default";
+      reason: string;
+    }
+  | {
+      status: "invalid_sender";
+      reason: string;
+    };
+
+/**
+ * Strictly resolves the effective WhatsAppNumber for a client:
+ * - explicit requestedSenderId: verifies existence AND clientId ownership (NEVER falls back to default if foreign/deleted).
+ * - null/empty requestedSenderId: picks the tenant's default number (else missing_default).
+ */
+export async function resolveEffectiveSender(
+  clientId: string,
+  requestedSenderId?: string | null,
+): Promise<EffectiveSenderResolution> {
+  const cleanId = requestedSenderId?.trim() || null;
+  const client = await db.client.findUnique({ where: { id: clientId }, select: { waToken: true } });
+  const token = client?.waToken ?? null;
+
+  if (cleanId) {
+    const number = await db.whatsAppNumber.findUnique({ where: { id: cleanId } });
+    if (!number || number.clientId !== clientId) {
+      return {
+        status: "invalid_sender",
+        reason: "Selected WhatsApp number does not exist or belongs to another workspace.",
+      };
+    }
+    return { status: "resolved", clientId, number, cfg: numberConfig(number, token) };
+  }
+
+  const numbers = await clientNumbers(clientId);
+  if (!numbers.length) {
+    return {
+      status: "missing_default",
+      reason: "No WhatsApp sender number is connected for this workspace.",
+    };
+  }
+  return { status: "resolved", clientId, number: numbers[0], cfg: numberConfig(numbers[0], token) };
+}
+
 /** The number to send from: the chosen one, else the client's default. Without one the config is not connected. */
 export function senderFor(clientId: string, senderId?: string | null) {
   return memo(`sender:${clientId}:${senderId ?? ""}`, async () => {

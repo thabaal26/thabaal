@@ -87,6 +87,8 @@ model Client {
   supportPhone          String?
   /// Hours a customer must wait between marketing messages; 0 turns the rule off.
   marketingGapHours     Int                    @default(72)
+  /// Scope of Thabaal's internal marketing gap: PORTFOLIO (shared across all numbers, safest default) | PER_NUMBER (independent per sender number; never bypasses opt-out, unreachable, or Meta 131049/130472).
+  marketingGapScope     String                 @default("PORTFOLIO")
   /// Engagement segments (lib/engagement-segments.ts): a tap, reply or order within this many days = Super active.
   engagementDays        Int                    @default(90)
   /// This many offers delivered in a row with no tap, reply or order after them = Inactive (low engagement).
@@ -94,6 +96,26 @@ model Client {
   /// Automatic actions for button taps (lib/engine): legacy = today's built-in replies only; shadow = also log what
   /// the business's button mappings would do; engine = mapped buttons run their saved action.
   automationMode        String                 @default("legacy")
+  /// Preferred automatic reply language (AUTO | EN | TA | TANGLISH).
+  automationLocale      String                 @default("AUTO")
+  /// Independent global localization identity (V3-A): ISO 3166-1 country, BCP 47 locale, ISO 4217 currency, IANA timezone.
+  countryCode           String                 @default("IN")
+  defaultLocale         String                 @default("en-IN")
+  defaultCurrency       String                 @default("INR")
+  timezone              String                 @default("Asia/Kolkata")
+  enabledLocales        String[]               @default(["en-IN", "ta-IN"])
+  /// Opt-in FAQ LLM polish strictly grounded on BotKnowledgeItem (false by default per privacy policy).
+  tenantLlmEnabled      Boolean                @default(false)
+  /// Per-tenant AI safety & noisy-neighbor quotas (V3-B1) + Privacy-gated Voice STT (V3-B2).
+  aiDailyTokenLimit     Int                    @default(50000)
+  aiRpmLimit            Int                    @default(20)
+  aiMaxConcurrent       Int                    @default(3)
+  voiceTranscriptionEnabled Boolean            @default(false)
+  voiceSttProvider      String                 @default("GROQ_WHISPER")
+  voiceDailyMinutesLimit Int                   @default(30)
+  voicePolicyVersion    String?
+  /// Enabled vertical blueprint keys configured for this workspace.
+  enabledBlueprints     String[]               @default([])
   /// After staff type in Chats, automatic replies stay quiet this long (minutes).
   staffPauseMinutes     Int                    @default(120)
   /// No marketing sends between these HH:mm times (IST); null turns quiet hours off.
@@ -168,6 +190,15 @@ model Client {
   metaApps              MetaAppCredential[]
   whatsAppConnections   WhatsAppConnection[]
   sentTemplateSnapshots SentTemplateSnapshot[]
+  botFlows              BotFlow[]
+  botFlowVersions       BotFlowVersion[]
+  botNodeMetrics        BotNodeMetric[]
+  botSandboxTokens      BotSandboxToken[]
+  botKnowledge          BotKnowledgeItem[]
+  botKnowledgeChunks    BotKnowledgeChunk[]
+  tenantAiUsages        TenantAiUsage[]
+  httpConnections       TenantHttpConnection[]
+  botScheduledJobs      BotScheduledJob[]
 }
 
 /// One sending number on Meta's Cloud API. Templates belong to its WhatsApp Business
@@ -191,6 +222,8 @@ model WhatsAppNumber {
   /// Our own lower limit while warming a new number up; null follows Meta's tier.
   dailyCap          Int?
   statusCheckedAt   DateTime?
+  /// Encrypted PEM RSA private key for Meta WhatsApp Flows data-exchange endpoint (V3-C).
+  flowPrivateKeyEnc String?
   createdAt         DateTime            @default(now())
   connectionId      String?
   connection        WhatsAppConnection? @relation(fields: [connectionId], references: [id], onDelete: SetNull)
@@ -443,6 +476,8 @@ model Campaign {
   /// Number to send from; null uses the client's default number.
   senderId        String?
   sender          WhatsAppNumber? @relation(fields: [senderId], references: [id], onDelete: SetNull)
+  /// Origin campaign ID for split-child drafts (ensures ONCE dedupe spans parent + split children).
+  originCampaignId String?
   audienceTag     String? // null = all opted-in customers
   /// Customers added by hand on top of "Send to", and customers left out of it (campaign form).
   includeIds      String[]        @default([])
@@ -490,8 +525,12 @@ model CampaignRun {
   completedAt  DateTime?
   /// Batches in a row that Meta throttled (130429/80007/4) or was briefly down: the next try waits longer each time
   /// (lib/meta-errors.ts throttleDelayMinutes); a batch that sends resets it.
-  throttles    Int       @default(0)
-  messages     Message[]
+  throttles                 Int       @default(0)
+  /// Immutable effective sender & marketing gap snapshots frozen when the run starts.
+  effectiveSenderId         String?
+  marketingGapScopeSnapshot String?
+  marketingGapHoursSnapshot Int?
+  messages                  Message[]
 
   @@unique([campaignId, scheduledFor])
   @@index([status, nextBatchAt])
@@ -1157,19 +1196,28 @@ model InboundEvent {
 
 /// A customer's chat state for automation (lib/engine): staff can pause automatic replies, and resume them.
 model Conversation {
-  id          String    @id @default(cuid())
-  clientId    String
-  client      Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
-  customerId  String    @unique
-  customer    Customer  @relation(fields: [customerId], references: [id], onDelete: Restrict)
+  id             String    @id @default(cuid())
+  clientId       String
+  client         Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  customerId     String    @unique
+  customer       Customer  @relation(fields: [customerId], references: [id], onDelete: Restrict)
   /// Automatic replies are off until then (a far date = until someone resumes them).
-  pausedUntil DateTime?
-  pausedBy    String?
+  pausedUntil    DateTime?
+  pausedBy       String?
   /// Staff messages before this don't pause automatic replies any more.
-  resumedAt   DateTime?
-  updatedAt   DateTime  @updatedAt
+  resumedAt      DateTime?
+  /// Active multi-step flow session (locked via SELECT ... FOR UPDATE on webhook events).
+  activeFlowId   String?
+  activeFlow     BotFlow?  @relation(fields: [activeFlowId, clientId], references: [id, clientId], onDelete: NoAction)
+  activeNodeId   String?
+  flowState      Json?
+  flowExpiresAt  DateTime?
+  flowRetryCount Int       @default(0)
+  updatedAt      DateTime  @updatedAt
 
   @@index([clientId])
+  @@index([clientId, flowExpiresAt])
+  @@index([activeFlowId, clientId])
 }
 
 /// What a template's quick-reply button does when tapped (lib/engine), saved by the business. The button is found by
@@ -1194,7 +1242,7 @@ model ButtonAction {
   @@index([clientId])
 }
 
-/// What the engine decided for a tap (lib/engine): in shadow mode only logged, in engine mode also done.
+/// What the engine decided for a tap or flow trigger (lib/engine): in shadow mode only logged, in engine mode also done.
 model EngineDecision {
   id         String   @id @default(cuid())
   clientId   String
@@ -1202,6 +1250,8 @@ model EngineDecision {
   inboundId  String
   templateId String?
   buttonKey  String?
+  flowId     String?
+  nodeId     String?
   action     String
   mode       String
   executed   Boolean  @default(false)
@@ -1210,6 +1260,196 @@ model EngineDecision {
 
   @@unique([inboundId])
   @@index([clientId, createdAt])
+}
+
+/// Multi-tenant guided chatbot flow definition with immutable published snapshot per active session.
+model BotFlow {
+  id             String         @id @default(cuid())
+  clientId       String
+  client         Client         @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  name           String
+  /// KEYWORD | GREETING | BUTTON | MEDIA_DIRECT | DEFAULT_MENU
+  triggerType    String
+  keywords       String[]       @default([])
+  /// exact | contains
+  matchMode      String         @default("contains")
+  /// DRAFT | PUBLISHED | PAUSED
+  status         String         @default("DRAFT")
+  priority       Int            @default(100)
+  draftGraph     Json
+  publishedGraph Json?
+  version        Int            @default(1)
+  publishedAt    DateTime?
+  publishedById  String?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @updatedAt
+  conversations  Conversation[]
+  versions       BotFlowVersion[]
+
+  @@unique([id, clientId])
+  @@index([clientId, status, priority])
+}
+
+/// Immutable published snapshot history for safe session pinning and 1-click rollback (V3-0).
+model BotFlowVersion {
+  id             String   @id @default(cuid())
+  clientId       String
+  client         Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  flowId         String
+  flow           BotFlow  @relation(fields: [flowId], references: [id], onDelete: Cascade)
+  version        Int
+  graphHash      String
+  publishedGraph Json
+  translations   Json?
+  assetManifest  String[] @default([])
+  publishedById  String?
+  createdAt      DateTime @default(now())
+
+  @@unique([flowId, version])
+  @@index([clientId, flowId, createdAt])
+}
+
+/// Append-only per-node workflow telemetry decoupled from EngineDecision @@unique([inboundId]) (V3-0).
+model BotNodeMetric {
+  id             String   @id @default(cuid())
+  clientId       String
+  client         Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  flowId         String
+  flowVersion    Int
+  nodeId         String
+  sessionId      String
+  inboundEventId String?
+  /// NODE_ENTERED | NODE_COMPLETED | BUTTON_SELECTED | VALIDATION_FAILED | NODE_FAILED | FLOW_COMPLETED | HANDOFF
+  event          String
+  idempotencyKey String   @unique
+  locale         String?
+  metadata       Json?
+  occurredAt     DateTime @default(now())
+
+  @@index([clientId, flowId, flowVersion, nodeId, occurredAt])
+  @@index([clientId, sessionId])
+}
+
+/// Server-side nonced real-phone Draft Sandbox session attempts (no raw token stored, V3-A).
+model BotSandboxToken {
+  id                 String    @id @default(cuid())
+  clientId           String
+  client             Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  flowId             String
+  draftVersion       Int
+  managerUserId      String
+  allowedTesterPhone String
+  tokenHash          String    @unique
+  sessionState       Json?
+  consumedAt         DateTime?
+  expiresAt          DateTime
+  createdAt          DateTime  @default(now())
+
+  @@index([clientId, allowedTesterPhone, expiresAt])
+}
+
+/// Strictly tenant-scoped verified FAQ/Policy entries referenced deterministically or by opt-in AI assist.
+model BotKnowledgeItem {
+  id           String   @id @default(cuid())
+  clientId     String
+  client       Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  question     String
+  keywords     String[] @default([])
+  answer       String
+  /// Internal PortalUploadedImage asset id (never an ephemeral signed URL).
+  mediaAssetId String?
+  /// EN | TA | TANGLISH
+  locale       String   @default("EN")
+  enabled      Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  @@index([clientId, enabled, locale])
+}
+
+/// Strictly tenant-scoped indexed knowledge chunks for grounded hybrid FAQ & AI Agent retrieval (V3-B1).
+model BotKnowledgeChunk {
+  id             String    @id @default(cuid())
+  clientId       String
+  client         Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  sourceItemId   String?
+  sourceVersion  Int       @default(1)
+  languageTag    String    @default("en-IN")
+  chunkIndex     Int       @default(0)
+  content        String
+  contentHash    String
+  searchTokens   String[]  @default([])
+  /// PUBLIC | INTERNAL | SENSITIVE
+  classification String    @default("PUBLIC")
+  enabled        Boolean   @default(true)
+  expiresAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@unique([clientId, contentHash])
+  @@index([clientId, languageTag, enabled])
+  @@index([searchTokens], type: Gin)
+}
+
+/// Per-tenant atomic reserve-first AI & Voice STT quota usage ledger (V3-B1 / V3-B2).
+model TenantAiUsage {
+  id             String   @id @default(cuid())
+  clientId       String
+  client         Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  quotaDate      String   // UTC YYYY-MM-DD
+  requestCount   Int      @default(0)
+  windowStartedAt DateTime @default(now())
+  windowRequests Int      @default(0)
+  reservedTokens Int      @default(0)
+  actualTokens   Int      @default(0)
+  activeInFlight Int      @default(0)
+  voiceSeconds   Int      @default(0)
+  updatedAt      DateTime @updatedAt
+
+  @@unique([clientId, quotaDate])
+}
+
+/// Pre-registered external HTTPS connector allowlisted per tenant (V3-C SSRF/DNS-rebinding safe).
+model TenantHttpConnection {
+  id              String   @id @default(cuid())
+  clientId        String
+  client          Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  name            String
+  allowedHosts    String[] @default([])
+  allowedMethods  String[] @default(["POST"])
+  encryptedSecret String?
+  active          Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@unique([clientId, name])
+  @@index([clientId, active])
+}
+
+/// Durable async delay continuation queue polled safely via PostgreSQL FOR UPDATE SKIP LOCKED (V3-C).
+model BotScheduledJob {
+  id             String    @id @default(cuid())
+  clientId       String
+  client         Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  conversationId String
+  customerId     String
+  flowId         String
+  flowVersion    Int
+  nodeId         String
+  sessionId      String
+  idempotencyKey String    @unique
+  runAt          DateTime
+  /// PENDING | RUNNING | COMPLETED | CANCELLED | FAILED
+  status         String    @default("PENDING")
+  attempts       Int       @default(0)
+  maxAttempts    Int       @default(3)
+  leaseUntil     DateTime?
+  lastError      String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([runAt, status])
+  @@index([clientId, sessionId, status])
 }
 
 /// Built-in local media storage for template headers and uploaded images.

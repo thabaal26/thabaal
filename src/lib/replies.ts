@@ -262,8 +262,8 @@ export function metaReplyContent(m: {
 }
 
 /** When typed messages stop being allowed (24 hours after the customer last wrote); null if that has passed or they never wrote. */
-export function replyWindowEnd(lastReplyAt: Date | undefined) {
+export function replyWindowEnd(lastReplyAt: Date | undefined, now: Date = new Date()) {
   if (!lastReplyAt) return null;
   const end = new Date(lastReplyAt.getTime() + 24 * 3_600_000);
-  return end.getTime() > Date.now() ? end : null;
+  return end.getTime() > now.getTime() ? end : null;
 }

@@ -4,6 +4,7 @@ import { db } from "./db";
 import { APP_TZ } from "./format";
 import { metaError } from "./meta-errors";
 import { classifyMetaDeliveryError, type MetaDeliveryPolicyResult } from "./whatsapp/error-policy";
+import { marketingGapMessageSenderWhere, type MarketingGapPolicy } from "./marketing-gap";
 
 // Sending rules that protect a number's quality: no marketing at night, no customer
 // flooded with offers, and no retrying people Meta says can't be reached.
@@ -36,15 +37,24 @@ export function quietUntil(rules: QuietRules, now = new Date()) {
   return end;
 }
 
-/** Of these customers, who got a marketing message within the gap (from any campaign). */
-export async function recentlyMarketed(customerIds: string[], gapHours: number) {
+/**
+ * Of these customers, who got a qualifying marketing message (SENT, DELIVERED, or READ) within the gap.
+ * Under PORTFOLIO (default), matches across all senders; under PER_NUMBER, matches effectiveSenderId plus legacy null senders.
+ */
+export async function recentlyMarketed(
+  customerIds: string[],
+  gapHours: number,
+  policy?: Pick<MarketingGapPolicy, "mode" | "effectiveSenderId" | "evaluatedAt"> | null,
+) {
   if (!gapHours || !customerIds.length) return new Map<string, Date>();
+  const nowMs = policy?.evaluatedAt ? policy.evaluatedAt.getTime() : Date.now();
   const rows = await db.message.findMany({
     where: {
       customerId: { in: customerIds },
-      sentAt: { gte: new Date(Date.now() - gapHours * 3_600_000) },
+      sentAt: { gte: new Date(nowMs - gapHours * 3_600_000) },
       status: { in: ["SENT", "DELIVERED", "READ"] },
       template: { category: "MARKETING" },
+      ...marketingGapMessageSenderWhere(policy),
     },
     select: { customerId: true, sentAt: true },
     orderBy: { sentAt: "desc" },

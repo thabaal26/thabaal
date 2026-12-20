@@ -196,6 +196,7 @@ export async function saveCampaign(id: string | null, input: CampaignInput): Pro
           name: `${data.name} — Cooldown Cohort (Part 2)`,
           templateId: data.templateId,
           senderId: data.senderId,
+          originCampaignId: saved.originCampaignId ?? saved.id,
           audienceTag: "cohort:frozen",
           includeIds: data.includeIds,
           excludeIds: data.excludeIds,
@@ -515,7 +516,7 @@ export type { AudienceDetailedPartition };
 export async function countCampaignAudienceDetailed(
   campaignId: string | null,
   audienceTag: string,
-  people: { includeIds?: string[]; excludeIds?: string[]; segments?: string[]; templateId?: string } = {},
+  people: { includeIds?: string[]; excludeIds?: string[]; segments?: string[]; templateId?: string; senderId?: string | null } = {},
 ): Promise<AudienceDetailedPartition> {
   const clientId = await formClient(campaignId);
   if (!clientId) {
@@ -531,7 +532,18 @@ export async function countCampaignAudienceDetailed(
         permanentlyExcluded: 0,
         needsReview: 0,
       },
-      marketingGap: { count: 0, earliestUnlockAt: null, latestUnlockAt: null, buckets: [] },
+      marketingGap: {
+        count: 0,
+        scope: "PORTFOLIO",
+        effectiveSenderId: null,
+        effectiveSenderLabel: null,
+        thisNumberCount: 0,
+        otherNumberCount: 0,
+        unattributedCount: 0,
+        earliestUnlockAt: null,
+        latestUnlockAt: null,
+        buckets: [],
+      },
       metaHoldback: { count: 0, explanation: "" },
       excluded: { total: 0, optedOut: 0, unreachable: 0, invalidPhone: 0, dormant: 0 },
       unread: 0,

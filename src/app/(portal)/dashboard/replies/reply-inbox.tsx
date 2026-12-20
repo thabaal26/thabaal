@@ -26,7 +26,7 @@ import { fmtDate, fmtNumber } from "@/lib/format";
 import { formatPhone } from "@/lib/phone";
 import { sendCatalogue } from "../actions/catalog";
 import { handleAllReplies, setReplyHandled } from "../actions/replies";
-import { pauseChatReplies, resumeChatReplies } from "../actions/automation";
+import { pauseChatReplies, resumeBotFromHandoffAction, resumeChatReplies } from "../actions/automation";
 import { InlineReplyBox, type QuoteReplyTarget } from "./inline-reply-box";
 import { Avatar, ChatList, type ChatListItem } from "./chat-list";
 import { ChatDetailsPanel, type EditableCustomerProfile } from "./chat-details-panel";
@@ -196,6 +196,7 @@ export function ReplyInbox({
   regions = [],
   customFields = [],
   defaultImageUrl = null,
+  tenantTimezone,
 }: {
   replies: InboxReply[];
   selectedId?: string;
@@ -217,6 +218,7 @@ export function ReplyInbox({
   regions?: string[];
   customFields?: CustomField[];
   defaultImageUrl?: string | null;
+  tenantTimezone?: string;
 }) {
   const router = useRouter();
   const { isTamil } = useLanguage();
@@ -557,7 +559,7 @@ export function ReplyInbox({
                 data-testid="auto-paused"
                 title={
                   profile.automation.until
-                    ? `${isTamil ? "தானியங்கி பதில்கள் நிறுத்தம்" : "Automatic replies off"} · ${fmtDate(profile.automation.until, "d MMM, h:mm a")}`
+                    ? `${isTamil ? "தானியங்கி பதில்கள் நிறுத்தம்" : "Automatic replies off"} · ${fmtDate(profile.automation.until, "d MMM, h:mm a", tenantTimezone)}`
                     : isTamil ? "நீங்கள் மீண்டும் தொடங்கும் வரை" : "Until you resume them"
                 }
               >
@@ -631,6 +633,42 @@ export function ReplyInbox({
               onReplySelect={canOperate && windowOpen ? (target) => setQuoteTarget(target) : undefined}
             />
           </div>
+
+          {profile?.automation.handoffContext && (profile.automation.paused || profile.automation.handoffContext.resumable) && (
+            <div
+              role="region"
+              aria-label="Automation handoff context"
+              className="border-t border-line bg-sunken/70 px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2"
+            >
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="pill warn">
+                    {isTamil ? "பாட் ஒப்படைத்தது" : "Bot handed off"} · {profile.automation.handoffContext.flowName}
+                  </span>
+                  {profile.automation.handoffContext.attachmentCount > 0 && (
+                    <span className="pill info">
+                      {profile.automation.handoffContext.attachmentCount}{" "}
+                      {isTamil ? "கோப்பு(கள்) பெறப்பட்டன" : "file(s) received"}
+                    </span>
+                  )}
+                </div>
+                {Object.keys(profile.automation.handoffContext.collectedFields).length > 0 && (
+                  <div className="flex flex-wrap gap-1.5 text-ink">
+                    {Object.entries(profile.automation.handoffContext.collectedFields).map(([k, f]) => (
+                      <span key={k} className="rounded bg-card px-2 py-0.5 border border-line">
+                        <b>{f.label}:</b> {f.value}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+              {canOperate && !selected.customer.deletedAt && !profile.optedOut && (
+                <PAction action={resumeBotFromHandoffAction.bind(null, selected.customer.id)} className="sm primary">
+                  <Play aria-hidden className="ic" /> {isTamil ? "பாட்டை மீண்டும் இயக்கு" : "Resume Bot"}
+                </PAction>
+              )}
+            </div>
+          )}
 
           {canOperate ? (
             <InlineReplyBox

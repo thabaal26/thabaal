@@ -10,8 +10,9 @@ import { toastResult } from "@/components/toast";
 import { fmtDate, fmtNumber } from "@/lib/format";
 import { formatPhone } from "@/lib/phone";
 import type { CustomField } from "@/lib/custom-fields";
+import type { AutomatedFieldRecord, BotHandoffContext } from "@/lib/engine/field-registry";
 import { Avatar } from "./chat-list";
-import { updateChatCustomerProfile } from "./actions/chat-customer-profile";
+import { resolveAutomationCaptureAction, updateChatCustomerProfile } from "./actions/chat-customer-profile";
 import { useLanguage } from "@/lib/i18n/context";
 
 export type EditableCustomerProfile = {
@@ -24,6 +25,7 @@ export type EditableCustomerProfile = {
   purchases: string;
   tags: string[];
   extra: Record<string, string>;
+  capturedAutomation?: AutomatedFieldRecord[];
   optInSource: string | null;
   optedOut: boolean;
   unreachable: boolean;
@@ -44,6 +46,7 @@ export type EditableCustomerProfile = {
     paused: boolean;
     until: Date | null;
     reason: "paused" | "staff-typing" | null;
+    handoffContext?: BotHandoffContext | null;
   };
 };
 
@@ -406,6 +409,133 @@ export function ChatDetailsPanel({
                   ) : null,
                 )}
               </dl>
+            </div>
+          )}
+
+          {(customer.capturedAutomation?.length ?? 0) > 0 && (
+            <div className="wa-sec space-y-2" data-testid="captured-by-chatbot">
+              <h4>{isTamil ? "சாட்பாட் சேகரித்த விவரங்கள்" : "Captured by Chatbot"}</h4>
+              <div className="space-y-2">
+                {customer.capturedAutomation!.map((cf) => (
+                  <div key={cf.key} className="rounded-control border border-line bg-sunken/40 p-2 text-xs space-y-1.5">
+                    <div className="flex flex-wrap items-center justify-between gap-1">
+                      <strong>{cf.label}</strong>
+                      <span className={`pill ${cf.pendingValue ? "warn" : cf.verified ? "ok" : "mute"}`}>
+                        {cf.pendingValue
+                          ? isTamil
+                            ? "புதிய மாற்றம் உள்ளது"
+                            : "Conflict / Pending review"
+                          : cf.verified
+                            ? isTamil
+                              ? "சரிபார்க்கப்பட்டது"
+                              : "Verified"
+                            : isTamil
+                              ? "சரிபார்ப்பு தேவை"
+                              : "Unverified candidate"}
+                      </span>
+                    </div>
+                    {cf.value && (
+                      <p className="text-ink break-words">
+                        <span className="muted">{isTamil ? "தற்போதைய மதிப்பு: " : "Saved: "}</span>
+                        {cf.value}
+                      </p>
+                    )}
+                    {cf.pendingValue && (
+                      <div className="rounded bg-amber-500/10 border border-amber-500/30 p-1.5 space-y-1">
+                        <p className="text-ink break-words">
+                          <span className="muted">{isTamil ? "புதிய சாட்பாட் மதிப்பு: " : "New captured: "}</span>
+                          <strong>{cf.pendingValue}</strong>
+                        </p>
+                        {canOperate && (
+                          <div className="flex flex-wrap gap-1">
+                            <button
+                              type="button"
+                              className="btn sm primary"
+                              disabled={saving}
+                              onClick={() =>
+                                startSave(async () => {
+                                  const res = await resolveAutomationCaptureAction({
+                                    customerId: customer.id,
+                                    fieldKey: cf.key,
+                                    decision: "CONFIRM_PENDING",
+                                    expectedPendingValue: cf.pendingValue,
+                                    expectedValue: cf.value,
+                                  });
+                                  toastResult({ ok: res.ok, message: res.message });
+                                  if (res.ok) router.refresh();
+                                })
+                              }
+                            >
+                              {isTamil ? "புதியதை உறுதி செய்" : "Confirm new"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn sm ghost"
+                              disabled={saving}
+                              onClick={() =>
+                                startSave(async () => {
+                                  const res = await resolveAutomationCaptureAction({
+                                    customerId: customer.id,
+                                    fieldKey: cf.key,
+                                    decision: "KEEP_EXISTING",
+                                    expectedPendingValue: cf.pendingValue,
+                                    expectedValue: cf.value,
+                                  });
+                                  toastResult({ ok: res.ok, message: res.message });
+                                  if (res.ok) router.refresh();
+                                })
+                              }
+                            >
+                              {isTamil ? "பழையதை வைத்திரு" : "Keep existing"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn sm ghost"
+                              disabled={saving}
+                              onClick={() =>
+                                startSave(async () => {
+                                  const res = await resolveAutomationCaptureAction({
+                                    customerId: customer.id,
+                                    fieldKey: cf.key,
+                                    decision: "DISMISS_PENDING",
+                                    expectedPendingValue: cf.pendingValue,
+                                    expectedValue: cf.value,
+                                  });
+                                  toastResult({ ok: res.ok, message: res.message });
+                                  if (res.ok) router.refresh();
+                                })
+                              }
+                            >
+                              {isTamil ? "நிராகரி" : "Dismiss"}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                    {!cf.pendingValue && !cf.verified && canOperate && (
+                      <button
+                        type="button"
+                        className="btn sm ghost"
+                        disabled={saving}
+                        onClick={() =>
+                          startSave(async () => {
+                            const res = await resolveAutomationCaptureAction({
+                              customerId: customer.id,
+                              fieldKey: cf.key,
+                              decision: "MARK_VERIFIED",
+                              expectedValue: cf.value,
+                            });
+                            toastResult({ ok: res.ok, message: res.message });
+                            if (res.ok) router.refresh();
+                          })
+                        }
+                      >
+                        {isTamil ? "சரிபார்த்ததாகக் குறி" : "Verify"}
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
             </div>
           )}
 

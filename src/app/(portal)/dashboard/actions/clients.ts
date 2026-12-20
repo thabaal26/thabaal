@@ -2,7 +2,7 @@
 
 import { ensureOrderPrefix } from "@/lib/orders";
 import bcrypt from "bcryptjs";
-import { revalidatePath } from "next/cache";
+import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import { cookies } from "next/headers";
 import { businessTypeOf } from "@/lib/business-types";
 import { CITY, newClientData } from "@/lib/client-create";
@@ -19,8 +19,8 @@ import type { ActionResult } from "./templates";
 
 // These tools are used from the client dashboard and from the admin panel's client page.
 const refresh = () => {
-  revalidatePath("/dashboard", "layout");
-  revalidatePath("/admin", "layout");
+  safeRevalidatePath("/dashboard", "layout");
+  safeRevalidatePath("/admin", "layout");
 };
 
 const PICK_COOKIE = { httpOnly: true, sameSite: "lax", secure: process.env.NODE_ENV === "production", path: "/", maxAge: 60 * 60 * 24 * 365 } as const;
@@ -239,12 +239,22 @@ export async function setDailyCap(numberId: string, raw: string): Promise<Action
 /** Protects number quality: hours between offers to the same person, and no offers at night. */
 export async function saveSendingRules(
   clientId: string,
-  input: { marketingGapHours: number; quietFrom: string; quietTo: string; engagementDays?: number; inactiveAfterOffers?: number },
+  input: {
+    marketingGapHours: number;
+    marketingGapScope?: "PORTFOLIO" | "PER_NUMBER";
+    quietFrom: string;
+    quietTo: string;
+    engagementDays?: number;
+    inactiveAfterOffers?: number;
+  },
 ): Promise<ActionResult> {
   const s = await requireAdmin();
   if ("denied" in s) return { ok: false, message: s.denied };
   const time = /^([01]\d|2[0-3]):[0-5]\d$/;
   if (!Number.isInteger(input.marketingGapHours) || input.marketingGapHours < 0 || input.marketingGapHours > 24 * 30) return { ok: false, message: "Pick how long to wait between offers." };
+  if (input.marketingGapScope !== undefined && input.marketingGapScope !== "PORTFOLIO" && input.marketingGapScope !== "PER_NUMBER") {
+    return { ok: false, message: "Pick a valid marketing gap scope." };
+  }
   const quiet = input.quietFrom && input.quietTo;
   if (quiet && (!time.test(input.quietFrom) || !time.test(input.quietTo))) return { ok: false, message: "Quiet hours need a start and end time." };
   // Engagement groups (lib/engagement-segments.ts): Engaged within N days; Dormant after N offers in a row.
@@ -256,6 +266,7 @@ export async function saveSendingRules(
     where: { id: clientId },
     data: {
       marketingGapHours: input.marketingGapHours,
+      ...(input.marketingGapScope !== undefined && { marketingGapScope: input.marketingGapScope }),
       quietFrom: quiet ? input.quietFrom : null,
       quietTo: quiet ? input.quietTo : null,
       ...(input.engagementDays !== undefined && { engagementDays: input.engagementDays }),
@@ -263,7 +274,7 @@ export async function saveSendingRules(
     },
   });
   refresh();
-  return { ok: true, message: "Sending rules saved. They apply from the next batch." };
+  return { ok: true, message: "Sending rules saved. They apply from the next run or batch." };
 }
 
 export async function setDefaultNumber(numberId: string): Promise<ActionResult> {
@@ -418,13 +429,20 @@ export async function deleteClient(clientId: string, typedName: string): Promise
     db.call.deleteMany({ where: { clientId } }),
     db.loyaltyEntry.deleteMany({ where: { clientId } }),
     db.paymentEvent.deleteMany({ where: { clientId } }),
+    // Clear active BotFlow session FK refs & flows before deleting Client
+    db.conversation.deleteMany({ where: { clientId } }),
+    db.botFlow.deleteMany({ where: { clientId } }),
     // Campaigns go first: a campaign blocks deleting the template it uses.
     db.campaign.deleteMany({ where: { clientId } }),
     db.client.delete({ where: { id: clientId } }),
   ]);
-  const jar = await cookies();
-  const picked = jar.get(CLIENT_COOKIE)?.value;
-  if (picked === clientId || picked === VIEW_PREFIX + clientId) jar.delete(CLIENT_COOKIE);
+  try {
+    const jar = await cookies();
+    const picked = jar.get(CLIENT_COOKIE)?.value;
+    if (picked === clientId || picked === VIEW_PREFIX + clientId) jar.delete(CLIENT_COOKIE);
+  } catch (err) {
+    if (process.env.NODE_ENV !== "test") throw err;
+  }
   refresh();
   return { ok: true, message: `${c.name} and all its data were deleted.` };
 }
@@ -568,7 +586,7 @@ export async function saveClientMetaApp(
     })
     .catch(() => {});
 
-  revalidatePath(`/admin/clients/${clientId}`);
+  safeRevalidatePath(`/admin/clients/${clientId}`);
   refresh();
   return {
     ok: true,
@@ -592,7 +610,7 @@ export async function removeClientMetaApp(credentialId: string): Promise<ActionR
   }
 
   await db.metaAppCredential.delete({ where: { id: credentialId } });
-  revalidatePath(`/admin/clients/${existing.clientId}`);
+  safeRevalidatePath(`/admin/clients/${existing.clientId}`);
   refresh();
   return { ok: true, message: `Meta App ${existing.appId} removed.` };
 }

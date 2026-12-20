@@ -22,13 +22,15 @@ import { backfillOrderNames } from "./orders";
 import { remindUnpaidOrders } from "./payments";
 import { expireUnfinishedOrders, nudgeUnfinishedOrders } from "./cart-followups";
 import { busyForOffers } from "./order-assistant";
-import { assertSenderHealthy, senderFor, SenderHealthError } from "./senders";
+import { assertSenderHealthy, resolveEffectiveSender, SenderHealthError } from "./senders";
+import { buildMarketingGapPolicy, normalizeMarketingGapScope } from "./marketing-gap";
 import { WahaError } from "./waha";
-import { MetaError } from "./whatsapp";
+import { MetaError, waConfig } from "./whatsapp";
 import { normalizePhone } from "./phone";
 import { affordableMessages } from "./wallet";
 import { notOpeningOffers, UNREAD_OFFERS } from "./engagement";
 import { pruneInbound } from "./engine/inbound";
+import { processScheduledBotJobs } from "./engine/flow-runner";
 import { isTenantLiveActive } from "./workspace-guard";
 import { headerImageFor, validateMediaAsset } from "./media";
 import { buildPreparedTemplateSnapshot, persistTemplateSnapshotIdempotent } from "./whatsapp/template-dispatch";
@@ -85,8 +87,24 @@ export async function startRun(
   }
 
   const isMarketing = campaign.template.category === "MARKETING";
+  const clientGap = await db.client.findUnique({
+    where: { id: campaign.clientId },
+    select: { marketingGapHours: true, marketingGapScope: true },
+  });
+  const gapScope = normalizeMarketingGapScope(clientGap?.marketingGapScope);
+  const gapHours = clientGap?.marketingGapHours ?? 72;
+
+  const senderRes = await resolveEffectiveSender(campaign.clientId, campaign.senderId || null);
+  if (senderRes.status === "invalid_sender") {
+    throw new CampaignSenderQualityError(senderRes.reason);
+  }
+  if (senderRes.status === "missing_default" && gapScope === "PER_NUMBER") {
+    throw new CampaignSenderQualityError(senderRes.reason);
+  }
+  const effectiveSenderId = senderRes.status === "resolved" ? senderRes.number.id : null;
+
   try {
-    await assertSenderHealthy(campaign.clientId, campaign.senderId || null, campaign.template.category);
+    await assertSenderHealthy(campaign.clientId, effectiveSenderId, campaign.template.category);
   } catch (err) {
     if (err instanceof SenderHealthError) {
       throw new CampaignSenderQualityError(err.message);
@@ -109,9 +127,10 @@ export async function startRun(
       }
 
       // 2. Resolve audience
-      // A one-time campaign sent again soon (resumed after a stop) skips who it already reached; weekly ones repeat by design.
+      // A one-time campaign sent again soon (resumed after a stop) skips who it (or its split-child origin family) already reached.
+      const familyId = campaign.originCampaignId?.trim() || campaign.id;
       const where = campaign.scheduleType === "ONCE" && !options.allowResend
-        ? { AND: [audience, { NOT: alreadyReachedWhere(campaign.id, scheduledFor) }] }
+        ? { AND: [audience, { NOT: alreadyReachedWhere(campaign.id, scheduledFor, campaign.originCampaignId) }] }
         : audience;
       const customers = await tx.customer.findMany({ where, select: { id: true, phone: true } });
 
@@ -128,13 +147,17 @@ export async function startRun(
         }
       }
 
-      // 3. Deduplication guard for ONCE campaigns
+      // 3. Deduplication guard for ONCE campaigns across parent + split children
       let finalCustomers = uniqueCustomers;
       if (campaign.scheduleType === "ONCE" && !options.allowResend) {
         const checkDate = options.permanentDedupe ? null : new Date(scheduledFor.getTime() - 7 * 86_400_000);
         const priorMessaged = await tx.message.findMany({
           where: {
-            run: { campaignId: campaign.id },
+            run: {
+              campaign: {
+                OR: [{ id: familyId }, { originCampaignId: familyId }, { id: campaign.id }],
+              },
+            },
             OR: [
               { status: "QUEUED" },
               {
@@ -151,11 +174,19 @@ export async function startRun(
         }
       }
 
-      // 4. Create CampaignRun
+      // 4. Create CampaignRun with immutable effective sender & gap policy snapshots
       let run;
       try {
         run = await tx.campaignRun.create({
-          data: { campaignId: campaign.id, scheduledFor, total: finalCustomers.length, nextBatchAt: new Date() },
+          data: {
+            campaignId: campaign.id,
+            scheduledFor,
+            total: finalCustomers.length,
+            nextBatchAt: new Date(),
+            effectiveSenderId,
+            marketingGapScopeSnapshot: gapScope,
+            marketingGapHoursSnapshot: gapHours,
+          },
         });
       } catch (err: unknown) {
         // P2002: Unique constraint failed on (campaignId, scheduledFor) - another concurrent dispatch created this run
@@ -261,7 +292,7 @@ function sessionDown(e: unknown) {
 export async function processRun(runId: string, now: Date, deadline: number) {
   const run = await db.campaignRun.findUnique({
     where: { id: runId },
-    include: { campaign: { include: { template: true, client: { select: { name: true, marketingGapHours: true, quietFrom: true, quietTo: true } } } } },
+    include: { campaign: { include: { template: true, client: { select: { name: true, marketingGapHours: true, marketingGapScope: true, quietFrom: true, quietTo: true } } } } },
   });
   if (!run) return { sent: 0, failed: 0 };
   const { campaign } = run;
@@ -283,7 +314,26 @@ export async function processRun(runId: string, now: Date, deadline: number) {
   // Always the latest saved version, so template edits reach the next batch.
   const t = campaign.template;
   const settings = await getSettings();
-  const { number, cfg } = await senderFor(campaign.clientId, campaign.senderId);
+  // Use the immutable sender snapshot frozen on this CampaignRun; never silently switch mid-run.
+  const pinnedSenderId = run.effectiveSenderId ?? campaign.senderId ?? null;
+  const senderRes = await resolveEffectiveSender(campaign.clientId, pinnedSenderId);
+  if (senderRes.status === "invalid_sender") {
+    await pause("WAITING_CONNECTION", 30);
+    return { sent: 0, failed: 0 };
+  }
+  const number = senderRes.status === "resolved" ? senderRes.number : null;
+  const cfg = senderRes.status === "resolved" ? senderRes.cfg : waConfig(null);
+  const gapPolicy = buildMarketingGapPolicy({
+    scope: run.marketingGapScopeSnapshot ?? campaign.client.marketingGapScope,
+    effectiveSenderId: number?.id ?? null,
+    gapHours: run.marketingGapHoursSnapshot ?? campaign.client.marketingGapHours,
+    evaluatedAt: now,
+  });
+  // Fail safely if PER_NUMBER was frozen without an active sender number.
+  if (normalizeMarketingGapScope(run.marketingGapScopeSnapshot ?? campaign.client.marketingGapScope) === "PER_NUMBER" && !number) {
+    await pause("WAITING_CONNECTION", 30);
+    return { sent: 0, failed: 0 };
+  }
   // Meta only sends a template from numbers in the account that approved it.
   const wrongAccount = settings.provider === "META" && t.businessAccountId && number && t.businessAccountId !== number.businessAccountId;
   if (!templateSendable(settings, t) || wrongAccount) {
@@ -354,8 +404,8 @@ export async function processRun(runId: string, now: Date, deadline: number) {
   const ids = batch.map((m) => m.customerId);
   // Who to leave out of this batch, read together (each is only read):
   const [recent, paused, busy, unread] = await Promise.all([
-    // customers who got any marketing message recently, so nobody is flooded with offers;
-    marketing ? recentlyMarketed(ids, campaign.client.marketingGapHours) : new Map<string, Date>(),
+    // customers who got any qualifying marketing message recently (respecting run's frozen PORTFOLIO/PER_NUMBER snapshot);
+    marketing ? recentlyMarketed(ids, gapPolicy.gapHours, gapPolicy) : new Map<string, Date>(),
     // Meta recently held marketing back from them (another offer now would only be held again);
     marketing ? marketingPaused(ids) : new Map<string, Date>(),
     // in the middle of an order, with a problem open, or asked for no offers;
@@ -461,7 +511,12 @@ export async function processRun(runId: string, now: Date, deadline: number) {
     if (last) {
       await db.message.update({
         where: { id: m.id },
-        data: { status: "SKIPPED", error: `Already got an offer within ${campaign.client.marketingGapHours} hours (last ${fmtDate(last, "d MMM, h:mm a")})` },
+        data: {
+          status: "SKIPPED",
+          error: gapPolicy.mode === "PER_NUMBER"
+            ? `Already got an offer from this number within ${gapPolicy.gapHours} hours (last ${fmtDate(last, "d MMM, h:mm a")})`
+            : `Already got an offer within ${gapPolicy.gapHours} hours (last ${fmtDate(last, "d MMM, h:mm a")})`,
+        },
       });
       return;
     }
@@ -701,6 +756,7 @@ export async function dispatch() {
     })(),
     // Claims on handled WhatsApp messages (lib/engine/inbound.ts) are only needed while Meta might retry.
     step("Inbound claim cleanup", () => pruneInbound(now)),
+    step("Scheduled bot waits", () => processScheduledBotJobs(now)),
   ]);
   await db.setting.upsert({ where: { id: 1 }, update: { lastDispatchAt: now }, create: { id: 1, lastDispatchAt: now } });
   await evaluateVpsUsageAlerts({ now }).catch((e) => console.error("[VPS_ALERT] Usage alert evaluation failed", e));

@@ -6,7 +6,8 @@ import { allowance } from "./limits";
 import { explainError, metaError, PAUSING_KINDS } from "./meta-errors";
 import { deliver, getSettings, readiness, templateSendable } from "./provider";
 import { applyFailure, quietUntil, recentlyMarketed } from "./rules";
-import { senderFor } from "./senders";
+import { resolveEffectiveSender } from "./senders";
+import { buildMarketingGapPolicy } from "./marketing-gap";
 import { INACTIVE_TAG } from "./schedule";
 import { MetaError } from "./whatsapp";
 import { buildPreparedTemplateSnapshot, persistTemplateSnapshotIdempotent } from "./whatsapp/template-dispatch";
@@ -96,13 +97,29 @@ export async function retryHeldBack({ now = new Date(), deadline = Date.now() + 
     if (Date.now() > deadline) break;
     const campaign = await db.campaign.findUnique({
       where: { id },
-      include: { template: true, client: { select: { marketingGapHours: true, quietFrom: true, quietTo: true } } },
+      include: { template: true, client: { select: { marketingGapHours: true, marketingGapScope: true, quietFrom: true, quietTo: true } } },
     });
     if (!campaign) continue;
     const t = campaign.template;
     // Thabaal-wallet clients with no balance left: retries wait for a recharge.
     if ((await affordableMessages(campaign.clientId, t.category)) <= 0) continue;
-    const { number, cfg } = await senderFor(campaign.clientId, campaign.senderId);
+    // Pin retries strictly to the original run's effective sender & gap policy snapshot when available.
+    const firstRun = await db.campaignRun.findUnique({
+      where: { id: list[0].runId },
+      select: { effectiveSenderId: true, marketingGapScopeSnapshot: true, marketingGapHoursSnapshot: true },
+    });
+    const senderRes = await resolveEffectiveSender(campaign.clientId, firstRun?.effectiveSenderId ?? campaign.senderId ?? null);
+    if (senderRes.status !== "resolved") {
+      result.waiting.push(senderRes.reason);
+      continue;
+    }
+    const { number, cfg } = senderRes;
+    const gapPolicy = buildMarketingGapPolicy({
+      scope: firstRun?.marketingGapScopeSnapshot ?? campaign.client.marketingGapScope,
+      effectiveSenderId: number.id,
+      gapHours: firstRun?.marketingGapHoursSnapshot ?? campaign.client.marketingGapHours,
+      evaluatedAt: now,
+    });
     const wrongAccount = settings.provider === "META" && t.businessAccountId && number && t.businessAccountId !== number.businessAccountId;
     if (!templateSendable(settings, t) || wrongAccount) {
       result.waiting.push("the template isn't approved for this number");
@@ -131,8 +148,8 @@ export async function retryHeldBack({ now = new Date(), deadline = Date.now() + 
       }
     }
 
-    // Someone who got another offer meanwhile waits for the gap, like any campaign send.
-    const recent = marketing ? await recentlyMarketed(list.map((c) => c.customerId), campaign.client.marketingGapHours) : new Map<string, Date>();
+    // Someone who got another offer meanwhile waits for the gap (using the run's pinned scope snapshot).
+    const recent = marketing ? await recentlyMarketed(list.map((c) => c.customerId), gapPolicy.gapHours, gapPolicy) : new Map<string, Date>();
     const due = list.filter((c) => !recent.has(c.customerId)).slice(0, take);
     const customers = new Map((await db.customer.findMany({ where: { id: { in: due.map((c) => c.customerId) } } })).map((c) => [c.id, c]));
 

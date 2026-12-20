@@ -26,6 +26,22 @@ export const FIELD_TYPES: { id: CustomFieldType; label: string }[] = [
 
 export const MAX_FIELDS = 20;
 
+/** Lowercase keys reserved by Customer core columns and chatbot automation state. */
+export const RESERVED_FIELD_KEYS = new Set([
+  "id",
+  "clientid",
+  "phone",
+  "phonenumber",
+  "optedout",
+  "optinsource",
+  "optinat",
+  "unreachable",
+  "personid",
+  "deletedat",
+  "tags",
+  "automation",
+]);
+
 /** "Preferred time" → "preferred_time". */
 export const fieldKey = (label: string) =>
   label
@@ -34,7 +50,7 @@ export const fieldKey = (label: string) =>
     .replace(/^_+|_+$/g, "")
     .slice(0, 40) || "field";
 
-/** The client's field definitions, cleaned (unknown or broken entries are dropped). */
+/** The client's field definitions, cleaned (unknown, duplicate, or reserved entries are dropped). */
 export function readFields(raw: unknown, on?: CustomFieldTarget): CustomField[] {
   if (!Array.isArray(raw)) return [];
   const out: CustomField[] = [];
@@ -46,7 +62,7 @@ export function readFields(raw: unknown, on?: CustomFieldTarget): CustomField[] 
     const key = typeof r.key === "string" && /^[a-z0-9_]{1,40}$/.test(r.key) ? r.key : fieldKey(label);
     const type = (["text", "number", "date", "select"] as const).find((t) => t === r.type) ?? "text";
     const target = r.on === "order" ? "order" : "customer";
-    if (!label || seen.has(`${target}:${key}`)) continue;
+    if (!label || RESERVED_FIELD_KEYS.has(key.toLowerCase()) || seen.has(`${target}:${key}`)) continue;
     seen.add(`${target}:${key}`);
     const options =
       type === "select" && Array.isArray(r.options)
