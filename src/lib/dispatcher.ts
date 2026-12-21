@@ -30,7 +30,9 @@ import { normalizePhone } from "./phone";
 import { affordableMessages } from "./wallet";
 import { notOpeningOffers, UNREAD_OFFERS } from "./engagement";
 import { pruneInbound } from "./engine/inbound";
-import { processScheduledBotJobs } from "./engine/flow-runner";
+import { processBotActionOutbox, processScheduledBotJobs } from "./engine/flow-runner";
+import { reclaimAllExpiredAiLeases } from "./engine/ai-quota";
+import { processPendingRazorpayCancellations } from "./razorpay-billing";
 import { isTenantLiveActive } from "./workspace-guard";
 import { headerImageFor, validateMediaAsset } from "./media";
 import { buildPreparedTemplateSnapshot, persistTemplateSnapshotIdempotent } from "./whatsapp/template-dispatch";
@@ -757,6 +759,9 @@ export async function dispatch() {
     // Claims on handled WhatsApp messages (lib/engine/inbound.ts) are only needed while Meta might retry.
     step("Inbound claim cleanup", () => pruneInbound(now)),
     step("Scheduled bot waits", () => processScheduledBotJobs(now)),
+    step("Bot action outbox", () => processBotActionOutbox(now)),
+    step("Razorpay cancellation outbox", () => processPendingRazorpayCancellations(now)),
+    step("AI reservation lease reclaim", () => reclaimAllExpiredAiLeases(now)),
   ]);
   await db.setting.upsert({ where: { id: 1 }, update: { lastDispatchAt: now }, create: { id: 1, lastDispatchAt: now } });
   await evaluateVpsUsageAlerts({ now }).catch((e) => console.error("[VPS_ALERT] Usage alert evaluation failed", e));

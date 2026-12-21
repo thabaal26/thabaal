@@ -22,9 +22,9 @@ export const initials = (name: string) =>
 export function PageHead({ title, sub, tools }: { title: string; sub: string; tools?: ReactNode }) {
   return (
     <header className="atop">
-      <div>
+      <div style={{ minWidth: 0 }}>
         <h1>{title}</h1>
-        <p className="sub">{sub}</p>
+        <p className="sub" style={{ overflowWrap: "anywhere", wordBreak: "break-word" }}>{sub}</p>
       </div>
       {tools && <div className="tools">{tools}</div>}
     </header>

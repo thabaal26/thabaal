@@ -36,6 +36,7 @@ const order = await db.order.create({ data: { ref: REF, clientId: S.shopId, cust
 const fresh = () => db.order.findUniqueOrThrow({ where: { id: order.id } });
 const shop = () => db.client.findUniqueOrThrow({ where: { id: S.shopId }, select: { loyaltyRedeemOn: true, loyaltyAutoRedeem: true } });
 const cleanup = async () => {
+  await db.loyaltyEntry.deleteMany({ where: { customerId: cust.id } });
   await db.order.deleteMany({ where: { customerId: cust.id } });
   await db.customer.delete({ where: { id: cust.id } });
   await db.client.update({ where: { id: S.shopId }, data: before });

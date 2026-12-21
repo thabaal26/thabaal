@@ -75,7 +75,9 @@ export async function rzpConfirm(input: { kind: "subscription" | "order"; id: st
 
 /** Records checkout outcome (closed/failed) so that failed attempts are immediately invalidated from reuse. */
 export async function rzpRecordCheckoutOutcome(rzpId: string, outcome: "closed" | "failed", message?: string): Promise<void> {
-  return recordCheckoutOutcome(rzpId, outcome, message);
+  const w = await who();
+  if (!w.canManage && !w.isAdmin) return;
+  return recordCheckoutOutcome(w, rzpId, outcome, message);
 }
 
 /** Cancel the plan subscription: no more charges; the period already paid for runs to its end. */

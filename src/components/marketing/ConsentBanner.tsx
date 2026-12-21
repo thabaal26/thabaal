@@ -77,7 +77,7 @@ export function ConsentBanner({ lang: propLang }: { lang?: "en" | "ta" } = {}) {
           <button
             type="button"
             onClick={() => setMarketingConsent("granted")}
-            className="flex-1 sm:flex-none lg:flex-1 px-3.5 py-1.5 sm:px-4 sm:py-2 text-xs sm:text-sm rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium transition shadow-lg shadow-emerald-900/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#161b22]"
+            className="flex-1 sm:flex-none lg:flex-1 px-3.5 py-1.5 sm:px-4 sm:py-2 text-xs sm:text-sm rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white font-medium transition shadow-lg shadow-emerald-900/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-300 focus-visible:ring-offset-2 focus-visible:ring-offset-[#161b22]"
           >
             {ta ? "ஏற்கிறேன்" : "Accept"}
           </button>

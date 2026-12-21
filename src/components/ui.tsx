@@ -504,7 +504,7 @@ export function Segmented<T extends string>({
 }) {
   const { tr, trn } = useTr();
   return (
-    <div role="radiogroup" aria-label={tr(label)} className={cn("inline-flex max-w-full flex-wrap rounded-[12px] border-[1.5px] border-line bg-panel p-[3px] sm:flex-nowrap", className)}>
+    <div role="radiogroup" aria-label={tr(label)} className={cn("flex w-full max-w-full flex-wrap rounded-[12px] border-[1.5px] border-line bg-panel p-[3px] sm:inline-flex sm:w-auto sm:flex-nowrap", className)}>
       {options.map((o) => {
         const on = o.value === value;
         return (
@@ -515,7 +515,7 @@ export function Segmented<T extends string>({
             aria-checked={on}
             onClick={() => onChange(o.value)}
             className={cn(
-              "min-h-10 flex-1 whitespace-nowrap rounded-[9px] px-3 text-[13.5px] font-semibold transition-all duration-200 ease-out active:scale-[0.97] sm:min-h-8",
+              "min-h-10 min-w-0 flex-auto rounded-[9px] px-2.5 py-1.5 text-center text-[13px] font-semibold leading-tight transition-all duration-200 ease-out active:scale-[0.97] sm:min-h-8 sm:flex-1 sm:whitespace-nowrap sm:px-3 sm:py-0 sm:text-[13.5px]",
               on ? "bg-ink text-canvas" : "text-muted hover:text-ink",
             )}
           >

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useState } from "react";
 import type { WorkspaceMode } from "@prisma/client";
+import { useLanguage } from "@/lib/i18n/context";
 
 interface DemoWorkspaceBannerProps {
   mode?: WorkspaceMode | null;
@@ -11,6 +12,7 @@ interface DemoWorkspaceBannerProps {
 }
 
 export function DemoWorkspaceBanner({ mode, clientId, clientName }: DemoWorkspaceBannerProps) {
+  const { isTamil } = useLanguage();
   const [dismissed, setDismissed] = useState(false);
 
   // If the workspace is already fully live and active, do not show the banner
@@ -46,28 +48,44 @@ export function DemoWorkspaceBanner({ mode, clientId, clientName }: DemoWorkspac
             <div className="flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center rounded-full bg-amber-500/20 px-2.5 py-0.5 text-xs font-semibold uppercase tracking-wider text-amber-800 dark:text-amber-200">
                 {isPendingPayment
-                  ? "Live Pending Payment"
+                  ? isTamil
+                    ? "கட்டணம் நிலுவை"
+                    : "Live Pending Payment"
                   : isPendingConnection
-                    ? "Live Pending WhatsApp"
-                    : "Demo Workspace"}
+                    ? isTamil
+                      ? "வாட்ஸ்அப் இணைப்பு நிலுவை"
+                      : "Live Pending WhatsApp"
+                    : isTamil
+                      ? "டெமோ பணியிடம்"
+                      : "Demo Workspace"}
               </span>
               <span className="text-xs text-muted">
-                {clientName ? `Store: ${clientName}` : "Isolated Sandbox"}
+                {clientName
+                  ? isTamil
+                    ? `கடை: ${clientName}`
+                    : `Store: ${clientName}`
+                  : isTamil
+                    ? "தனிமைப்படுத்தப்பட்ட சோதனை"
+                    : "Isolated Sandbox"}
               </span>
             </div>
             <p className="mt-1 text-xs leading-relaxed text-ink/80 sm:text-sm">
               {isPendingPayment ? (
-                <>
-                  Your WhatsApp Business credentials are authenticated. To activate real customer broadcast dispatching and start messaging, complete your subscription.
-                </>
+                isTamil ? (
+                  <>உங்கள் WhatsApp Business விவரங்கள் இணைக்கப்பட்டுள்ளன. உண்மையான வாடிக்கையாளர்களுக்குச் செய்திகள் அனுப்ப சந்தா கட்டணத்தை நிறைவு செய்யுங்கள்.</>
+                ) : (
+                  <>Your WhatsApp Business credentials are authenticated. To activate real customer broadcast dispatching and start messaging, complete your subscription.</>
+                )
               ) : isPendingConnection ? (
-                <>
-                  Your subscription payment is active and verified. Complete your WhatsApp connection in <strong>Settings → WhatsApp</strong> to begin live outbound messaging.
-                </>
+                isTamil ? (
+                  <>உங்கள் சந்தா கட்டணம் உறுதி செய்யப்பட்டது. நேரடிச் செய்திகளை அனுப்ப <strong>அமைப்புகள் → WhatsApp</strong> சென்று இணைப்பை நிறைவு செய்யுங்கள்.</>
+                ) : (
+                  <>Your subscription payment is active and verified. Complete your WhatsApp connection in <strong>Settings → WhatsApp</strong> to begin live outbound messaging.</>
+                )
+              ) : isTamil ? (
+                <>நீங்கள் தபாலை <strong>டெமோ பயன்முறையில்</strong> பார்க்கிறீர்கள். வெளிச் செல்லும் WhatsApp செய்திகள் கட்டணமின்றி பாதுகாப்பாகச் சோதிக்கப்படுகின்றன; உங்கள் வாடிக்கையாளர் பதிவுகளும் டெம்ப்ளேட்களும் பாதுகாக்கப்படுகின்றன.</>
               ) : (
-                <>
-                  You are exploring Thabaal in <strong>Demo Mode</strong>. Outbound messages to Meta Graph API are safely simulated with zero real charges. Real customer records and templates are preserved.
-                </>
+                <>You are exploring Thabaal in <strong>Demo Mode</strong>. Outbound messages to Meta Graph API are safely simulated with zero real charges. Real customer records and templates are preserved.</>
               )}
             </p>
           </div>
@@ -76,13 +94,19 @@ export function DemoWorkspaceBanner({ mode, clientId, clientName }: DemoWorkspac
         <div className="flex shrink-0 items-center gap-2 self-end sm:self-center">
           <Link
             href={isPendingConnection ? "/dashboard/settings/whatsapp" : "/dashboard/billing"}
-            className="inline-flex h-9 items-center justify-center rounded-xl bg-amber-600 px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-700 active:scale-[0.98] dark:bg-amber-500 dark:text-zinc-950 dark:hover:bg-amber-400"
+            className="inline-flex h-9 items-center justify-center rounded-xl bg-amber-700 px-4 text-xs font-semibold text-white shadow-sm transition hover:bg-amber-800 active:scale-[0.98] dark:bg-amber-500 dark:text-zinc-950 dark:hover:bg-amber-400"
           >
             {isPendingPayment
-              ? "Complete Payment"
+              ? isTamil
+                ? "கட்டணம் செலுத்து"
+                : "Complete Payment"
               : isPendingConnection
-                ? "Connect WhatsApp"
-                : "Upgrade to Live"}
+                ? isTamil
+                  ? "WhatsApp இணை"
+                  : "Connect WhatsApp"
+                : isTamil
+                  ? "லைவ்-க்கு மாறு"
+                  : "Upgrade to Live"}
           </Link>
           <button
             type="button"

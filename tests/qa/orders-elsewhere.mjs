@@ -168,7 +168,7 @@ try {
       await page.goto(`${BASE}/dashboard/templates/new?from=${flyer.id}`, { waitUntil: "networkidle" });
       const name = `qa_doorstep_${label}_poster_${run}`;
       await page.locator('input[placeholder="weekend_offer"]').fill(name);
-      await page.locator('input[type="file"][accept="image/jpeg,image/png"]').setInputFiles(poster);
+      await page.locator('input[type="file"]').first().setInputFiles(poster);
       await page.waitForFunction((orig) => { const v = document.querySelector('input[aria-label="Image link"]')?.value ?? ""; return v !== orig && /\/api\/upload\//.test(v); }, flyer.headerMediaUrl, { timeout: 20_000 });
       // The QA app hands out http://localhost upload links; live ones are https://www.thabaal.in, which Meta needs.
       const uploaded = await page.locator('input[aria-label="Image link"]').inputValue();

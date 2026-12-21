@@ -13,7 +13,7 @@ export function HowItWorksBanner() {
     <section className="card" style={{ padding: 14 }}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
-          <BookOpen aria-hidden style={{ width: 17, height: 17 }} />
+          <BookOpen aria-hidden className="shrink-0" style={{ width: 17, height: 17 }} />
           <div>
             <strong className="text-sm">
               <T ta="சாட்பாட் பில்டர் எப்படி வேலை செய்கிறது?">How Chatbot Builder Works (4-Step Guide)</T>

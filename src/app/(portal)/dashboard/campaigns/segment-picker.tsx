@@ -345,24 +345,26 @@ export function SegmentPicker({
                 const on = picked.includes(s);
                 const seg = summary.segments[s];
                 return (
-                  <button key={s} type="button" role="checkbox" aria-checked={on} data-segment={s} onClick={() => toggle(s)} className={card(on)}>
-                    {box(on)}
-                    <span className="min-w-0 flex-1">
-                      <span className="flex items-baseline justify-between gap-2">
-                        <span className="font-semibold flex items-center gap-1.5">
-                          <span>{isTa ? LABEL[s].ta : LABEL[s].en}</span>
-                          <ClassificationInfoIcon statusKey={s === "engaged" ? "ENGAGED" : s === "seen" ? "READ_SEEN" : s === "reached" ? "DELIVERED_NO_ENGAGEMENT" : s === "dormant" ? "DORMANT" : "FIRST_TIME_NEVER_SENT"} />
+                  <div key={s} className={cn(card(on), "items-stretch p-0")}>
+                    <button type="button" role="checkbox" aria-checked={on} data-segment={s} onClick={() => toggle(s)} className="flex min-w-0 flex-1 items-start gap-2.5 p-2.5 text-left">
+                      {box(on)}
+                      <span className="min-w-0 flex-1">
+                        <span className="flex items-baseline justify-between gap-2">
+                          <span className="font-semibold">{isTa ? LABEL[s].ta : LABEL[s].en}</span>
+                          <span className="tabular text-sm font-semibold" data-testid={`segment-total-${s}`}>{n(seg.eligible + seg.excluded)}</span>
                         </span>
-                        <span className="tabular text-sm font-semibold" data-testid={`segment-total-${s}`}>{n(seg.eligible + seg.excluded)}</span>
+                        <span className="block text-xs text-muted">{isTa ? LABEL[s].hintTa : LABEL[s].hint}</span>
+                        {seg.excluded > 0 && (
+                          <span className="block text-xs text-muted" data-testid={`segment-sendable-${s}`}>
+                            {isTa ? `இப்போது ${n(seg.eligible)} பேருக்கு அனுப்பலாம்` : `${n(seg.eligible)} can be sent now`}
+                          </span>
+                        )}
                       </span>
-                      <span className="block text-xs text-muted">{isTa ? LABEL[s].hintTa : LABEL[s].hint}</span>
-                      {seg.excluded > 0 && (
-                        <span className="block text-xs text-muted" data-testid={`segment-sendable-${s}`}>
-                          {isTa ? `இப்போது ${n(seg.eligible)} பேருக்கு அனுப்பலாம்` : `${n(seg.eligible)} can be sent now`}
-                        </span>
-                      )}
-                    </span>
-                  </button>
+                    </button>
+                    <div className="flex shrink-0 items-start pr-2 pt-2">
+                      <ClassificationInfoIcon statusKey={s === "engaged" ? "ENGAGED" : s === "seen" ? "READ_SEEN" : s === "reached" ? "DELIVERED_NO_ENGAGEMENT" : s === "dormant" ? "DORMANT" : "FIRST_TIME_NEVER_SENT"} />
+                    </div>
+                  </div>
                 );
               })}
             </div>
@@ -407,7 +409,7 @@ export function SegmentPicker({
 
   // EVERYONE MODE (Normal Fieldset View)
   return (
-    <fieldset className="space-y-2.5 rounded-control border border-line p-3" data-testid="segment-picker">
+    <fieldset className="min-w-0 space-y-2.5 rounded-control border border-line p-3" data-testid="segment-picker">
       <legend className="px-1 text-sm font-medium text-ink-2">{isTa ? "பதிலளிப்பதைப் பொறுத்து யாருக்கு" : "Who to reach, by how they respond"}</legend>
       <p className="text-xs text-muted">
         {isTa
@@ -429,32 +431,34 @@ export function SegmentPicker({
           const on = picked.includes(s);
           const seg = summary.segments[s];
           return (
-            <button key={s} type="button" role="checkbox" aria-checked={on} data-segment={s} onClick={() => toggle(s)} className={card(on)}>
-              {box(on)}
-              <span className="min-w-0 flex-1">
-                <span className="flex items-baseline justify-between gap-2">
-                  <span className="font-semibold flex items-center gap-1.5">
-                    <span>{isTa ? LABEL[s].ta : LABEL[s].en}</span>
-                    <ClassificationInfoIcon statusKey={s === "engaged" ? "ENGAGED" : s === "seen" ? "READ_SEEN" : s === "reached" ? "DELIVERED_NO_ENGAGEMENT" : s === "dormant" ? "DORMANT" : "FIRST_TIME_NEVER_SENT"} />
+            <div key={s} className={cn(card(on), "items-stretch p-0")}>
+              <button type="button" role="checkbox" aria-checked={on} data-segment={s} onClick={() => toggle(s)} className="flex min-w-0 flex-1 items-start gap-2.5 p-2.5 text-left">
+                {box(on)}
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-baseline justify-between gap-2">
+                    <span className="font-semibold">{isTa ? LABEL[s].ta : LABEL[s].en}</span>
+                    <span className="tabular text-sm font-semibold" data-testid={`segment-total-${s}`}>{n(seg.eligible + seg.excluded)}</span>
                   </span>
-                  <span className="tabular text-sm font-semibold" data-testid={`segment-total-${s}`}>{n(seg.eligible + seg.excluded)}</span>
-                </span>
-                <span className="block text-xs text-muted">{isTa ? LABEL[s].hintTa : LABEL[s].hint}</span>
-                {s === "dormant" && seg.moved > 0 ? (
-                  <span className="block text-xs text-warning" data-testid="moved-inactive-count">
-                    {isTa
-                      ? `${n(seg.eligible)} பேருக்கு மீண்டும் சலுகை அனுப்பலாம் · நீங்கள் மாற்றிய ${n(seg.moved)} பேர் விலக்கு`
-                      : `${n(seg.eligible)} can get a win-back offer · ${n(seg.moved)} you moved here are left out`}
-                  </span>
-                ) : (
-                  seg.excluded > 0 && (
-                    <span className="block text-xs text-muted" data-testid={`segment-sendable-${s}`}>
-                      {isTa ? `இப்போது ${n(seg.eligible)} பேருக்கு அனுப்பலாம்` : `${n(seg.eligible)} can be sent now`}
+                  <span className="block text-xs text-muted">{isTa ? LABEL[s].hintTa : LABEL[s].hint}</span>
+                  {s === "dormant" && seg.moved > 0 ? (
+                    <span className="block text-xs text-warning" data-testid="moved-inactive-count">
+                      {isTa
+                        ? `${n(seg.eligible)} பேருக்கு மீண்டும் சலுகை அனுப்பலாம் · நீங்கள் மாற்றிய ${n(seg.moved)} பேர் விலக்கு`
+                        : `${n(seg.eligible)} can get a win-back offer · ${n(seg.moved)} you moved here are left out`}
                     </span>
-                  )
-                )}
-              </span>
-            </button>
+                  ) : (
+                    seg.excluded > 0 && (
+                      <span className="block text-xs text-muted" data-testid={`segment-sendable-${s}`}>
+                        {isTa ? `இப்போது ${n(seg.eligible)} பேருக்கு அனுப்பலாம்` : `${n(seg.eligible)} can be sent now`}
+                      </span>
+                    )
+                  )}
+                </span>
+              </button>
+              <div className="flex shrink-0 items-start pr-2 pt-2">
+                <ClassificationInfoIcon statusKey={s === "engaged" ? "ENGAGED" : s === "seen" ? "READ_SEEN" : s === "reached" ? "DELIVERED_NO_ENGAGEMENT" : s === "dormant" ? "DORMANT" : "FIRST_TIME_NEVER_SENT"} />
+              </div>
+            </div>
           );
         })}
       </div>

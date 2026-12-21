@@ -3,6 +3,7 @@ import { getSettings } from "@/lib/provider";
 import { senderFor } from "@/lib/senders";
 import { getScope } from "@/lib/session";
 import { ConnectLink } from "./connect-link";
+import { T } from "./portal-ui";
 
 const VERIFY_NOTE =
   "Until your business is verified with Meta, your daily messaging limit stays low. Thabaal can guide you through that verification once you are connected.";
@@ -46,9 +47,15 @@ export async function ConnectWhatsApp() {
       <div data-lock-free className="card" style={{ marginBottom: 16, borderLeft: "6px solid var(--bar2)" }}>
         <div className="hd">
           <div>
-            <h2 style={{ fontSize: 17 }}>{waiting ? "Finish on Meta's page" : "Connect your WhatsApp"}</h2>
+            <h2 style={{ fontSize: 17 }}>
+              {waiting ? <T ta="Meta பக்கத்தில் நிறைவு செய்யுங்கள்">Finish on Meta&apos;s page</T> : <T ta="உங்கள் WhatsApp-ஐ இணைக்கவும்">Connect your WhatsApp</T>}
+            </h2>
             {!showButton ? (
-              <p className="muted small">Campaigns, chats and orders start once your WhatsApp number is connected. Thabaal will connect it with you, so there is nothing to do here yet.</p>
+              <p className="muted small">
+                <T ta="உங்கள் WhatsApp எண் இணைக்கப்பட்டவுடன் பிரச்சாரங்கள், உரையாடல்கள் மற்றும் ஆர்டர்கள் தொடங்கும். தபால் குழு உங்களுடன் இணைத்துத் தரும்; இப்போது நீங்கள் செய்ய வேண்டியது ஒன்றுமில்லை.">
+                  Campaigns, chats and orders start once your WhatsApp number is connected. Thabaal will connect it with you, so there is nothing to do here yet.
+                </T>
+              </p>
             ) : waiting ? (
               <p className="muted small">
                 Meta&apos;s page opened in another tab. Finish it there. This card changes to Connected once Thabaal has linked your number, usually within one working day.

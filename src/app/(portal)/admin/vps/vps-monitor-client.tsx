@@ -346,26 +346,28 @@ export function VpsMonitorClient({
       <section className="card" style={{ padding: 18, marginTop: 16 }}>
         <h2 style={{ margin: "0 0 12px", fontSize: 17 }}>Top 10 PostgreSQL Tables by Total Size</h2>
         {metrics.postgres.topTables.length > 0 ? (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>Table</th>
-                <th style={{ textAlign: "right" }}>Total Size</th>
-                <th style={{ textAlign: "right" }}>Table Heap</th>
-                <th style={{ textAlign: "right" }}>Indexes</th>
-              </tr>
-            </thead>
-            <tbody>
-              {metrics.postgres.topTables.map((t) => (
-                <tr key={t.tableName}>
-                  <td style={{ fontFamily: "monospace", fontSize: 13 }}>{t.tableName}</td>
-                  <td style={{ textAlign: "right", fontWeight: 600 }}>{fmtBytes(t.totalBytes)}</td>
-                  <td style={{ textAlign: "right" }}>{fmtBytes(t.tableBytes)}</td>
-                  <td style={{ textAlign: "right" }}>{fmtBytes(t.indexBytes)}</td>
+          <div style={{ overflowX: "auto", maxWidth: "100%" }}>
+            <table className="tbl">
+              <thead>
+                <tr>
+                  <th>Table</th>
+                  <th style={{ textAlign: "right" }}>Total Size</th>
+                  <th style={{ textAlign: "right" }}>Table Heap</th>
+                  <th style={{ textAlign: "right" }}>Indexes</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
+              </thead>
+              <tbody>
+                {metrics.postgres.topTables.map((t) => (
+                  <tr key={t.tableName}>
+                    <td style={{ fontFamily: "monospace", fontSize: 13 }}>{t.tableName}</td>
+                    <td style={{ textAlign: "right", fontWeight: 600 }}>{fmtBytes(t.totalBytes)}</td>
+                    <td style={{ textAlign: "right" }}>{fmtBytes(t.tableBytes)}</td>
+                    <td style={{ textAlign: "right" }}>{fmtBytes(t.indexBytes)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         ) : (
           <p className="mute" style={{ margin: 0 }}>
             {metrics.postgres.available ? "No user tables found." : "Table breakdown unavailable while database metrics are unreachable."}

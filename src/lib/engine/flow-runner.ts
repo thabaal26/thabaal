@@ -30,7 +30,9 @@ import { readFields } from "../custom-fields";
 import { pushAutomationLeadToSheet } from "../google-sheets-live";
 import { clock } from "../assistant-intents";
 import { runBoundedAiAgentStep } from "../ai";
-import { reserveAiQuota, settleAiQuota } from "./ai-quota";
+import { markAiInFlight, reclaimAllExpiredAiLeases, reserveAiQuota, settleAiQuota } from "./ai-quota";
+import { resolveOutboundDecision } from "../workspace-guard";
+import { resolveEffectiveSender } from "../senders";
 import { retrieveTenantKnowledgeChunks } from "./knowledge-chunks";
 import { asMode } from "./buttons";
 import {
@@ -500,6 +502,13 @@ async function deliverOutboundActions(
   const provider: BotProviderType = meta.provider ?? "META";
   let optedOutAllNow = customer.optedOut;
   const allowTemplates = meta.canSendTemplate ?? meta.canSend;
+  // Unified tri-state safety gate across BOTH Meta and WAHA paths (DEMO -> SIMULATED, SUSPENDED/unpaid -> BLOCKED)
+  const decision = await resolveOutboundDecision(customer.clientId, senderId, "chatbot outbound send");
+  if (decision.mode === "BLOCKED") {
+    console.warn(`[flow-runner] Outbound actions blocked for ${customer.clientId}: ${decision.reason}`);
+    return;
+  }
+  const simulateOnly = decision.mode === "SIMULATED";
   for (const act of actions) {
     if (act.kind === "schedule_wait") continue;
     if (act.kind === "push_sheet") {
@@ -575,7 +584,7 @@ async function deliverOutboundActions(
         continue;
       }
       const sendLocalText = async (txt: string, label: string) => {
-        if (!meta.wahaCfg) {
+        if (simulateOnly || !meta.wahaCfg) {
           await logMessage(customer.id, label, txt, { id: `demo.${randomUUID()}`, simulated: true }, senderId);
           return;
         }
@@ -598,6 +607,24 @@ async function deliverOutboundActions(
       } else if (act.kind === "media" && act.caption) {
         await sendLocalText(act.caption, act.label);
       }
+      continue;
+    }
+
+    if (simulateOnly && !optedOutAllNow) {
+      // Strictly simulate ALL Meta actions when workspace is in DEMO mode — never reach live Meta Graph API!
+      const isTpl = act.kind === "send_template";
+      if ((isTpl && !allowTemplates) || (!isTpl && !meta.canSend)) continue;
+      const summary =
+        act.kind === "text"
+          ? act.text
+          : act.kind === "send_template"
+            ? `[Template: ${act.templateName}]`
+            : act.kind === "media"
+              ? act.caption || `[Media: ${act.mediaKind}]`
+              : "body" in act && typeof act.body === "string"
+                ? act.body
+                : `[${act.kind}]`;
+      await logMessage(customer.id, "label" in act && typeof act.label === "string" ? act.label : `Bot: ${act.kind}`, summary, { id: `demo.${randomUUID()}`, simulated: true }, senderId);
       continue;
     }
 
@@ -971,6 +998,7 @@ export async function runBotEngine(
           };
         } else {
           let usedTokens = 0;
+          let settleOutcome: "completed" | "released" | "unknown" = "released";
           try {
             const preLocale = resolveConversationLocale({
               explicitSessionLocale: preSess?.sessionLocale,
@@ -989,6 +1017,9 @@ export async function runBotEngine(
             }).catch(() => []);
             const s = pay?.settings;
             const hoursNote = s?.hoursOn ? `${clock(s.openAt)} to ${clock(s.closeAt)}` : null;
+            // Mark IN_FLIGHT right before external LLM provider call so crash recovery distinguishes never-sent vs ambiguous
+            await markAiInFlight(quota.reservation, now);
+            settleOutcome = "unknown";
             const agentRes = await runBoundedAiAgentStep({
               businessName: shop.name,
               systemGoal: waitingPreNode.systemGoal,
@@ -999,6 +1030,7 @@ export async function runBotEngine(
               preferredLocale: preLocale,
             });
             usedTokens = agentRes?.estimatedTokensUsed ?? 200;
+            settleOutcome = "completed";
             if (!agentRes || !agentRes.grounded) {
               precomputedAiResolution = {
                 selectedExitHandle: "handoff",
@@ -1014,7 +1046,7 @@ export async function runBotEngine(
               };
             }
           } finally {
-            await settleAiQuota(quota.reservation, usedTokens);
+            await settleAiQuota(quota.reservation, usedTokens, settleOutcome);
           }
         }
       }
@@ -1316,13 +1348,14 @@ export async function runBotEngine(
     });
 
     const usedSessionId = stepRes.nextSession?.sessionId ?? activeSession?.sessionId ?? usedFlowId;
+    const pinnedSenderId = verifiedNumberId ?? null;
     for (const act of stepRes.outbound) {
       if (act.kind === "schedule_wait") {
         const runAt = new Date(now.getTime() + act.delayMinutes * 60_000);
         const idemKey = `wait:${usedSessionId}:${act.nodeId}:${usedFlowVersion}`;
         await tx.botScheduledJob.upsert({
           where: { idempotencyKey: idemKey },
-          update: { runAt, status: "PENDING", leaseUntil: null, lastError: null },
+          update: { runAt, status: "PENDING", leaseUntil: null, lastError: null, effectiveSenderId: pinnedSenderId },
           create: {
             clientId: customer.clientId,
             conversationId: conv.id,
@@ -1331,6 +1364,7 @@ export async function runBotEngine(
             flowVersion: usedFlowVersion,
             nodeId: act.nodeId,
             sessionId: usedSessionId,
+            effectiveSenderId: pinnedSenderId,
             idempotencyKey: idemKey,
             runAt,
             status: "PENDING",
@@ -1511,12 +1545,18 @@ export async function runBotEngine(
 }
 
 /**
- * Polls durable `BotScheduledJob` rows safely using PostgreSQL FOR UPDATE SKIP LOCKED (V3-C).
- * Cancels cleanly if customer opted out, paused, or moved off the wait step; strictly restricts
- * deliveries outside the 24-hour Meta service window to `send_template` actions only.
+ * Polls durable `BotScheduledJob` rows safely using PostgreSQL FOR UPDATE SKIP LOCKED (V3-C + Batch 2 Outbox).
+ * - Reclaims stale RUNNING leases cleanly.
+ * - Validates tenant LIVE_ACTIVE/DEMO/plan/suspension, customer deletedAt/optedOut, and pinned effectiveSenderId.
+ * - Evaluates real current shopOpen & hasOpenOrder conditions.
+ * - Writes durable `BotActionOutbox` intents atomically in the SAME transaction and sets job OUTBOX_PENDING
+ *   (never COMPLETED before outbound delivery).
  */
-export async function processScheduledBotJobs(now = new Date(), limit = 25): Promise<{ claimed: number; completed: number; cancelled: number }> {
-  if (!isGlobalBotEngineEnabled()) return { claimed: 0, completed: 0, cancelled: 0 };
+export async function processScheduledBotJobs(
+  now = new Date(),
+  limit = 25,
+): Promise<{ claimed: number; completed: number; cancelled: number; queuedOutbox: number }> {
+  if (!isGlobalBotEngineEnabled()) return { claimed: 0, completed: 0, cancelled: 0, queuedOutbox: 0 };
 
   const batchLimit = Math.max(1, Math.min(100, limit));
   const leaseUntil = new Date(now.getTime() + 120_000);
@@ -1532,11 +1572,13 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
         flowVersion: number;
         nodeId: string;
         sessionId: string;
+        effectiveSenderId: string | null;
       }[]
     >`
-      SELECT "id", "clientId", "conversationId", "customerId", "flowId", "flowVersion", "nodeId", "sessionId"
+      SELECT "id", "clientId", "conversationId", "customerId", "flowId", "flowVersion", "nodeId", "sessionId", "effectiveSenderId"
       FROM "BotScheduledJob"
-      WHERE "status" = 'PENDING' AND "runAt" <= ${now}
+      WHERE ("status" = 'PENDING' AND "runAt" <= ${now})
+         OR ("status" = 'RUNNING' AND "leaseUntil" IS NOT NULL AND "leaseUntil" <= ${now})
       ORDER BY "runAt" ASC
       LIMIT ${batchLimit}
       FOR UPDATE SKIP LOCKED
@@ -1552,20 +1594,37 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
 
   let completed = 0;
   let cancelled = 0;
+  let queuedOutbox = 0;
   const settings = await getSettings();
 
   for (const job of claimed) {
     try {
-      const [customer, client, conv, shop] = await Promise.all([
-        db.customer.findUnique({ where: { id: job.customerId }, select: { id: true, clientId: true, phone: true, name: true, optedOut: true, tags: true } }),
-        db.client.findUnique({ where: { id: job.clientId }, select: { id: true, automationMode: true, defaultLocale: true, countryCode: true, defaultCurrency: true, timezone: true, website: true, enabledBlueprints: true } }),
+      const [customer, client, conv, shop, pay, openOrderCount] = await Promise.all([
+        db.customer.findUnique({
+          where: { id: job.customerId },
+          select: { id: true, clientId: true, phone: true, name: true, optedOut: true, deletedAt: true, tags: true },
+        }),
+        db.client.findUnique({
+          where: { id: job.clientId },
+          select: { id: true, automationMode: true, defaultLocale: true, countryCode: true, defaultCurrency: true, timezone: true, website: true, enabledBlueprints: true },
+        }),
         db.conversation.findUnique({ where: { customerId: job.customerId } }),
         shopInfoFor(job.clientId),
+        paySettingsFor(job.clientId),
+        db.order.count({
+          where: {
+            clientId: job.clientId,
+            customerId: job.customerId,
+            status: { in: ["NEW", "CONFIRMED", "PAID", "DISPATCHED"] },
+          },
+        }),
       ]);
 
       const activeSess = conv?.flowState && typeof conv.flowState === "object" ? (conv.flowState as FlowSessionState) : null;
       const validState =
         customer &&
+        customer.clientId === job.clientId &&
+        !customer.deletedAt &&
         client &&
         asMode(client.automationMode) === "engine" &&
         !customer.optedOut &&
@@ -1578,7 +1637,18 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
       if (!validState || !customer || !client || !conv || !activeSess) {
         await db.botScheduledJob.update({
           where: { id: job.id },
-          data: { status: "CANCELLED", lastError: "Superseded, paused, or opted out before wake", leaseUntil: null },
+          data: { status: "CANCELLED", lastError: customer?.deletedAt ? "Customer archived before wake" : "Superseded, paused, or opted out before wake", leaseUntil: null },
+        });
+        cancelled++;
+        continue;
+      }
+
+      // Check outbound policy BEFORE advancing flow state (DEMO -> SIMULATED, LIVE_ACTIVE -> LIVE, SUSPENDED/unpaid/deleted sender -> BLOCKED)
+      const outboundDecision = await resolveOutboundDecision(job.clientId, job.effectiveSenderId, "scheduled bot wait");
+      if (outboundDecision.mode === "BLOCKED") {
+        await db.botScheduledJob.update({
+          where: { id: job.id },
+          data: { status: "CANCELLED", lastError: `Blocked by policy: ${outboundDecision.reason}`.slice(0, 280), leaseUntil: null },
         });
         cancelled++;
         continue;
@@ -1604,11 +1674,12 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
           .map((r) => [r.id, { id: r.id, version: r.version, name: r.name, graph: r.publishedGraph as unknown as BotGraphV1 }]),
       );
 
+      const shopOpen = pay?.settings.hoursOn ? !isShopClosed(pay.settings, now) : true;
       const vars: FlowContextVars = {
         name: customer.name,
         shop: shop.name,
-        shopOpen: true,
-        hasOpenOrder: false,
+        shopOpen,
+        hasOpenOrder: openOrderCount > 0,
         customerTags: customer.tags ?? [],
         locale: activeSess.sessionLocale || client.defaultLocale,
         defaultLocale: client.defaultLocale,
@@ -1631,17 +1702,13 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
 
       const ctx = await replyContext(customer, now);
       const windowOpen = ctx.open;
-      const canSendFreeform =
-        !customer.optedOut &&
-        windowOpen &&
-        (settings.provider === "META" || (settings.provider === "LOCAL" && isWahaBotAutomationEnabled()));
-      const canSendTemplate = settings.provider === "META" && !customer.optedOut;
-      const jobWahaCfg = settings.provider === "LOCAL" ? wahaConfig(settings) : null;
       const deliverable = windowOpen
         ? resumed.outbound
         : resumed.outbound.filter((a) => a.kind === "send_template" || a.kind === "tag" || a.kind === "handoff" || a.kind === "schedule_wait");
       const suppressedCount = resumed.outbound.length - deliverable.length;
+      const outboxActions = deliverable.filter((a) => a.kind !== "schedule_wait");
 
+      // Single atomic DB transaction: update flow state, enqueue chained waits, and write durable BotActionOutbox rows
       await db.$transaction(async (tx) => {
         await tx.conversation.update({
           where: { id: conv.id },
@@ -1658,7 +1725,7 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
             const idem = `wait:${job.sessionId}:${act.nodeId}:${job.flowVersion}`;
             await tx.botScheduledJob.upsert({
               where: { idempotencyKey: idem },
-              update: { runAt: nextRun, status: "PENDING", leaseUntil: null },
+              update: { runAt: nextRun, status: "PENDING", leaseUntil: null, effectiveSenderId: job.effectiveSenderId },
               create: {
                 clientId: job.clientId,
                 conversationId: conv.id,
@@ -1667,6 +1734,7 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
                 flowVersion: job.flowVersion,
                 nodeId: act.nodeId,
                 sessionId: job.sessionId,
+                effectiveSenderId: job.effectiveSenderId,
                 idempotencyKey: idem,
                 runAt: nextRun,
                 status: "PENDING",
@@ -1674,9 +1742,41 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
             });
           }
         }
+        for (let idx = 0; idx < outboxActions.length; idx++) {
+          const act = outboxActions[idx];
+          const actionIdem = `bot_act:${job.sessionId}:${job.id}:${resumed.lastNodeId}:${idx}`;
+          await tx.botActionOutbox.upsert({
+            where: { idempotencyKey: actionIdem },
+            update: {},
+            create: {
+              clientId: job.clientId,
+              jobId: job.id,
+              conversationId: conv.id,
+              customerId: customer.id,
+              sessionId: job.sessionId,
+              flowId: job.flowId,
+              flowVersion: job.flowVersion,
+              nodeId: resumed.lastNodeId ?? job.nodeId,
+              actionIndex: idx,
+              actionKind: act.kind,
+              payload: {
+                action: act,
+                collectedFields: activeSess.collectedText ?? {},
+              } as unknown as Prisma.InputJsonValue,
+              effectiveSenderId: job.effectiveSenderId,
+              idempotencyKey: actionIdem,
+              status: "PENDING",
+            },
+          });
+          queuedOutbox++;
+        }
         await tx.botScheduledJob.update({
           where: { id: job.id },
-          data: { status: "COMPLETED", leaseUntil: null, lastError: null },
+          data: {
+            status: outboxActions.length > 0 ? "OUTBOX_PENDING" : "COMPLETED",
+            leaseUntil: null,
+            lastError: null,
+          },
         });
         await tx.engineDecision
           .create({
@@ -1685,30 +1785,19 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
               customerId: customer.id,
               inboundId: `job_${job.id}`,
               flowId: job.flowId,
-              nodeId: resumed.lastNodeId,
+              nodeId: resumed.lastNodeId ?? job.nodeId,
               action: !windowOpen && suppressedCount > 0 ? "wait_resumed_outside_window_template_only" : "wait_resumed",
               mode: "engine",
-              executed: canSendTemplate || canSendFreeform,
+              executed: outboxActions.length > 0,
               detail: !windowOpen
-                ? `Wait resumed outside 24h window (${suppressedCount} freeform msg(s) blocked; templates allowed)`
-                : `Wait resumed cleanly within 24h window`,
+                ? `Wait resumed outside 24h window (${suppressedCount} freeform msg(s) blocked; ${outboxActions.length} intent(s) queued)`
+                : `Wait resumed (${outboxActions.length} outbox intent(s) queued, shopOpen=${shopOpen}, hasOpenOrder=${openOrderCount > 0})`,
             },
           })
           .catch(() => {});
       });
 
-      await deliverOutboundActions(customer, deliverable, ctx.cfg, ctx.number?.id ?? null, shop.name, {
-        provider: settings.provider === "LOCAL" ? "LOCAL" : "META",
-        wahaCfg: jobWahaCfg,
-        canSend: canSendFreeform,
-        canSendTemplate,
-        allowedCtaDomains: extractClientAllowedDomains(client),
-        sessionId: job.sessionId,
-        inboundId: `job_${job.id}`,
-        inboundText: "",
-        collectedFields: activeSess.collectedText ?? {},
-      });
-      completed++;
+      if (outboxActions.length === 0) completed++;
     } catch (err) {
       await db.botScheduledJob
         .update({
@@ -1723,5 +1812,173 @@ export async function processScheduledBotJobs(now = new Date(), limit = 25): Pro
     }
   }
 
-  return { claimed: claimed.length, completed, cancelled };
+  // Immediately drain newly queued outbox actions once for low latency; cron continues retries/reconciliation
+  const drained = await processBotActionOutbox(now, Math.max(limit, queuedOutbox));
+  return { claimed: claimed.length, completed: completed + drained.jobsCompleted, cancelled, queuedOutbox };
+}
+
+/**
+ * Durable outbox worker for delayed Chatbot Builder actions (`BotActionOutbox`).
+ * - Transitions stale DISPATCHING rows past leaseUntil to UNKNOWN (never blindly retrying ambiguous sends!).
+ * - Marks DISPATCHING in DB BEFORE calling external provider.
+ * - Re-checks customer deletedAt/optedOut, tenant workspaceMode (DEMO/LIVE_ACTIVE/SUSPENDED), and pinned sender right before dispatch.
+ */
+export async function processBotActionOutbox(
+  now = new Date(),
+  limit = 50,
+): Promise<{ processed: number; accepted: number; simulated: number; blocked: number; failed: number; unknown: number; jobsCompleted: number }> {
+  // Crashed mid-dispatch rows MUST move to UNKNOWN so retries cannot duplicate customer messages!
+  const staleUnknown = await db.botActionOutbox.updateMany({
+    where: { status: "DISPATCHING", leaseUntil: { lte: now } },
+    data: { status: "UNKNOWN", lastError: "Worker lease expired during dispatch (ambiguous outcome)", leaseUntil: null },
+  });
+
+  const batchLimit = Math.max(1, Math.min(100, limit));
+  const leaseUntil = new Date(now.getTime() + 90_000);
+  const rows = await db.$transaction(async (tx) => {
+    const due = await tx.$queryRaw<{ id: string }[]>`
+      SELECT "id"
+      FROM "BotActionOutbox"
+      WHERE "status" = 'PENDING'
+      ORDER BY "createdAt" ASC
+      LIMIT ${batchLimit}
+      FOR UPDATE SKIP LOCKED
+    `;
+    if (!due.length) return [];
+    const ids = due.map((d) => d.id);
+    await tx.botActionOutbox.updateMany({
+      where: { id: { in: ids } },
+      data: { status: "DISPATCHING", leaseUntil, attempts: { increment: 1 } },
+    });
+    return tx.botActionOutbox.findMany({ where: { id: { in: ids } } });
+  });
+
+  const settings = await getSettings();
+  let accepted = 0;
+  let simulated = 0;
+  let blocked = 0;
+  let failed = 0;
+  let unknown = staleUnknown.count;
+  const touchedJobs = new Set<string>();
+
+  for (const row of rows) {
+    touchedJobs.add(row.jobId);
+    try {
+      const [customer, client, shop] = await Promise.all([
+        db.customer.findUnique({
+          where: { id: row.customerId },
+          select: { id: true, clientId: true, phone: true, name: true, optedOut: true, deletedAt: true, tags: true },
+        }),
+        db.client.findUnique({
+          where: { id: row.clientId },
+          select: { id: true, automationMode: true, website: true, enabledBlueprints: true },
+        }),
+        shopInfoFor(row.clientId),
+      ]);
+
+      if (!customer || customer.clientId !== row.clientId || customer.deletedAt || customer.optedOut || !client || asMode(client.automationMode) !== "engine") {
+        await db.botActionOutbox.update({
+          where: { id: row.id },
+          data: { status: "BLOCKED", leaseUntil: null, lastError: customer?.deletedAt ? "Customer archived" : customer?.optedOut ? "Customer opted out" : "Tenant automation disabled" },
+        });
+        blocked++;
+        continue;
+      }
+
+      const decision = await resolveOutboundDecision(row.clientId, row.effectiveSenderId, "bot outbox dispatch");
+      if (decision.mode === "BLOCKED") {
+        await db.botActionOutbox.update({
+          where: { id: row.id },
+          data: { status: "BLOCKED", leaseUntil: null, lastError: decision.reason.slice(0, 280) },
+        });
+        blocked++;
+        continue;
+      }
+
+      const payload = (row.payload ?? {}) as { action?: OutboundAction; collectedFields?: Record<string, string> };
+      const act = payload.action;
+      if (!act) {
+        await db.botActionOutbox.update({
+          where: { id: row.id },
+          data: { status: "FAILED", leaseUntil: null, lastError: "Missing action payload" },
+        });
+        failed++;
+        continue;
+      }
+
+      if (decision.mode === "SIMULATED") {
+        await logMessage(
+          customer.id,
+          "label" in act && typeof act.label === "string" ? act.label : `Bot: ${act.kind}`,
+          "text" in act && typeof act.text === "string" ? act.text : `[Simulated ${act.kind}]`,
+          { id: `demo.${row.id}`, simulated: true },
+          row.effectiveSenderId,
+        );
+        await db.botActionOutbox.update({
+          where: { id: row.id },
+          data: { status: "SIMULATED", leaseUntil: null, sentAt: now, providerMessageId: `demo.${row.id}` },
+        });
+        simulated++;
+        continue;
+      }
+
+      const senderRes = await resolveEffectiveSender(row.clientId, row.effectiveSenderId);
+      if (senderRes.status !== "resolved") {
+        await db.botActionOutbox.update({
+          where: { id: row.id },
+          data: { status: "BLOCKED", leaseUntil: null, lastError: senderRes.reason.slice(0, 280) },
+        });
+        blocked++;
+        continue;
+      }
+
+      const ctx = await replyContext(customer, now);
+      const canSendFreeform = ctx.open && (settings.provider === "META" || (settings.provider === "LOCAL" && isWahaBotAutomationEnabled()));
+      const canSendTemplate = settings.provider === "META";
+
+      await deliverOutboundActions(customer, [act], senderRes.cfg, senderRes.number.id, shop.name, {
+        provider: settings.provider === "LOCAL" ? "LOCAL" : "META",
+        wahaCfg: settings.provider === "LOCAL" ? wahaConfig(settings) : null,
+        canSend: canSendFreeform,
+        canSendTemplate,
+        allowedCtaDomains: extractClientAllowedDomains(client),
+        sessionId: row.sessionId,
+        inboundId: row.idempotencyKey,
+        inboundText: "",
+        collectedFields: payload.collectedFields ?? {},
+      });
+
+      await db.botActionOutbox.update({
+        where: { id: row.id },
+        data: { status: "ACCEPTED", leaseUntil: null, sentAt: now, lastError: null },
+      });
+      accepted++;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isAmbiguous = /timeout|abort|ETIMEDOUT|ECONNRESET|fetch failed/i.test(msg);
+      await db.botActionOutbox.update({
+        where: { id: row.id },
+        data: { status: isAmbiguous ? "UNKNOWN" : "FAILED", leaseUntil: null, lastError: msg.slice(0, 280) },
+      });
+      if (isAmbiguous) unknown++;
+      else failed++;
+    }
+  }
+
+  // Reconcile parent BotScheduledJob rows once zero PENDING/DISPATCHING intents remain
+  let jobsCompleted = 0;
+  for (const jobId of touchedJobs) {
+    const remaining = await db.botActionOutbox.count({
+      where: { jobId, status: { in: ["PENDING", "DISPATCHING"] } },
+    });
+    if (remaining === 0) {
+      const res = await db.botScheduledJob.updateMany({
+        where: { id: jobId, status: "OUTBOX_PENDING" },
+        data: { status: "COMPLETED", leaseUntil: null },
+      });
+      jobsCompleted += res.count;
+    }
+  }
+
+  return { processed: rows.length, accepted, simulated, blocked, failed, unknown, jobsCompleted };
 }

@@ -1,13 +1,16 @@
 import { NextResponse } from "next/server";
-import { requireManager } from "@/lib/session";
+import { requireApiManager } from "@/lib/api-auth";
+import { verifySameOrigin, rejectCrossSite } from "@/lib/csrf";
 import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import { readClientBusinessAssets, syncMetaBusinessAssets } from "@/lib/meta-business-assets";
 
 export async function POST(request: Request) {
-  const scope = await requireManager(true, { evenIfLocked: true });
-  if ("denied" in scope) {
-    return NextResponse.json({ ok: false, message: scope.denied }, { status: 403 });
-  }
+  const originCheck = verifySameOrigin(request);
+  if (!originCheck.ok) return rejectCrossSite(originCheck.reason);
+
+  const auth = await requireApiManager(true, { evenIfLocked: true });
+  if ("response" in auth) return auth.response;
+  const scope = auth.scope;
   const body = (await request.json().catch(() => ({}))) as { clientId?: string; businessId?: string };
   const targetClientId = scope.isAdmin && body.clientId ? body.clientId.trim() : scope.clientId;
   if (!targetClientId) {

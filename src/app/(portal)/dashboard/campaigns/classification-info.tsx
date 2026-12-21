@@ -31,7 +31,7 @@ export function ClassificationInfoIcon({
           setOpen(true);
         }}
         className={cn(
-          "inline-flex items-center justify-center p-0.5 text-muted hover:text-ink focus:outline-none rounded transition",
+          "inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center p-0.5 text-muted hover:text-ink focus:outline-none focus-visible:ring-2 focus-visible:ring-brand rounded transition",
           className
         )}
       >

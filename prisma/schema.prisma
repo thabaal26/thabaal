@@ -197,8 +197,10 @@ model Client {
   botKnowledge          BotKnowledgeItem[]
   botKnowledgeChunks    BotKnowledgeChunk[]
   tenantAiUsages        TenantAiUsage[]
+  tenantAiReservations  TenantAiReservation[]
   httpConnections       TenantHttpConnection[]
   botScheduledJobs      BotScheduledJob[]
+  botActionOutboxes     BotActionOutbox[]
 }
 
 /// One sending number on Meta's Cloud API. Templates belong to its WhatsApp Business
@@ -972,14 +974,25 @@ model RazorpayRecord {
   paymentId   String?
   /// What the payment produced: PlanPurchase id or WalletEntry id.
   refId       String?
-  note        String?
-  createdBy   String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  note              String?
+  createdBy         String?
+  /// Durable async cancellation outbox for superseded subscriptions (CANCEL_REQUESTED | CANCEL_UNKNOWN | RETRY_PENDING | CANCELLED).
+  cancelStatus      String?
+  /// "immediate" | "cycle_end"
+  cancelMode        String?
+  cancelReason      String?
+  cancelRequestedAt DateTime?
+  cancelAttempts    Int       @default(0)
+  cancelNextRetryAt DateTime?
+  cancelLastError   String?
+  supersededByRef   String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   @@index([kind, lookupKey])
   @@index([clientId, kind, status])
   @@index([paymentId])
+  @@index([kind, cancelStatus, cancelNextRetryAt])
 }
 
 /// Razorpay webhook events already handled (x-razorpay-event-id).
@@ -1409,6 +1422,26 @@ model TenantAiUsage {
   @@unique([clientId, quotaDate])
 }
 
+/// Per-call AI lease ledger preventing permanent daily deadlock on process crashes (Batch 4).
+model TenantAiReservation {
+  id             String    @id @default(cuid())
+  clientId       String
+  client         Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  quotaDate      String    // UTC YYYY-MM-DD
+  requestKey     String    @unique
+  reservedTokens Int
+  actualTokens   Int?
+  /// RESERVED | IN_FLIGHT | COMPLETED | RELEASED | UNKNOWN | EXPIRED
+  status         String    @default("RESERVED")
+  leaseExpiresAt DateTime
+  heartbeatAt    DateTime  @default(now())
+  createdAt      DateTime  @default(now())
+  resolvedAt     DateTime?
+
+  @@index([clientId, quotaDate, status])
+  @@index([status, leaseExpiresAt])
+}
+
 /// Pre-registered external HTTPS connector allowlisted per tenant (V3-C SSRF/DNS-rebinding safe).
 model TenantHttpConnection {
   id              String   @id @default(cuid())
@@ -1436,20 +1469,55 @@ model BotScheduledJob {
   flowId         String
   flowVersion    Int
   nodeId         String
-  sessionId      String
-  idempotencyKey String    @unique
-  runAt          DateTime
-  /// PENDING | RUNNING | COMPLETED | CANCELLED | FAILED
-  status         String    @default("PENDING")
-  attempts       Int       @default(0)
-  maxAttempts    Int       @default(3)
-  leaseUntil     DateTime?
-  lastError      String?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  sessionId         String
+  /// Pinned WhatsAppNumber id captured when scheduled so resumes never silently switch sender.
+  effectiveSenderId String?
+  idempotencyKey    String    @unique
+  runAt             DateTime
+  /// PENDING | RUNNING | OUTBOX_PENDING | COMPLETED | CANCELLED | FAILED
+  status            String    @default("PENDING")
+  attempts          Int       @default(0)
+  maxAttempts       Int       @default(3)
+  leaseUntil        DateTime?
+  lastError         String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
 
   @@index([runAt, status])
   @@index([clientId, sessionId, status])
+}
+
+/// Transactional outbound delivery intent ledger for delayed chatbot actions (Batch 2).
+model BotActionOutbox {
+  id                String    @id @default(cuid())
+  clientId          String
+  client            Client    @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  jobId             String
+  conversationId    String
+  customerId        String
+  sessionId         String
+  flowId            String
+  flowVersion       Int
+  nodeId            String
+  actionIndex       Int
+  actionKind        String
+  payload           Json
+  effectiveSenderId String?
+  idempotencyKey    String    @unique
+  /// PENDING | DISPATCHING | ACCEPTED | SIMULATED | BLOCKED | FAILED | UNKNOWN
+  status            String    @default("PENDING")
+  attempts          Int       @default(0)
+  maxAttempts       Int       @default(3)
+  leaseUntil        DateTime?
+  providerMessageId String?
+  lastError         String?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+  sentAt            DateTime?
+
+  @@index([status, leaseUntil])
+  @@index([jobId])
+  @@index([clientId, status])
 }
 
 /// Built-in local media storage for template headers and uploaded images.
@@ -1583,9 +1651,26 @@ model ImportFile {
 
   stagingRecords ImportStagingRecord[]
   errors         ImportErrorLog[]
+  chunkReceipts  ImportChunkReceipt[]
 
   @@index([batchId])
   @@index([clientId])
+}
+
+/// Per-chunk receipt ledger ensuring out-of-order sparse files can never mark an ImportFile UPLOADED prematurely.
+model ImportChunkReceipt {
+  id         String     @id @default(cuid())
+  batchId    String
+  fileId     String
+  file       ImportFile @relation(fields: [fileId], references: [id], onDelete: Cascade)
+  chunkIndex Int
+  byteOffset Int
+  byteLength Int
+  checksum   String
+  createdAt  DateTime   @default(now())
+
+  @@unique([batchId, fileId, chunkIndex])
+  @@index([fileId])
 }
 
 /// Staged raw and normalized row records before production commit.

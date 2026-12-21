@@ -1,5 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
-import { requireManager } from "@/lib/session";
+import { requireApiManager } from "@/lib/api-auth";
 import { storePublicImage } from "@/lib/uploaded-image";
 import { verifySameOrigin, rejectCrossSite } from "@/lib/csrf";
 
@@ -16,8 +16,9 @@ export async function POST(req: NextRequest) {
   const originCheck = verifySameOrigin(req);
   if (!originCheck.ok) return rejectCrossSite(originCheck.reason);
 
-  const s = await requireManager();
-  if ("denied" in s) return NextResponse.json({ error: s.denied }, { status: 403 });
+  const auth = await requireApiManager();
+  if ("response" in auth) return auth.response;
+  const s = auth.scope;
 
   const declaredType = req.headers.get("content-type") ?? "";
   const size = Number(req.headers.get("content-length") ?? 0);

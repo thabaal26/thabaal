@@ -1819,7 +1819,10 @@ test("CHATBOT-BUILDER-ENGINE: Full hybrid invariants, locking, isolation & multi
     });
     await db.botScheduledJob.update({ where: { id: pending2.id }, data: { runAt: new Date(t2.getTime() - 10_000) } });
 
+    // Ensure test tenant has an active connection token for the duration of Test 24 so live outbound policy passes
+    await db.client.update({ where: { id: clientAId }, data: { waToken: `mock-wa-token-${ts}` } });
     const jobRun = await processScheduledBotJobs(new Date(t2.getTime() + 1000), 10);
+    await db.client.update({ where: { id: clientAId }, data: { waToken: null } });
     assert.ok(jobRun.completed >= 1);
 
     const finishedJob = await db.botScheduledJob.findUniqueOrThrow({ where: { id: pending2.id } });

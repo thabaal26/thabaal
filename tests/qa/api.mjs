@@ -95,15 +95,22 @@ await check("API-13", "customers export: viewer and staff → 403 (managers only
     expect(r.status === 403, `${role} got ${r.status}`);
   }
 });
-await check("API-14", "customers export: manager gets own customers as CSV, none of the other shop's", async () => {
+await check("API-14", "customers export: manager gets own customers as CSV (or DEMO synthetic rows in DEMO mode), none of the other shop's", async () => {
+  const shop = await db.client.findUnique({ where: { id: S.shopId }, select: { workspaceMode: true } });
   const r = await get("/api/customers/export", cookie(S.tokens.manager));
   const t = await r.text();
-  const own = await db.customer.findMany({ where: { clientId: S.shopId }, select: { name: true }, take: 3 });
   const other = await db.customer.findMany({ where: { clientId: S.otherId }, select: { name: true } });
   expect(r.status === 200 && /text\/csv/.test(r.headers.get("content-type") ?? ""), `got ${r.status} ${r.headers.get("content-type")}`);
-  for (const c of own) expect(t.includes(c.name), `own customer ${c.name} missing`);
+  if (shop?.workspaceMode === "DEMO") {
+    expect(t.includes("[DEMO] Synthetic Sample Record"), "DEMO workspace export missing synthetic marker");
+    const own = await db.customer.findMany({ where: { clientId: S.shopId }, select: { name: true }, take: 3 });
+    for (const c of own) expect(!t.includes(c.name), `real customer ${c.name} leaked in DEMO export`);
+  } else {
+    const own = await db.customer.findMany({ where: { clientId: S.shopId }, select: { name: true }, take: 3 });
+    for (const c of own) expect(t.includes(c.name), `own customer ${c.name} missing`);
+  }
   for (const c of other) expect(!t.includes(c.name), `other shop's customer ${c.name} leaked`);
-  return `${t.split("\n").length - 1} rows`;
+  return `${t.split("\n").length - 1} rows (${shop?.workspaceMode ?? "UNKNOWN"})`;
 });
 await check("API-15", "customers export: other shop's manager never sees QA Test Shop customers", async () => {
   const t = await (await get("/api/customers/export", cookie(S.tokens.otherManager))).text();
@@ -179,7 +186,7 @@ await check("API-23", "Google sign-in: not configured → clear error; callback 
 const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 // The route takes the raw file as the body, its type in Content-Type and its name in ?filename= (as the editor sends it).
 const upload = (token, bytes, type, name) =>
-  get(`/api/upload?filename=${encodeURIComponent(name)}`, { "content-type": type, ...(token ? cookie(token) : {}) }, { method: "POST", body: bytes });
+  get(`/api/upload?filename=${encodeURIComponent(name)}`, { "content-type": type, origin: BASE, ...(token ? cookie(token) : {}) }, { method: "POST", body: bytes });
 await check("API-24", "upload: no login or viewer → refused, nothing stored", async () => {
   const n0 = await db.uploadedImage?.count?.().catch(() => null);
   const a = await upload(null, PNG, "image/png", "a.png");
@@ -194,13 +201,16 @@ await check("API-25", "upload: wrong type and a text file named .png → 400", a
   const b = await upload(S.tokens.manager, Buffer.from("<script>alert(1)</script>"), "image/png", "evil.png");
   expect(a.status === 400 && b.status === 400, `text ${a.status}, fake png ${b.status}`);
 });
-await check("API-26", "upload: real PNG → 200, served back with nosniff and a sandbox CSP", async () => {
+await check("API-26", "upload: real PNG → 200, private by default (unauth 401), served to owner with nosniff and sandbox CSP", async () => {
   const r = await upload(S.tokens.manager, PNG, "image/png", "pixel.png");
   const j = await r.json();
   expect(r.status === 200, `got ${r.status} ${JSON.stringify(j)}`);
   const url = j.url ?? j.path ?? (j.id ? `/api/upload/${j.id}` : null);
   expect(url, `no url in ${JSON.stringify(j)}`);
-  const g = await get(new URL(url, BASE).pathname);
+  const pathname = new URL(url, BASE).pathname;
+  const unauthGet = await get(pathname);
+  expect(unauthGet.status === 401, `private upload unauth got ${unauthGet.status}`);
+  const g = await get(pathname, cookie(S.tokens.manager));
   expect(g.status === 200 && g.headers.get("content-type") === "image/png", `served ${g.status} ${g.headers.get("content-type")}`);
   expect(g.headers.get("x-content-type-options") === "nosniff" && /sandbox/.test(g.headers.get("content-security-policy") ?? ""), "missing safety headers");
 });

@@ -125,6 +125,57 @@ export async function canSendLiveOutbound(
   };
 }
 
+export type OutboundDecision =
+  | { mode: "SIMULATED"; reason: "DEMO_WORKSPACE" }
+  | { mode: "LIVE"; senderId: string | null }
+  | { mode: "BLOCKED"; reason: string };
+
+/**
+ * Authoritative tri-state outbound safety decision used by both Meta and WAHA paths
+ * (including delayed Chatbot Builder jobs and action outbox dispatchers).
+ * - DEMO workspace strictly resolves to SIMULATED (never touches live Meta/WAHA).
+ * - LIVE_ACTIVE + non-suspended + active subscription + valid connection resolves to LIVE.
+ * - All other states (SUSPENDED, unpaid, pending payment/connection, missing sender) resolve to BLOCKED.
+ */
+export async function resolveOutboundDecision(
+  clientId?: string | null,
+  requestedSenderId?: string | null,
+  operationName = "outbound send",
+): Promise<OutboundDecision> {
+  if (!clientId) {
+    return { mode: "BLOCKED", reason: "MISSING_TENANT_CONTEXT" };
+  }
+  const mode = await getTenantWorkspaceMode(clientId);
+  if (mode === "DEMO") {
+    return { mode: "SIMULATED", reason: "DEMO_WORKSPACE" };
+  }
+  if (mode === "SUSPENDED") {
+    return { mode: "BLOCKED", reason: "TENANT_SUSPENDED" };
+  }
+  if (mode !== "LIVE_ACTIVE") {
+    return { mode: "BLOCKED", reason: `WORKSPACE_${mode}` };
+  }
+
+  const check = await canSendLiveOutbound(clientId, operationName);
+  if (!check.allowed) {
+    return { mode: "BLOCKED", reason: check.reason || "OUTBOUND_POLICY_BLOCKED" };
+  }
+
+  // Verify pinned sender still belongs to this tenant (never silently substitute another number)
+  if (requestedSenderId) {
+    const num = await db.whatsAppNumber.findUnique({
+      where: { id: requestedSenderId },
+      select: { id: true, clientId: true },
+    });
+    if (!num || num.clientId !== clientId) {
+      return { mode: "BLOCKED", reason: "PINNED_SENDER_UNAVAILABLE" };
+    }
+    return { mode: "LIVE", senderId: num.id };
+  }
+
+  return { mode: "LIVE", senderId: null };
+}
+
 /**
  * Enforces execution guard and throws a descriptive error if live dispatch is forbidden.
  */

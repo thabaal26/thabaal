@@ -598,9 +598,16 @@ export function CustomerMenu({ name, optedOut, toggle, remove }: { name: string;
             className="w-full justify-start"
             disabled={pending}
             loading={busy === "remove"}
-            onClick={async () => (await confirmAction(`Delete ${name} and their message history?`)) && run("remove", remove)}
+            onClick={async () =>
+              (await confirmAction({
+                title: "Move customer to Archived Customers?",
+                message: `${name} will be moved to Archived Customers. Existing orders, messages and payment records will be retained and you can restore this profile anytime.`,
+                confirmLabel: "Move to Archived",
+                danger: true,
+              })) && run("remove", remove)
+            }
           >
-            <Trash2 aria-hidden className="size-4 shrink-0" /> Delete customer
+            <Trash2 aria-hidden className="size-4 shrink-0" /> Archive customer
           </Button>
         </div>
       </Sheet>

@@ -178,17 +178,26 @@ describe("Razorpay Billing Remediation: Safe Reuse, Fail-Safe One-Time Orders & 
     assert.notEqual(s2.id, s1.id, "Attempted subscription must NOT be reused");
   });
 
-  test("3. Subscription marked with note (cancelled/closed checkout) is NOT reused", async () => {
+  test("3. Subscription marked with note (cancelled/closed checkout) is NOT reused; cross-tenant callers cannot mutate note", async () => {
     const actor = { clientId: testClientId, name: "Manager", canManage: true, isAdmin: false };
+    const otherActor = { clientId: testClient2Id, name: "Other Manager", canManage: true, isAdmin: false };
+    const viewerActor = { clientId: testClientId, name: "Viewer", canManage: false, isAdmin: false };
     const s1 = await startPlanSubscription(actor, "growth", "m");
     assert.equal(s1.ok, true);
 
-    // Record checkout outcome as closed
-    await recordCheckoutOutcome(s1.id, "closed");
+    // Cross-tenant and viewer callers must be silently refused
+    await recordCheckoutOutcome(otherActor, s1.id, "closed", "attacker spoof");
+    await recordCheckoutOutcome(viewerActor, s1.id, "closed", "viewer spoof");
+    const recUntouched = await db.razorpayRecord.findUnique({ where: { rzpId: s1.id } });
+    assert.equal(recUntouched?.note, null, "Cross-tenant or viewer caller must never modify RazorpayRecord.note");
 
-    // Check DB record has the note
+    // Authorized owner caller records checkout outcome (with long message truncated to 200 chars)
+    await recordCheckoutOutcome(actor, s1.id, "closed", "x".repeat(350));
+
+    // Check DB record has the note and is bounded
     const rec = await db.razorpayRecord.findUnique({ where: { rzpId: s1.id } });
     assert.ok(rec?.note?.includes("Checkout closed"));
+    assert.ok((rec?.note?.length ?? 0) <= 225, `Note too long: ${rec?.note?.length}`);
 
     // Next call must produce a fresh subscription
     const s2 = await startPlanSubscription(actor, "growth", "m");

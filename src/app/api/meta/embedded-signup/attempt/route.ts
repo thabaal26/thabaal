@@ -1,14 +1,17 @@
 import { NextResponse } from "next/server";
-import { requireManager } from "@/lib/session";
+import { requireApiManager } from "@/lib/api-auth";
+import { verifySameOrigin, rejectCrossSite } from "@/lib/csrf";
 import { buildMetaOAuthRedirectUrl, createEmbeddedOAuthState, getPlatformMetaConfig } from "@/lib/whatsapp-embedded";
 
 const ATTEMPT_COOKIE = "thabaal_meta_attempt";
 
 export async function POST(request: Request) {
-  const scope = await requireManager(true, { evenIfLocked: true });
-  if ("denied" in scope) {
-    return NextResponse.json({ ok: false, message: scope.denied }, { status: 403 });
-  }
+  const originCheck = verifySameOrigin(request);
+  if (!originCheck.ok) return rejectCrossSite(originCheck.reason);
+
+  const auth = await requireApiManager(true, { evenIfLocked: true });
+  if ("response" in auth) return auth.response;
+  const scope = auth.scope;
   const targetClientId = scope.clientId;
   if (!targetClientId) {
     return NextResponse.json({ ok: false, message: "No active business workspace selected." }, { status: 400 });

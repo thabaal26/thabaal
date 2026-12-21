@@ -46,7 +46,7 @@ export default async function ThankYouPage() {
               href={wa}
               target="_blank"
               rel="noopener noreferrer"
-              className="block w-full py-3.5 px-4 bg-emerald-600 hover:bg-emerald-500 text-white font-medium rounded-xl transition text-center shadow-lg shadow-emerald-900/30"
+              className="block w-full py-3.5 px-4 bg-emerald-700 hover:bg-emerald-600 text-white font-medium rounded-xl transition text-center shadow-lg shadow-emerald-900/30"
             >
               இப்போதே WhatsApp-ல் பேசுங்கள் 💬
             </a>

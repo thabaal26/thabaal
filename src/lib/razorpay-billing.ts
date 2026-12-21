@@ -525,20 +525,163 @@ export async function startPlanOrder(who: Who, plan: string, cycle: string, cont
   }
 }
 
-/** Ends the business's other auto-renewals once a new one is authorised: a running one stops at its cycle end. */
-async function cancelOtherSubscriptions(clientId: string | null, purpose: string, keepRzpId: string) {
+/**
+ * Durable async cancellation queue for superseded subscriptions (Batch 3).
+ * Written atomically inside DB flows without calling Razorpay synchronously during payment fulfillment.
+ * State policy:
+ * - active -> cycle_end (preserve already-paid period)
+ * - created / authenticated / pending / halted -> immediate (stop upcoming/retry charges!)
+ */
+export async function queueSupersededSubscriptionsCancel(
+  clientId: string | null,
+  purpose: string,
+  keepRef: string,
+  reason = "Superseded by a newer payment",
+  now = new Date(),
+): Promise<number> {
+  if (!clientId) return 0;
   const others = await db.razorpayRecord.findMany({
-    where: { kind: "subscription", purpose, clientId, rzpId: { not: keepRzpId }, status: { in: [...LIVE_SUB, "created"] } },
+    where: {
+      kind: "subscription",
+      purpose,
+      clientId,
+      rzpId: { not: keepRef },
+      status: { in: [...LIVE_SUB, "created"] },
+      OR: [{ cancelStatus: null }, { cancelStatus: { notIn: ["CANCELLED"] } }],
+    },
+    select: { id: true, status: true },
   });
+  let queued = 0;
   for (const o of others) {
+    const cancelMode = o.status === "active" ? "cycle_end" : "immediate";
+    const res = await db.razorpayRecord.updateMany({
+      where: {
+        id: o.id,
+        OR: [{ cancelStatus: null }, { cancelStatus: { notIn: ["CANCEL_REQUESTED", "CANCELLED"] } }],
+      },
+      data: {
+        cancelStatus: "CANCEL_REQUESTED",
+        cancelMode,
+        cancelReason: reason.slice(0, 200),
+        cancelRequestedAt: now,
+        cancelNextRetryAt: now,
+        supersededByRef: keepRef.slice(0, 100),
+      },
+    });
+    queued += res.count;
+  }
+  return queued;
+}
+
+/**
+ * Processes durable Razorpay subscription cancellation intents outside payment transactions.
+ * Reconciles CANCEL_UNKNOWN via GET before retrying cancel so timeouts never produce false states.
+ */
+export async function processPendingRazorpayCancellations(
+  now = new Date(),
+  limit = 10,
+): Promise<{ checked: number; cancelled: number; retried: number; unknown: number }> {
+  const due = await db.razorpayRecord.findMany({
+    where: {
+      kind: "subscription",
+      cancelStatus: { in: ["CANCEL_REQUESTED", "RETRY_PENDING", "CANCEL_UNKNOWN"] },
+      cancelAttempts: { lt: 8 },
+      OR: [{ cancelNextRetryAt: null }, { cancelNextRetryAt: { lte: now } }],
+    },
+    orderBy: { cancelRequestedAt: "asc" },
+    take: Math.max(1, Math.min(25, limit)),
+  });
+
+  let cancelled = 0;
+  let retried = 0;
+  let unknown = 0;
+
+  for (const rec of due) {
+    const attempt = rec.cancelAttempts + 1;
+    const backoffMs = Math.min(6 * 3_600_000, 5 * 60_000 * Math.pow(2, Math.max(0, attempt - 1)));
+    const nextRetryAt = new Date(now.getTime() + backoffMs);
+
     try {
-      const atEnd = o.status === "active";
-      const s = await rzp<RzpSubscription>("POST", `/subscriptions/${o.rzpId}/cancel`, { cancel_at_cycle_end: atEnd ? 1 : 0 });
-      await db.razorpayRecord.update({ where: { id: o.id }, data: { status: atEnd ? "cancelling" : s.status, note: "Replaced by a new auto-renew" } });
+      // Always fetch authoritative Razorpay status when state is uncertain or paused
+      let liveStatus = rec.status;
+      if (rec.cancelStatus === "CANCEL_UNKNOWN" || rec.status === "paused") {
+        const fetched = await rzp<RzpSubscription>("GET", `/subscriptions/${rec.rzpId}`);
+        liveStatus = fetched.status;
+        if (["cancelled", "completed", "expired"].includes(liveStatus)) {
+          await db.razorpayRecord.update({
+            where: { id: rec.id },
+            data: { status: liveStatus, cancelStatus: "CANCELLED", cancelAttempts: attempt, cancelLastError: null, cancelNextRetryAt: null },
+          });
+          cancelled++;
+          continue;
+        }
+      }
+
+      if (["cancelled", "completed", "expired"].includes(liveStatus)) {
+        await db.razorpayRecord.update({
+          where: { id: rec.id },
+          data: { status: liveStatus, cancelStatus: "CANCELLED", cancelAttempts: attempt, cancelLastError: null, cancelNextRetryAt: null },
+        });
+        cancelled++;
+        continue;
+      }
+
+      const atEnd = liveStatus === "active" && rec.cancelMode !== "immediate";
+      const res = await rzp<RzpSubscription>("POST", `/subscriptions/${rec.rzpId}/cancel`, {
+        cancel_at_cycle_end: atEnd ? 1 : 0,
+      });
+      await db.razorpayRecord.update({
+        where: { id: rec.id },
+        data: {
+          status: atEnd ? "cancelling" : res.status,
+          cancelStatus: "CANCELLED",
+          cancelAttempts: attempt,
+          cancelLastError: null,
+          cancelNextRetryAt: null,
+          note: rec.cancelReason ?? "Replaced by another payment",
+        },
+      });
+      cancelled++;
     } catch (e) {
-      console.error("razorpay cancel replaced subscription", o.rzpId, e);
+      const msg = e instanceof Error ? e.message : String(e);
+      // If provider confirms already cancelled, reconcile via GET before marking terminal
+      if (/already cancelled|not cancellable/i.test(msg)) {
+        try {
+          const check = await rzp<RzpSubscription>("GET", `/subscriptions/${rec.rzpId}`);
+          if (["cancelled", "completed", "expired"].includes(check.status)) {
+            await db.razorpayRecord.update({
+              where: { id: rec.id },
+              data: { status: check.status, cancelStatus: "CANCELLED", cancelAttempts: attempt, cancelLastError: null, cancelNextRetryAt: null },
+            });
+            cancelled++;
+            continue;
+          }
+        } catch {}
+      }
+      const isAmbiguous = /timeout|abort|ETIMEDOUT|ECONNRESET|fetch failed/i.test(msg);
+      await db.razorpayRecord.update({
+        where: { id: rec.id },
+        data: {
+          cancelStatus: isAmbiguous ? "CANCEL_UNKNOWN" : "RETRY_PENDING",
+          cancelAttempts: attempt,
+          cancelNextRetryAt: nextRetryAt,
+          cancelLastError: msg.slice(0, 240),
+        },
+      });
+      if (isAmbiguous) unknown++;
+      else retried++;
     }
   }
+
+  return { checked: due.length, cancelled, retried, unknown };
+}
+
+/** Ends the business's other auto-renewals once a new one is authorised: a running one stops at its cycle end. */
+async function cancelOtherSubscriptions(clientId: string | null, purpose: string, keepRzpId: string) {
+  await queueSupersededSubscriptionsCancel(clientId, purpose, keepRzpId, "Replaced by a new auto-renew");
+  await processPendingRazorpayCancellations(new Date(), 10).catch((e) =>
+    console.error("razorpay cancel replaced subscriptions worker", e),
+  );
 }
 
 /** A captured charge of a subscription: one verified plan period (or, for the admin test, just a note). */
@@ -901,6 +1044,13 @@ async function applyOrderPayment(orderId: string, paymentId: string): Promise<Re
       note: `One-time ${orderId}`,
     });
     await db.razorpayRecord.update({ where: { id: rec.id }, data: { paymentId: p.id, ...(r.ok ? { status: "paid", refId: r.id ?? rec.refId } : { note: r.message }) } });
+    // Queue cancellation of any pending/active auto-pay mandate OUTSIDE payment fulfillment (durable outbox!).
+    // Never fails the merchant's paid one-time entitlement if Razorpay's cancel API flakes.
+    if (r.ok) {
+      await queueSupersededSubscriptionsCancel(rec.clientId, "plan", orderId, `Replaced by one-time order ${orderId}`).catch((e) =>
+        console.error("queueSupersededSubscriptionsCancel", orderId, e),
+      );
+    }
     if (!r.ok) await alertThabaal("Razorpay plan payment needs a look", rec.clientId, [["Payment", p.id], ["Problem", r.message]]);
     if (r.ok && r.code !== "already") {
       await notifyTenantPaymentSuccess({
@@ -952,14 +1102,28 @@ async function applyOrderPayment(orderId: string, paymentId: string): Promise<Re
   return { ok: txRes.ok, message: txRes.message };
 }
 
-/** Records checkout outcome (closed/failed) so that failed attempts are immediately invalidated from reuse. */
-export async function recordCheckoutOutcome(rzpId: string, outcome: "closed" | "failed", message?: string): Promise<void> {
+/** Records checkout outcome (closed/failed) scoped strictly to the authenticated tenant/admin. */
+export async function recordCheckoutOutcome(
+  who: Who,
+  rzpId: string,
+  outcome: "closed" | "failed",
+  message?: string,
+): Promise<void> {
+  if (!who.canManage && !who.isAdmin) return;
+  if (outcome !== "closed" && outcome !== "failed") return;
   const cleanId = String(rzpId ?? "").trim().slice(0, 100);
   if (!cleanId) return;
+  const safeMessage = String(message ?? "")
+    .replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ")
+    .trim()
+    .slice(0, 200);
+  const where = who.isAdmin
+    ? { rzpId: cleanId, status: "created", note: null }
+    : { rzpId: cleanId, clientId: who.clientId ?? "__missing__", status: "created", note: null };
   try {
     await db.razorpayRecord.updateMany({
-      where: { rzpId: cleanId, status: "created", note: null },
-      data: { note: `Checkout ${outcome}: ${message || (outcome === "closed" ? "Modal closed by user" : "Failed in checkout")}` },
+      where,
+      data: { note: `Checkout ${outcome}: ${safeMessage || (outcome === "closed" ? "Modal closed by user" : "Failed in checkout")}` },
     });
   } catch (e) {
     console.error("recordCheckoutOutcome error:", e);

@@ -37,7 +37,8 @@ export function MetaBusinessConnectionCard({ data, canManageIntegration }: Props
     : { tone: "mute", label: "Not rated yet", labelTa: "மதிப்பிடப்படவில்லை" }
   );
 
-  const hasConfig = Boolean(data.wabaId || data.fallbackPhoneNumberId || data.phoneNumbers.length > 0);
+  const isConnected = data.connectionStatus === "CONNECTED";
+  const isConfigRecorded = data.connectionStatus === "CONFIGURATION_RECORDED";
 
   return (
     <section className="card" style={{ border: "1px solid var(--border, #e2e8f0)", boxShadow: "0 1px 3px rgba(0,0,0,0.05)" }}>
@@ -72,15 +73,20 @@ export function MetaBusinessConnectionCard({ data, canManageIntegration }: Props
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          {hasConfig ? (
+        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10, maxWidth: "100%" }}>
+          {isConnected ? (
             <span className="pill ok" style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 12, fontWeight: 600 }}>
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <T ta="இணைக்கப்பட்டுள்ளது (Active)">● ACTIVE & RECORDED</T>
+              <T ta="இணைக்கப்பட்டுள்ளது">CONNECTED</T>
+            </span>
+          ) : isConfigRecorded ? (
+            <span className="pill warn" style={{ display: "inline-flex", alignItems: "center", gap: 5, padding: "5px 12px", fontSize: 12, fontWeight: 600 }}>
+              <ShieldCheck className="w-3.5 h-3.5" />
+              <T ta="அமைப்பு சேமிக்கப்பட்டது · டோக்கன் தேவை">CONFIG RECORDED · TOKEN NEEDED</T>
             </span>
           ) : (
             <span className="pill" style={{ padding: "5px 12px", fontSize: 12 }}>
-              <T ta="இணைக்கப்படவில்லை">○ NOT CONNECTED</T>
+              <T ta="இணைக்கப்படவில்லை">NOT CONNECTED</T>
             </span>
           )}
 

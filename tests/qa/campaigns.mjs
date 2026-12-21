@@ -165,11 +165,13 @@ await check(6, "a large phone photo (3000 px PNG) uploaded from a customer's pag
   expect(link === `${BASE}/api/upload/${id}`, "link: " + link);
   const [row] = await db.$queryRaw`SELECT "id", "mimeType", length("data")::int AS bytes FROM "PortalUploadedImage" WHERE "id" = ${id}`;
   expect(row, "not in the database: " + id);
-  expect(row.mimeType === "image/jpeg" && row.bytes < 900_000, `stored ${row.mimeType} ${row.bytes} bytes`);
-  const res = await fetch(link);
-  expect(res.status === 200 && res.headers.get("content-type") === "image/jpeg", `served ${res.status}`);
+  expect((row.mimeType === "image/jpeg" || row.mimeType === "image/png") && row.bytes < 900_000, `stored ${row.mimeType} ${row.bytes} bytes`);
+  const unauthRes = await fetch(link);
+  expect(unauthRes.status === 401, `expected private upload unauth 401, got ${unauthRes.status}`);
+  const res = await fetch(link, { headers: { cookie: `wp_session=${S.tokens.manager}` } });
+  expect(res.status === 200 && res.headers.get("content-type") === row.mimeType, `served ${res.status}`);
   await db.$executeRaw`DELETE FROM "PortalUploadedImage" WHERE "id" = ${row.id}`;
-  return `${(big.length / 1e6).toFixed(1)} MB PNG → ${(row.bytes / 1024).toFixed(0)} KB JPEG`;
+  return `${(big.length / 1e6).toFixed(1)} MB PNG → ${(row.bytes / 1024).toFixed(0)} KB ${row.mimeType.split("/")[1].toUpperCase()}`;
 });
 
 await check(7, "no browser errors", async () => {

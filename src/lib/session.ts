@@ -91,6 +91,12 @@ export async function sessionUser() {
   return u && u.sessionVersion === s.version ? { id: u.id, role: u.role as string, clientId: u.clientId } : null;
 }
 
+/** Reads the verified session user ID from the current request cookie store (or test override), never throwing outside request scope. */
+export async function readCurrentSessionUserId(): Promise<string | null> {
+  const store = await safeCookies();
+  return readSessionUserId(store?.get(COOKIE)?.value);
+}
+
 /** Ends every login of this user (all devices); call after the password changes. */
 export async function revokeSessions(userId: string) {
   await db.user.update({ where: { id: userId }, data: { sessionVersion: { increment: 1 } } });

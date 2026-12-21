@@ -3,11 +3,42 @@ import { APP_ORIGIN, APP_HOST } from "./app-host";
 
 const SESSION_COOKIE = "wp_session";
 
+function getTrustedOrigins(): Set<string> {
+  const origins = new Set<string>([APP_ORIGIN.toLowerCase()]);
+  const extraOrigins = process.env.ALLOWED_APP_ORIGINS ?? "";
+  for (const part of extraOrigins.split(",")) {
+    const clean = part.trim().toLowerCase().replace(/\/+$/, "");
+    if (clean) origins.add(clean);
+  }
+  return origins;
+}
+
+function getTrustedHosts(): Set<string> {
+  const hosts = new Set<string>([APP_HOST.toLowerCase()]);
+  const extra = process.env.ALLOWED_APP_HOSTS ?? "";
+  for (const part of extra.split(",")) {
+    const clean = part.trim().toLowerCase().replace(/:\d+$/, "");
+    if (clean) hosts.add(clean);
+  }
+  return hosts;
+}
+
+function isTrustedOriginUrl(u: URL): boolean {
+  const exactOrigin = u.origin.toLowerCase();
+  if (getTrustedOrigins().has(exactOrigin)) return true;
+  const host = u.hostname.toLowerCase();
+  if (process.env.NODE_ENV !== "production" && (host === "localhost" || host === "127.0.0.1")) {
+    return u.protocol === "http:" || u.protocol === "https:";
+  }
+  if (u.protocol !== "https:") return false;
+  return getTrustedHosts().has(host);
+}
+
 /**
  * Validates that a browser state-changing request (POST, PUT, PATCH, DELETE)
- * originates from the trusted application itself.
+ * originates from the trusted application allowlist itself.
  *
- * Defense against Cross-Site Request Forgery (CSRF) for Route Handlers.
+ * Security invariant: client-supplied Host / X-Forwarded-Host headers NEVER expand trust.
  */
 export function verifySameOrigin(req: NextRequest | Request): { ok: boolean; reason?: string } {
   const headers = req.headers;
@@ -26,23 +57,10 @@ export function verifySameOrigin(req: NextRequest | Request): { ok: boolean; rea
     }
     try {
       const u = new URL(origin);
-      // Require exact protocol and host match against canonical APP_ORIGIN or Host
-      const host = headers.get("host") || headers.get("x-forwarded-host") || APP_HOST;
-      const hostName = host.split(":")[0].toLowerCase();
-      const originHost = u.hostname.toLowerCase();
-
-      // In production: must match canonical APP_HOST (www.thabaal.in)
-      if (originHost === APP_HOST.toLowerCase() || origin === APP_ORIGIN) {
+      if (isTrustedOriginUrl(u) || origin === APP_ORIGIN) {
         return { ok: true };
       }
-      if (process.env.NODE_ENV !== "production" && (originHost === "localhost" || originHost === "127.0.0.1")) {
-        return { ok: true };
-      }
-      // If deployed on another authorized host matching Host header
-      if (originHost === hostName) {
-        return { ok: true };
-      }
-      return { ok: false, reason: `Origin ${origin} does not match host ${hostName}` };
+      return { ok: false, reason: `Origin ${origin} does not match trusted origin allowlist` };
     } catch {
       return { ok: false, reason: "Invalid Origin header format" };
     }
@@ -53,17 +71,10 @@ export function verifySameOrigin(req: NextRequest | Request): { ok: boolean; rea
   if (referer) {
     try {
       const u = new URL(referer);
-      const host = headers.get("host") || headers.get("x-forwarded-host") || APP_HOST;
-      const hostName = host.split(":")[0].toLowerCase();
-      const refererHost = u.hostname.toLowerCase();
-
-      if (refererHost === APP_HOST.toLowerCase() || refererHost === hostName) {
+      if (isTrustedOriginUrl(u)) {
         return { ok: true };
       }
-      if (process.env.NODE_ENV !== "production" && (refererHost === "localhost" || refererHost === "127.0.0.1")) {
-        return { ok: true };
-      }
-      return { ok: false, reason: `Referer ${referer} does not match host ${hostName}` };
+      return { ok: false, reason: `Referer ${referer} does not match trusted origin allowlist` };
     } catch {
       return { ok: false, reason: "Invalid Referer header format" };
     }

@@ -1,15 +1,25 @@
+import { timingSafeEqual } from "node:crypto";
 import { NextResponse, type NextRequest } from "next/server";
-import { requireManager } from "@/lib/session";
+import { requireApiManager } from "@/lib/api-auth";
+import { verifySameOrigin, rejectCrossSite } from "@/lib/csrf";
 import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import { exchangeEmbeddedCodeForToken } from "@/lib/whatsapp-embedded";
 
 const ATTEMPT_COOKIE = "thabaal_meta_attempt";
 
+function safeStateEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a);
+  const bufB = Buffer.from(b);
+  return bufA.length === bufB.length && timingSafeEqual(bufA, bufB);
+}
+
 export async function POST(request: NextRequest) {
-  const scope = await requireManager(true, { evenIfLocked: true });
-  if ("denied" in scope) {
-    return NextResponse.json({ ok: false, message: scope.denied }, { status: 403 });
-  }
+  const originCheck = verifySameOrigin(request);
+  if (!originCheck.ok) return rejectCrossSite(originCheck.reason);
+
+  const auth = await requireApiManager(true, { evenIfLocked: true });
+  if ("response" in auth) return auth.response;
+  const scope = auth.scope;
   const targetClientId = scope.clientId;
   if (!targetClientId) {
     return NextResponse.json({ ok: false, message: "No active business workspace selected." }, { status: 400 });
@@ -30,8 +40,8 @@ export async function POST(request: NextRequest) {
   if (!code || !state) {
     return NextResponse.json({ ok: false, message: "Authorization code and state are required." }, { status: 400 });
   }
-  if (cookieState && cookieState !== state) {
-    return NextResponse.json({ ok: false, message: "Session signup attempt mismatch. Please retry connecting." }, { status: 403 });
+  if (!cookieState || !safeStateEqual(cookieState, state)) {
+    return NextResponse.json({ ok: false, message: "Session signup attempt missing or mismatched. Please retry connecting." }, { status: 403 });
   }
 
   const result = await exchangeEmbeddedCodeForToken(code, state, {

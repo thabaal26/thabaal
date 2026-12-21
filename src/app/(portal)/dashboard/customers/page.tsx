@@ -11,7 +11,7 @@ import { loyaltyHistory } from "@/lib/loyalty-history";
 import { refillForecast } from "@/lib/refill-forecast";
 import { getScope, owned } from "@/lib/session";
 import { inr } from "../portal-format";
-import { PortalPage } from "../portal-ui";
+import { PortalPage, T } from "../portal-ui";
 import { CopyText } from "./copy-text";
 import { CustomerActions, PendingCustomersBanner } from "./customer-tools";
 import { CustomersTabs, CUSTOMERS_SUB, CUSTOMERS_SUB_TA } from "./customers-tabs";
@@ -192,9 +192,9 @@ export default async function CustomersPage({ searchParams }: PageProps<"/dashbo
         <StaggerGroup className="grid g4 keep2" style={{ marginBottom: 16 }}>
           <StaggerItem index={0} className="h-full">
             <Stat
-              label="Customers"
+              label="All customers"
               value={total.toLocaleString("en-IN")}
-              sub={`${(total - optedOut).toLocaleString("en-IN")} reachable`}
+              sub={`${(total - optedOut).toLocaleString("en-IN")} can receive`}
               icon={<Users className="size-4" />}
               tone="info"
             />
@@ -222,7 +222,7 @@ export default async function CustomersPage({ searchParams }: PageProps<"/dashbo
             <Stat
               label={home}
               value={atHome.toLocaleString("en-IN")}
-              sub={`${(total - atHome).toLocaleString("en-IN")} elsewhere`}
+              sub={`${(total - atHome).toLocaleString("en-IN")} outside`}
               icon={<MapPin className="size-4" />}
               tone="violet"
             />
@@ -238,7 +238,9 @@ export default async function CustomersPage({ searchParams }: PageProps<"/dashbo
         )}
         {tab === "archived" && (
           <div className="note" style={{ marginBottom: 14, background: "#fffbeb", borderColor: "#fde68a", color: "#92400e" }}>
-            <b>Archived Customers:</b> These customer profiles have been soft-deleted. Their order history, messages and payment records remain preserved. Click into any profile to view details or restore them.
+            <T ta="காப்பகப்படுத்தப்பட்ட வாடிக்கையாளர்கள்: இவர்களின் பழைய ஆர்டர்கள், செய்திகள் மற்றும் கட்டணப் பதிவுகள் பாதுகாப்பாக உள்ளன. மீண்டும் சேர்க்க எந்தப் பதிவையும் திறந்து மீட்டெடுக்கவும்.">
+              <b>Archived Customers:</b> These customer profiles have been archived. Their order history, messages and payment records remain preserved. Open any profile to view details or restore them.
+            </T>
           </div>
         )}
         <div className="toolbar" style={{ justifyContent: "flex-end", marginBottom: 0 }}>

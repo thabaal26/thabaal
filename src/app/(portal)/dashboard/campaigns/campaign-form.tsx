@@ -221,7 +221,13 @@ export function CampaignForm({
   const batches = c.batchSize > 0 ? Math.ceil(size / c.batchSize) : 0;
   const mins = estimateDuration(size, c.batchSize, c.intervalMinutes);
   const [h, m] = c.sendTime.split(":").map(Number);
-  const end = new Date(2000, 0, 1, h || 0, (m || 0) + mins);
+  const totalEndMins = (h || 0) * 60 + (m || 0) + mins;
+  const endNextDay = totalEndMins >= 1440;
+  const endClockMins = ((totalEndMins % 1440) + 1440) % 1440;
+  const endHour24 = Math.floor(endClockMins / 60);
+  const endMin = endClockMins % 60;
+  const endHour12 = endHour24 % 12 === 0 ? 12 : endHour24 % 12;
+  const endLabel = `${endHour12}:${String(endMin).padStart(2, "0")} ${endHour24 < 12 ? "am" : "pm"}`;
   const perWeek = c.scheduleType === "WEEKLY" ? c.daysOfWeek.length : 0;
   // Meta's 24-hour limit can stretch a big send over several days.
   const days = sender?.dailyLimit ? Math.ceil(size / sender.dailyLimit) : 1;
@@ -306,7 +312,7 @@ export function CampaignForm({
               />
               {chosen && chosen.status !== "APPROVED" && <p className="mt-1.5 text-xs text-warning">{tr("Sending waits until Meta approves this template.")}</p>}
             </div>
-            <fieldset className="space-y-3 sm:col-span-2">
+            <fieldset className="min-w-0 space-y-3 sm:col-span-2">
               <legend className="mb-1.5 text-sm font-medium text-ink-2">{tr("Send to")}</legend>
               {c.audienceTag === "cohort:frozen" ? (
                 <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-3.5 text-sm text-blue-300">
@@ -994,7 +1000,7 @@ export function CampaignForm({
               />
 
               <details className="rounded-control border border-line px-3 py-2 text-sm">
-                <summary className="cursor-pointer font-medium text-ink-2">{isTa ? "யார் தானாக விலக்கப்படுகிறார்கள், ஏன்" : "Who is left out automatically, and why"}</summary>
+                <summary className="flex min-h-10 cursor-pointer items-center font-medium text-ink-2">{isTa ? "யார் தானாக விலக்கப்படுகிறார்கள், ஏன்" : "Who is left out automatically, and why"}</summary>
                 <ul className="mt-2 list-disc space-y-1.5 pl-5 text-muted">
                   {(isTa
                     ? [
@@ -1422,8 +1428,8 @@ export function CampaignForm({
             <li className="flex gap-3">
               <Clock aria-hidden className="mt-0.5 size-4 shrink-0 text-muted" />
               <span className="tabular">
-                {c.sendTime} → {isTa ? "சுமார்" : "about"} {end.toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit" })}
-                {end.getDate() !== 1 && (isTa ? " (மறுநாள்)" : " (next day)")}
+                {c.sendTime} → {isTa ? "சுமார்" : "about"} {endLabel}
+                {endNextDay && (isTa ? " (மறுநாள்)" : " (next day)")}
               </span>
             </li>
           </ul>
@@ -1469,7 +1475,7 @@ export function CampaignForm({
               : !size
                 ? tr("No customers match yet")
                 : isTa
-                  ? `${batches} தொகுதி · ${days > 1 ? `சுமார் ${days} நாட்கள்` : `${formatMinutes(mins, true)}-ல் முடியும்`}`
+                  ? `${batches} தொகுதி · ${days > 1 ? `சுமார் ${days} நாட்கள்` : mins < 1 ? "ஒரே நேரத்தில்" : `${formatMinutes(mins, true)}-ல் முடியும்`}`
                   : `${batches} batch${batches === 1 ? "" : "es"} · ${days > 1 ? `about ${days} days` : mins < 1 ? "all at once" : `done in ${formatMinutes(mins)}`}`}
           </p>
         </div>

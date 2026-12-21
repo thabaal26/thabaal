@@ -83,23 +83,32 @@ await check("Customers", "Edit the customer; the form opens with the saved value
   return after.name;
 });
 
-await check("Customers", "Delete the customer from their profile (no orders)", async () => {
+await check("Customers", "Archive the customer from their profile (no orders)", async () => {
   const c = await db.customer.findFirstOrThrow({ where: { clientId: S.shopId, phone } });
   await go(manager, `/dashboard/customers/${c.id}`);
   await manager.getByRole("button", { name: "Delete customer" }).first().click();
-  await manager.getByRole("alertdialog").getByRole("button", { name: "Delete customer" }).click();
-  await toast(manager, /deleted/);
+  await manager.getByRole("alertdialog").getByRole("button", { name: "Delete Customer" }).click();
+  await toast(manager, /Archived Customers/i);
   await manager.waitForURL(/\/dashboard\/customers(\?|$)/, { timeout: 15000 });
-  expect(!(await db.customer.findUnique({ where: { id: c.id } })), "still in the database");
-  return "deleted, back on the customer list";
+  const after = await db.customer.findUnique({ where: { id: c.id } });
+  expect(after && after.deletedAt !== null, "customer was not archived (soft-deleted)");
+  return "archived (deletedAt set), back on the customer list";
 });
 
-await check("Customers", "A customer with orders can't be deleted (payments stay on record)", async () => {
+await check("Customers", "Archiving a customer with orders preserves order/payment history", async () => {
   const c = await db.customer.findFirstOrThrow({ where: { clientId: S.shopId, name: "Meena Raj" } });
+  const ordersBefore = await db.order.count({ where: { customerId: c.id } });
   await go(manager, `/dashboard/customers/${c.id}`);
-  const shown = await manager.getByRole("button", { name: "Delete customer" }).count();
-  expect(shown === 0, "Delete offered for a customer with orders");
-  return "Delete not offered; server refuses too (deleteCustomer counts orders)";
+  await manager.getByRole("button", { name: "Delete customer" }).first().click();
+  await manager.getByRole("alertdialog").getByRole("button", { name: "Delete Customer" }).click();
+  await toast(manager, /Archived Customers/i);
+  await manager.waitForURL(/\/dashboard\/customers(\?|$)/, { timeout: 15000 });
+  const after = await db.customer.findUnique({ where: { id: c.id } });
+  const ordersAfter = await db.order.count({ where: { customerId: c.id } });
+  expect(after && after.deletedAt !== null && ordersAfter === ordersBefore, "archive failed or orders lost");
+  // Restore Meena Raj so subsequent QA suites remain intact
+  await db.customer.update({ where: { id: c.id }, data: { deletedAt: null, deletedBy: null, deleteReason: null } });
+  return `archived safely with ${ordersAfter} orders preserved, then restored`;
 });
 
 // Staff and viewer: managers-only actions refused by the server.
