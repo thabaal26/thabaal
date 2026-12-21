@@ -5,6 +5,7 @@ import { db } from "./db";
 import { APP_TZ } from "./format";
 import type { OrderItem } from "./orders";
 import { SALE_WHERE } from "@/lib/sale";
+import { withAnalyticsEligibleCustomer } from "./chat-archive";
 
 // Refill forecast: when each buyer is likely to run out, from their own reorder rhythm when they
 // have one (two or more orders), otherwise from the client's refill setting (or 30 days).
@@ -78,7 +79,7 @@ export async function refillForecast(clientId: string, now = new Date()): Promis
         clientId,
         createdAt: { gte: since },
         AND: [{ status: { not: "CANCELLED" } }, SALE_WHERE],
-        customer: { optedOut: false, unreachable: false },
+        customer: withAnalyticsEligibleCustomer({ optedOut: false, unreachable: false }),
       },
       select: {
         id: true,
@@ -93,13 +94,13 @@ export async function refillForecast(clientId: string, now = new Date()): Promis
       orderBy: { createdAt: "asc" },
     }),
     db.order.findMany({
-      where: { clientId, paidAt: null, status: { in: ["NEW", "CONFIRMED"] }, createdAt: { gte: new Date(now.getTime() - 30 * DAY) } },
+      where: { clientId, customer: withAnalyticsEligibleCustomer(), paidAt: null, status: { in: ["NEW", "CONFIRMED"] }, createdAt: { gte: new Date(now.getTime() - 30 * DAY) } },
       select: { id: true, number: true, ref: true, customerId: true, total: true, createdAt: true },
       orderBy: { createdAt: "desc" },
     }),
     db.reply.groupBy({
       by: ["customerId"],
-      where: { customer: { clientId }, receivedAt: { gte: new Date(now.getTime() - DAY) } },
+      where: { customer: withAnalyticsEligibleCustomer({ clientId }), receivedAt: { gte: new Date(now.getTime() - DAY) } },
       _count: true,
     }),
   ])]);

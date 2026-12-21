@@ -52,7 +52,7 @@ export function waConfig(src?: WaSource | null) {
 export type WaConfig = ReturnType<typeof waConfig>;
 
 export class MetaError extends Error {
-  constructor(message: string, public code?: number) {
+  constructor(message: string, public code?: number, public fbtraceId?: string) {
     super(message);
   }
 }
@@ -94,7 +94,11 @@ async function graph<T>(cfg: WaConfig, path: string, init: RequestInit = {}): Pr
   const json = await res.json().catch(() => ({}));
   if (!res.ok || json.error) {
     const e = json.error ?? {};
-    throw new MetaError(e.error_user_msg || e.message || `Meta API error (${res.status})`, e.code);
+    throw new MetaError(
+      e.error_user_msg || e.message || `Meta API error (${res.status})`,
+      e.code,
+      typeof e.fbtrace_id === "string" ? e.fbtrace_id : undefined,
+    );
   }
   return json as T;
 }

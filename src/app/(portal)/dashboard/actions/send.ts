@@ -16,6 +16,8 @@ import { sendMediaMessage, sendTextMessage } from "@/lib/whatsapp";
 import { normalizePhone } from "@/lib/phone";
 import { explainSendError, type SendResult } from "./send-helpers";
 import { createSentTemplateMessage } from "@/lib/whatsapp/template-dispatch";
+import { maybeAutoUnarchiveOnActivity } from "@/lib/chat-archive";
+import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import { resolveTemplateWithAudit } from "@/lib/template";
 import { trackPress } from "@/lib/usage";
 
@@ -33,6 +35,7 @@ export async function sendToCustomer(
   force = false,
   otpCode?: string,
   variableOverrides?: Record<string, string>,
+  opts?: { skipAutoUnarchive?: boolean },
 ): Promise<SendResult> {
   trackPress("chat.send");
   const s = await requireManager();
@@ -120,6 +123,10 @@ export async function sendToCustomer(
       otpCode: otpCode ?? null,
       variableOverrides,
     });
+    const unarchived = await maybeAutoUnarchiveOnActivity(customer.id, {
+      clientId: customer.clientId,
+      skipAutoUnarchive: opts?.skipAutoUnarchive,
+    });
     pushToGoogleSheet(customer.clientId, "CAMPAIGN_STATUS", {
       campaign: t.name,
       phone: customer.phone,
@@ -127,8 +134,12 @@ export async function sendToCustomer(
       waMessageId: res.id,
       client: customer.client.name || "Thabaal",
     });
-    revalidatePath(`/dashboard/customers/${customer.id}`);
-    revalidatePath("/dashboard/messages");
+    safeRevalidatePath(`/dashboard/customers/${customer.id}`);
+    safeRevalidatePath("/dashboard/messages");
+    if (unarchived) {
+      safeRevalidatePath("/dashboard/replies");
+      safeRevalidatePath("/dashboard", "layout");
+    }
     return { ok: true, message: res.simulated ? "Simulated send logged (demo mode)." : `Sent to ${customer.name}${number?.displayPhone ? ` from ${number.displayPhone}` : ""}.` };
   } catch (e) {
     const { code, error } = explainSendError(e);
@@ -157,6 +168,7 @@ export async function replyToCustomer(
   text: string,
   mediaUrl?: string | null,
   replyToWaMessageId?: string | null,
+  explicitSenderId?: string | null,
 ): Promise<SendResult> {
   trackPress("chat.reply");
   const scope = await getScope();
@@ -174,13 +186,36 @@ export async function replyToCustomer(
   if (customer.optedOut) return { ok: false, message: "This customer opted out of messages." };
 
   const settings = await getSettings();
-  const last = await db.reply.findFirst({ where: { customerId: customer.id }, orderBy: { receivedAt: "desc" }, select: { receivedAt: true, senderId: true } });
+  let chosenSenderId: string | null | undefined = null;
+  let allowUnattributedLegacy = false;
+  if (explicitSenderId) {
+    const ownedNums = await db.whatsAppNumber.findMany({
+      where: { clientId: customer.clientId },
+      select: { id: true, isDefault: true },
+    });
+    const ownedNum = ownedNums.find((n) => n.id === explicitSenderId);
+    if (!ownedNum) return { ok: false, message: "Selected WhatsApp number does not belong to this business." };
+    chosenSenderId = ownedNum.id;
+    allowUnattributedLegacy = ownedNums.length <= 1 || ownedNum.isDefault;
+  }
+  const last = await db.reply.findFirst({
+    where: {
+      customerId: customer.id,
+      ...(chosenSenderId
+        ? allowUnattributedLegacy
+          ? { OR: [{ senderId: chosenSenderId }, { senderId: null }] }
+          : { senderId: chosenSenderId }
+        : {}),
+    },
+    orderBy: { receivedAt: "desc" },
+    select: { receivedAt: true, senderId: true },
+  });
   const local = settings.provider === "LOCAL";
   if (!local && (!last || Date.now() - last.receivedAt.getTime() > WINDOW_MS))
     return { ok: false, message: "WhatsApp only allows typed messages within 24 hours of the customer's last message. Send a template instead." };
 
-  // Answer from the number they wrote to, so the chat stays in one thread for them.
-  const { number, cfg } = await senderFor(customer.clientId, last?.senderId);
+  // Answer from the active / receiving number, so the chat stays in one thread for them.
+  const { number, cfg } = await senderFor(customer.clientId, chosenSenderId ?? last?.senderId);
   const cleanReplyTo = replyToWaMessageId?.trim() || null;
   const loggedBody = cleanMedia ? (body ? `${body}\n[Media: ${cleanMedia}]` : `[Media: ${cleanMedia}]`) : body;
   try {
@@ -218,9 +253,11 @@ export async function replyToCustomer(
         billable: false,
       },
     });
-    revalidatePath(`/dashboard/customers/${customer.id}`);
-    revalidatePath("/dashboard/messages");
-    revalidatePath("/dashboard/replies");
+    await maybeAutoUnarchiveOnActivity(customer.id, { clientId: customer.clientId });
+    safeRevalidatePath(`/dashboard/customers/${customer.id}`);
+    safeRevalidatePath("/dashboard/messages");
+    safeRevalidatePath("/dashboard/replies");
+    safeRevalidatePath("/dashboard", "layout");
     kickSheetSync(customer.clientId); // the reply shows in the connected sheet's Chats a moment later
     return { ok: true, message: simulated ? "Simulated reply logged (demo mode)." : "Reply sent." };
   } catch (e) {

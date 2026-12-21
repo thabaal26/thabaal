@@ -6,6 +6,7 @@ import { ScrollReveal, StaggerGroup, StaggerItem } from "@/components/motion";
 import { Card, CardHeader, EmptyState, PageHeader, PickClientNotice } from "@/components/ui";
 import { audienceWhere, describeFilter, type AudienceFilter } from "@/lib/audiences";
 import { db } from "@/lib/db";
+import { filterOptions } from "@/lib/filter-scope";
 import { fmtNumber } from "@/lib/format";
 import { getScope } from "@/lib/session";
 import { deleteAudience } from "../../actions/audiences";
@@ -23,9 +24,10 @@ export default async function AudiencesPage() {
   if (!scope.clientId || !scope.canManage) return <><PageHeader title="Audiences" back={back} /><PickClientNotice what="audiences" /></>;
   const clientId = scope.clientId;
 
-  const [saved, regionRows] = await Promise.all([
+  const [saved, regionRows, opts] = await Promise.all([
     db.audience.findMany({ where: { clientId }, orderBy: { name: "asc" } }),
     db.customer.findMany({ where: { clientId, region: { not: null } }, select: { region: true }, distinct: ["region"] }),
+    filterOptions(clientId),
   ]);
   const counts = await Promise.all(saved.map(async (a) => db.customer.count({ where: await audienceWhere(clientId, a.filter as AudienceFilter) })));
 
@@ -38,7 +40,7 @@ export default async function AudiencesPage() {
       />
       <StaggerGroup className="grid items-start gap-4 sm:gap-6 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)]">
         <StaggerItem>
-          <AudienceBuilder regions={regionRows.map((r) => r.region!).sort()} />
+          <AudienceBuilder regions={regionRows.map((r) => r.region!).sort()} tagsList={opts.tags} customFields={opts.customFields ?? []} />
         </StaggerItem>
         <StaggerItem>
           <Card className="card-3d lg:sticky lg:top-8">

@@ -18,6 +18,7 @@ import { adjustLoyaltyPoints, deleteCustomers, restoreCustomers, tagCustomers } 
 import { replyToCustomer } from "../actions/send";
 import { inr } from "../portal-format";
 import { Chips, Pill, Seg } from "../portal-ui";
+import { matchesExtraFilters } from "@/lib/customer-tags";
 
 const TIER_TONE: Record<Tier, "ok" | "warn" | "mute" | "info"> = { Platinum: "ok", Gold: "warn", Silver: "mute", New: "info", "No orders": "mute" };
 const STATUS_TONE: Record<Status, "ok" | "warn" | "bad" | "mute"> = { Active: "ok", Slipping: "warn", Lost: "bad", "—": "mute" };
@@ -59,17 +60,30 @@ const lastTxt = (d: number | null, isTa?: boolean) => {
   return isTa ? `${d} நாட்களுக்கு முன்` : `${d} days ago`;
 };
 
-type Sel = { list: string[]; tier: string[]; stat: string[]; area: string[]; prod: string[] };
-const EMPTY: Sel = { list: [], tier: [], stat: [], area: [], prod: [] };
+type Sel = { list: string[]; tier: string[]; stat: string[]; area: string[]; prod: string[]; tag: string[]; extra: Record<string, string[]> };
+const EMPTY: Sel = { list: [], tier: [], stat: [], area: [], prod: [], tag: [], extra: {} };
 
 /** Customers › All customers: search, filters, select and act on many, one row per customer. */
-export function CustomerTable({ rows, canManage, archived = false }: { rows: CustomerRow[]; canManage: boolean; archived?: boolean }) {
+export function CustomerTable({
+  rows,
+  canManage,
+  archived = false,
+  fields = [],
+  initialTags = [],
+}: {
+  rows: CustomerRow[];
+  canManage: boolean;
+  archived?: boolean;
+  fields?: { key: string; label: string; type?: string; options?: string[] }[];
+  initialTags?: string[];
+}) {
   const router = useRouter();
   const { isTamil } = useLanguage();
   const [q, setQ] = useState("");
-  const [sel, setSel] = useState<Sel>(EMPTY);
+  const [sel, setSel] = useState<Sel>(() => ({ ...EMPTY, tag: initialTags }));
   const [picked, setPicked] = useState<Set<string>>(new Set());
   const [limit, setLimit] = useState(100);
+  const [tagQ, setTagQ] = useState("");
   const [pending, start] = useTransition();
   const tagRef = useRef<HTMLInputElement>(null);
 
@@ -83,26 +97,65 @@ export function CustomerTable({ rows, canManage, archived = false }: { rows: Cus
     for (const c of rows) for (const p of c.products) m.set(p, (m.get(p) ?? 0) + 1);
     return [...m].sort((a, b) => b[1] - a[1]).slice(0, 30);
   }, [rows]);
+  const tagOpts = useMemo(() => {
+    const m = new Map<string, number>();
+    for (const c of rows) for (const t of c.tags) if (t) m.set(t, (m.get(t) ?? 0) + 1);
+    return [...m].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 120);
+  }, [rows]);
+  const extraGroups = useMemo(() => {
+    const labelOf = new Map(fields.map((f) => [f.key, f.label]));
+    const counts = new Map<string, Map<string, number>>();
+    for (const c of rows) {
+      for (const [k, v] of Object.entries(c.extra)) {
+        if (!v) continue;
+        if (!counts.has(k)) counts.set(k, new Map());
+        const m = counts.get(k)!;
+        m.set(v, (m.get(v) ?? 0) + 1);
+      }
+    }
+    return [...counts.entries()]
+      .map(([key, vals]) => ({
+        key,
+        label: labelOf.get(key) ?? key.replace(/_/g, " "),
+        values: [...vals.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 50),
+      }))
+      .filter((g) => g.values.length > 0);
+  }, [rows, fields]);
 
   const ql = q.trim().toLowerCase();
   const qDigits = /^[\d\s+()-]{5,}$/.test(ql) ? ql.replace(/\D/g, "") : "";
   const list = rows.filter((c) => {
     // A number finds the customer however it's typed ("98653 10945", "+91 9865310945"), and by any of their numbers.
-    if (ql && !`${c.name} ${c.area ?? ""} ${c.phone} ${c.others.join(" ")}`.toLowerCase().includes(ql) && !(qDigits && [c.phone, ...c.others].some((p) => p.includes(qDigits)))) return false;
+    const extraText = Object.values(c.extra).join(" ");
+    const tagsText = c.tags.join(" ");
+    if (ql && !`${c.name} ${c.area ?? ""} ${c.phone} ${c.others.join(" ")} ${tagsText} ${extraText}`.toLowerCase().includes(ql) && !(qDigits && [c.phone, ...c.others].some((p) => p.includes(qDigits)))) return false;
     if (sel.list.length && !sel.list.every((id) => LISTS.find((l) => l.id === id)!.test(c))) return false;
     if (sel.tier.length && !sel.tier.includes(c.tier)) return false;
     if (sel.stat.length && !sel.stat.includes(c.status)) return false;
     if (sel.area.length && !sel.area.includes(c.area ?? "")) return false;
     if (sel.prod.length && !sel.prod.some((p) => c.products.includes(p))) return false;
+    if (sel.tag.length && !sel.tag.some((t) => c.tags.includes(t))) return false;
+    if (!matchesExtraFilters(c.extra, sel.extra)) return false;
     return true;
   });
   const shown = list.slice(0, limit);
-  const nSel = sel.list.length + sel.tier.length + sel.stat.length + sel.area.length + sel.prod.length;
+  const extraCount = Object.values(sel.extra).reduce((n, xs) => n + xs.length, 0);
+  const nSel = sel.list.length + sel.tier.length + sel.stat.length + sel.area.length + sel.prod.length + sel.tag.length + extraCount;
   const chosen = list.filter((c) => picked.has(c.id));
 
-  const toggle = (g: keyof Sel, v: string) => setSel((s) => ({ ...s, [g]: s[g].includes(v) ? s[g].filter((x) => x !== v) : [...s[g], v] }));
-  const box = (g: keyof Sel, v: string, label: string, n?: number) => (
-    <label key={v} className="small" style={{ display: "flex", gap: 8, alignItems: "center", padding: "4px 0", minHeight: 40 }}>
+  type ArrayFilterKey = Exclude<keyof Sel, "extra">;
+  const toggle = (g: ArrayFilterKey, v: string) => setSel((s) => ({ ...s, [g]: s[g].includes(v) ? s[g].filter((x) => x !== v) : [...s[g], v] }));
+  const toggleExtra = (k: string, v: string) =>
+    setSel((s) => {
+      const cur = s.extra[k] ?? [];
+      const next = cur.includes(v) ? cur.filter((x) => x !== v) : [...cur, v];
+      const nextExtra = { ...s.extra };
+      if (next.length) nextExtra[k] = next;
+      else delete nextExtra[k];
+      return { ...s, extra: nextExtra };
+    });
+  const box = (g: ArrayFilterKey, v: string, label: string, n?: number) => (
+    <label key={v} className="small" style={{ display: "flex", gap: 8, alignItems: "center", padding: "4px 0", minHeight: 36 }}>
       <input type="checkbox" checked={sel[g].includes(v)} onChange={() => toggle(g, v)} />
       <span style={{ flex: 1 }}>{label}</span>
       {n !== undefined && <span className="muted">{n}</span>}
@@ -110,11 +163,11 @@ export function CustomerTable({ rows, canManage, archived = false }: { rows: Cus
   );
   const csv = (data: CustomerRow[]) => {
     const head = isTamil
-      ? ["பெயர்", "தொலைபேசி", "பகுதி", "அடுக்கு", "வாங்கும் முறை", "ஆர்டர்கள்", "கொள்முதல்", "கடைசி ஆர்டர்", "புள்ளிகள்", "குறிச்சொற்கள்"]
-      : ["Name", "Phone", "Area", "Tier", "Buying", "Orders", "Spend", "Last order", "Points", "Tags"];
+      ? ["பெயர்", "தொலைபேசி", "பகுதி", "அடுக்கு", "வாங்கும் முறை", "ஆர்டர்கள்", "கொள்முதல்", "கடைசி ஆர்டர்", "புள்ளிகள்", "குறிச்சொற்கள்", ...extraGroups.map((g) => g.label)]
+      : ["Name", "Phone", "Area", "Tier", "Buying", "Orders", "Spend", "Last order", "Points", "Tags", ...extraGroups.map((g) => g.label)];
     const esc = (v: string | number) => (/[",\n]/.test(String(v)) ? `"${String(v).replace(/"/g, '""')}"` : String(v));
-    const body = data.map((c) => [c.name, c.phone, c.area ?? "", c.tier, c.status, c.orders, Math.round(c.spend), lastTxt(c.lastDays, isTamil), c.points, c.tags.join(" ")]);
-    const blob = new Blob(["﻿" + [head, ...body].map((r) => r.map(esc).join(",")).join("\n")], { type: "text/csv;charset=utf-8" });
+    const body = data.map((c) => [c.name, c.phone, c.area ?? "", c.tier, c.status, c.orders, Math.round(c.spend), lastTxt(c.lastDays, isTamil), c.points, c.tags.join(", "), ...extraGroups.map((g) => c.extra[g.key] ?? "")]);
+    const blob = new Blob(["\uFEFF" + [head, ...body].map((r) => r.map(esc).join(",")).join("\n")], { type: "text/csv;charset=utf-8" });
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "customers.csv";
@@ -215,6 +268,42 @@ export function CustomerTable({ rows, canManage, archived = false }: { rows: Cus
                 {prods.map(([p, n]) => box("prod", p, p, n))}
               </>
             )}
+            {tagOpts.length > 0 && (
+              <>
+                <hr />
+                <h4>{isTamil ? "டேக்ஸ் / எக்செல் குழுக்கள்" : "Tags / Excel groups"}</h4>
+                {tagOpts.length > 8 && (
+                  <input
+                    type="search"
+                    value={tagQ}
+                    onChange={(e) => setTagQ(e.target.value)}
+                    placeholder={isTamil ? "குழு அல்லது டேக் தேடுக…" : "Filter tags…"}
+                    aria-label={isTamil ? "டேக் தேடல்" : "Filter tags"}
+                    style={{ width: "100%", marginBottom: 6 }}
+                  />
+                )}
+                <div style={{ maxHeight: 200, overflowY: "auto" }}>
+                  {tagOpts
+                    .filter(([t]) => !tagQ.trim() || t.toLowerCase().includes(tagQ.trim().toLowerCase()))
+                    .map(([t, n]) => box("tag", t, t, n))}
+                </div>
+              </>
+            )}
+            {extraGroups.map((grp) => (
+              <div key={grp.key}>
+                <hr />
+                <h4>{grp.label}</h4>
+                <div style={{ maxHeight: 180, overflowY: "auto" }}>
+                  {grp.values.map(([val, n]) => (
+                    <label key={val} className="small" style={{ display: "flex", gap: 8, alignItems: "center", padding: "4px 0", minHeight: 36 }}>
+                      <input type="checkbox" checked={(sel.extra[grp.key] ?? []).includes(val)} onChange={() => toggleExtra(grp.key, val)} />
+                      <span style={{ flex: 1 }}>{val}</span>
+                      <span className="muted">{n}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            ))}
             <div className="tools" style={{ marginTop: 14 }}>
               <button type="button" className="btn sm" onClick={() => setSel(EMPTY)}>
                 {isTamil ? "அனைத்தையும் நீக்குக" : "Clear all"}
@@ -222,11 +311,28 @@ export function CustomerTable({ rows, canManage, archived = false }: { rows: Cus
             </div>
           </div>
         </details>
+        {(nSel > 0 || ql.length > 0) && list.length > 0 && (
+          <div className="tools" style={{ marginLeft: "auto" }}>
+            <span className="muted small">
+              {isTamil ? `${list.length} பேர் பொருந்துகின்றனர்` : `${list.length} match`}
+            </span>
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => setPicked(new Set(list.map((c) => c.id)))}
+            >
+              {isTamil ? `அனைத்தையும் தேர்வு செய் (${list.length})` : `Select all ${list.length}`}
+            </button>
+            <button type="button" className="btn sm" onClick={() => csv(list)}>
+              {isTamil ? "CSV ஏற்றுமதி" : "Export filtered"}
+            </button>
+          </div>
+        )}
       </div>
 
       {nSel > 0 && (
         <div className="chips" style={{ marginBottom: 12 }}>
-          {(Object.keys(sel) as (keyof Sel)[]).flatMap((g) =>
+          {(["list", "tier", "stat", "area", "prod", "tag"] as ArrayFilterKey[]).flatMap((g) =>
             sel[g].map((v) => {
               let label = v;
               if (g === "list") {
@@ -244,6 +350,14 @@ export function CustomerTable({ rows, canManage, archived = false }: { rows: Cus
               );
             }),
           )}
+          {Object.entries(sel.extra).flatMap(([k, vals]) => {
+            const labelPrefix = extraGroups.find((g) => g.key === k)?.label ?? k;
+            return vals.map((v) => (
+              <button key={`extra-${k}-${v}`} type="button" className="chip" aria-pressed onClick={() => toggleExtra(k, v)}>
+                {labelPrefix}: {v} ×
+              </button>
+            ));
+          })}
           <button type="button" className="btn sm ghost" onClick={() => setSel(EMPTY)}>
             {isTamil ? "அனைத்தையும் நீக்குக" : "Clear all"}
           </button>
@@ -364,6 +478,27 @@ export function CustomerTable({ rows, canManage, archived = false }: { rows: Cus
                       {c.optedOut && <> · {isTamil ? "விலகியவர்" : "opted out"}</>}
                       {c.unreachable && <> · {isTamil ? "செய்தி செல்லவில்லை" : "can't receive"}</>}
                     </div>
+                    {c.tags.length > 0 && (
+                      <div className="chips" style={{ marginTop: 6, gap: 4 }}>
+                        {c.tags.slice(0, 3).map((t) => {
+                          const active = sel.tag.includes(t);
+                          return (
+                            <button
+                              key={t}
+                              type="button"
+                              className="chip"
+                              aria-pressed={active}
+                              onClick={() => toggle("tag", t)}
+                              style={{ minHeight: 24, padding: "2px 8px", fontSize: 11 }}
+                              title={isTamil ? `${t} மூலம் வடிகட்டு` : `Filter by tag ${t}`}
+                            >
+                              {t}
+                            </button>
+                          );
+                        })}
+                        {c.tags.length > 3 && <span className="muted small">+{c.tags.length - 3}</span>}
+                      </div>
+                    )}
                   </td>
                   <td>{c.area ?? <span className="muted">—</span>}</td>
                   <td>

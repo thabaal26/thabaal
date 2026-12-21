@@ -5,7 +5,9 @@ import Link from "@/components/intent-link";
 import { Bell, CheckCheck, ExternalLink, Inbox, Phone, ShoppingBag, TriangleAlert, X } from "@/components/icons";
 import { Sheet } from "@/components/sheet";
 import { cn } from "@/lib/cn";
+import type { ActiveMetaPaymentPause } from "@/lib/meta-payment-shared";
 import type { NotificationItem } from "@/app/api/notifications/route";
+import { dispatchMetaPaymentSync } from "@/app/(portal)/dashboard/meta-payment-popup";
 
 type NotificationContextType = {
   notifications: NotificationItem[];
@@ -160,10 +162,18 @@ export function NotificationProvider({
     try {
       const res = await fetch("/api/notifications", { cache: "no-store" });
       if (!res.ok) return;
-      const data = (await res.json()) as { v?: string; unreadCount: number; notifications: NotificationItem[] };
+      const data = (await res.json()) as {
+        v?: string;
+        unreadCount: number;
+        notifications: NotificationItem[];
+        metaPaymentPauses?: ActiveMetaPaymentPause[];
+      };
       versionRef.current = data.v ?? null;
       setNotifications(data.notifications);
       setUnreadCount(data.unreadCount);
+      if (Array.isArray(data.metaPaymentPauses)) {
+        dispatchMetaPaymentSync(data.metaPaymentPauses);
+      }
     } catch {
       // offline
     }
@@ -175,11 +185,20 @@ export function NotificationProvider({
       try {
         const res = await fetch(`/api/notifications${versionRef.current ? `?v=${encodeURIComponent(versionRef.current)}` : ""}`, { cache: "no-store" });
         if (!res.ok || stop) return;
-        const data = (await res.json()) as { v?: string; same?: boolean; unreadCount: number; notifications: NotificationItem[] };
+        const data = (await res.json()) as {
+          v?: string;
+          same?: boolean;
+          unreadCount: number;
+          notifications: NotificationItem[];
+          metaPaymentPauses?: ActiveMetaPaymentPause[];
+        };
         if (stop || data.same) return;
         versionRef.current = data.v ?? null;
         setNotifications(data.notifications);
         setUnreadCount(data.unreadCount);
+        if (Array.isArray(data.metaPaymentPauses)) {
+          dispatchMetaPaymentSync(data.metaPaymentPauses);
+        }
 
         if (initialFetchRef.current) {
           for (const item of data.notifications) {

@@ -4,6 +4,7 @@ import { clientNumbers, numberLabel } from "@/lib/senders";
 import { numberHealth, tierLimit } from "@/lib/limits";
 import { segmentSummary } from "@/lib/engagement-segments";
 import { AUDIENCE_PREFIX, audienceWhere, describeFilter, type AudienceFilter } from "@/lib/audiences";
+import { campaignEligibleSql, withCampaignEligibleCustomer } from "@/lib/chat-archive";
 
 /** One client's templates and audience sizes, for the campaign form. */
 export async function campaignFormData(clientId: string) {
@@ -13,9 +14,12 @@ export async function campaignFormData(clientId: string) {
       select: { id: true, name: true, category: true, status: true, businessAccountId: true },
       orderBy: { name: "asc" },
     }),
-    db.customer.count({ where: { clientId, optedOut: false, deletedAt: null } }),
+    db.customer.count({ where: withCampaignEligibleCustomer({ clientId, optedOut: false, deletedAt: null }) }),
     db.$queryRaw<{ tag: string; n: bigint }[]>`
-      SELECT unnest(tags) AS tag, count(*) AS n FROM "Customer" WHERE "optedOut" = false AND "deletedAt" IS NULL AND "clientId" = ${clientId} GROUP BY 1 ORDER BY 1`,
+      SELECT unnest(c.tags) AS tag, count(*) AS n
+      FROM "Customer" c
+      WHERE c."optedOut" = false AND c."deletedAt" IS NULL AND c."clientId" = ${clientId} AND ${campaignEligibleSql("c")}
+      GROUP BY 1 ORDER BY 1`,
     clientNumbers(clientId),
     db.audience.findMany({ where: { clientId }, orderBy: { name: "asc" } }),
     segmentSummary(clientId),

@@ -1,4 +1,4 @@
-import { ChevronRight, FlaskConical, Pause, Play, Send, Trash2 } from "@/components/icons";
+import { ChevronRight, ExternalLink, FlaskConical, Pause, Play, RotateCcw, Send, Trash2 } from "@/components/icons";
 import type { Metadata } from "next";
 import Link from "@/components/intent-link";
 import { notFound } from "next/navigation";
@@ -7,7 +7,7 @@ import { ActionButton } from "@/components/action-button";
 import { Calendar3D, Rupee3D, Send3D, ShoppingBag3D, Users3D } from "@/components/icons-3d";
 import { OverflowMenu } from "@/components/overflow-menu";
 import { ScrollReveal, StaggerGroup, StaggerItem } from "@/components/motion";
-import { Badge, Card, CardHeader, EmptyState, PageHeader, Stat, StatusBadge, Table, Td, Th } from "@/components/ui";
+import { Badge, Callout, Card, CardHeader, EmptyState, PageHeader, Stat, StatusBadge, Table, Td, Th } from "@/components/ui";
 import { rowClass } from "@/components/ui-classes";
 import { cn } from "@/lib/cn";
 import { Prisma } from "@prisma/client";
@@ -19,13 +19,16 @@ import { APP_TZ, fmtDate, fmtNumber, pct } from "@/lib/format";
 import { formatInTimeZone } from "date-fns-tz";
 import { describeScheduleSummary, effectiveInterval, TEST_TAG } from "@/lib/schedule";
 import { getScope, owned } from "@/lib/session";
-import { cancelRun, deleteCampaign, resendCampaignNow, runCampaignNow, sendCampaignTest, toggleCampaign } from "../../actions/campaigns";
+import { cancelRun, deleteCampaign, resendCampaignNow, resumeMetaPaymentCampaign, runCampaignNow, sendCampaignTest, toggleCampaign } from "../../actions/campaigns";
+import { getMetaAccountInfo } from "@/lib/meta-balance";
+import { META_PAYMENT_PAUSE_REASON } from "@/lib/meta-payment";
 import { CampaignForm } from "../campaign-form";
 import { FailureSummary, SkippedSummary } from "../failure-summary";
 import { campaignFormData } from "../form-data";
 import { templateLabel } from "@/lib/plain-error";
 import { STOP_CONFIRM } from "@/lib/held";
 import { ATTRIBUTION_DAYS, campaignInteractions, cleanSegments } from "@/lib/engagement-segments";
+import { analyticsEligibleSql } from "@/lib/chat-archive";
 import { planGate } from "@/app/dashboard/plan-lock";
 
 export const metadata: Metadata = { title: "Campaign" };
@@ -62,9 +65,10 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
       ? db.$queryRaw<{ runId: string; orders: bigint; revenue: number }[]>`
         SELECT m."runId", count(DISTINCT o.id) AS orders, coalesce(sum(o.total), 0)::float AS revenue
         FROM "Message" m
+        JOIN "Customer" c ON c.id = m."customerId"
         JOIN "Order" o ON o."customerId" = m."customerId" AND o.status <> 'CANCELLED'
           AND o."createdAt" > m."sentAt" AND o."createdAt" <= m."sentAt" + interval '7 days'
-        WHERE m."runId" IN (${Prisma.join(runIds)}) AND m."sentAt" IS NOT NULL
+        WHERE m."runId" IN (${Prisma.join(runIds)}) AND m."sentAt" IS NOT NULL AND ${analyticsEligibleSql("c")}
         GROUP BY 1`
       : [],
     // Taps and replies that answer these messages.
@@ -104,8 +108,17 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
   const running = (status: string) => ["RUNNING", "WAITING_TEMPLATE", "WAITING_CONNECTION", "WAITING_LIMIT", "WAITING_QUALITY", "WAITING_QUIET", "WAITING_FUNDS"].includes(status);
   // A one-time campaign switches itself off when its run starts: say it is sending (or done), not "Paused".
   const last = c.runs[0];
-  const live = last && running(last.status) ? last : null;
-  const done = !live && !c.active && c.scheduleType !== "WEEKLY" && last && !c.nextRunAt ? last : null;
+  const paymentPaused = last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON ? last : null;
+  const live = last && running(last.status) && !paymentPaused ? last : null;
+  const done = !live && !paymentPaused && !c.active && c.scheduleType !== "WEEKLY" && last && !c.nextRunAt ? last : null;
+  const paymentAcc = paymentPaused ? await getMetaAccountInfo(paymentPaused.pausedWabaId ?? null, c.clientId).catch(() => null) : null;
+  const billingUrl = paymentAcc?.billingUrl || "https://business.facebook.com/latest/billing_hub/accounts/";
+  const paymentResumeConfirm = {
+    title: "Confirm Meta billing & eligibility resolution",
+    message:
+      "Have you resolved the Meta WhatsApp billing or business eligibility issue in Meta Business Manager?\n\nMeta பில்லிங் / பேமெண்ட் பிரச்சனையை சரிசெய்துவிட்டீர்களா? ஆம் எனில், 1 சோதனை மெசேஜ் அனுப்பி சரிபார்த்த பின் மீதமுள்ள மற்றும் ஃபெயில் ஆன வாடிக்கையாளர்களுக்கு கேம்பெயின் தொடரும்.",
+    confirmLabel: "Yes, verify & resume",
+  };
 
   return (
     <>
@@ -115,9 +128,14 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
         back={{ href: "/dashboard/campaigns", label: "Campaigns" }}
         meta={
           <span className="flex flex-wrap items-center gap-2">
-            {live ? (
+            {paymentPaused ? (
               <>
-                <StatusBadge status={live.status} />
+                <StatusBadge status={paymentPaused.status} pauseReason={paymentPaused.pauseReason} />
+                {`${fmtNumber(stat(paymentPaused.id, "SENT", "DELIVERED", "READ"))} of ${fmtNumber(paymentPaused.total)} sent · paused pending Meta billing confirmation`}
+              </>
+            ) : live ? (
+              <>
+                <StatusBadge status={live.status} pauseReason={live.pauseReason} />
                 {`${fmtNumber(stat(live.id, "SENT", "DELIVERED", "READ"))} of ${fmtNumber(live.total)} sent${live.status !== "RUNNING" && live.nextBatchAt ? ` · goes on by itself about ${fmtDate(live.nextBatchAt, "EEE d MMM, h:mm a")}` : ""}`}
               </>
             ) : done ? (
@@ -127,8 +145,11 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
               </>
             ) : (
               <>
-                {c.active ? <Badge tone="green" dot>Active</Badge> : <Badge dot>Paused</Badge>}
+                {c.active ? <Badge tone="green" dot>{c.scheduleType === "WEEKLY" ? "Active · Weekly" : "Active"}</Badge> : <Badge dot>Paused</Badge>}
                 {c.active && c.nextRunAt ? `Next send ${fmtDate(c.nextRunAt, "EEEE d MMM, h:mm a")}` : "Paused: nothing scheduled"}
+                {last?.status === "COMPLETED"
+                  ? ` · Last run ${fmtDate(last.completedAt ?? last.scheduledFor, "d MMM, h:mm a")} completed (${fmtNumber(stat(last.id, "SENT", "DELIVERED", "READ"))} sent)`
+                  : ""}
               </>
             )}
           </span>
@@ -137,30 +158,43 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
         actions={
           scope.canManage && (
             <>
-              {done ? (
+              {paymentPaused ? (
                 <ActionButton
-                  action={resendCampaignNow.bind(null, c.id)}
+                  action={resumeMetaPaymentCampaign.bind(null, c.id, { confirmed: true, runId: paymentPaused.id })}
                   size="md"
-                  confirm={`Resend "${templateLabel(c.template.name)}" to all ${fmtNumber(audienceSize)} customers? This campaign was already completed.`}
+                  variant="primary"
+                  confirm={paymentResumeConfirm}
                 >
-                  <Send aria-hidden className="size-4 shrink-0" /> Resend campaign
+                  <Play aria-hidden className="size-4 shrink-0" /> Resume
                 </ActionButton>
               ) : (
-                <ActionButton action={runCampaignNow.bind(null, c.id)} size="md" confirm={sendConfirm}>
-                  <Send aria-hidden className="size-4 shrink-0" /> Send now
-                </ActionButton>
+                <>
+                  {done ? (
+                    <ActionButton
+                      action={resendCampaignNow.bind(null, c.id)}
+                      size="md"
+                      confirm={`Resend "${templateLabel(c.template.name)}" to all ${fmtNumber(audienceSize)} customers? This campaign was already completed.`}
+                    >
+                      <Send aria-hidden className="size-4 shrink-0" /> Resend campaign
+                    </ActionButton>
+                  ) : (
+                    <ActionButton action={runCampaignNow.bind(null, c.id)} size="md" confirm={sendConfirm}>
+                      <Send aria-hidden className="size-4 shrink-0" /> Send now
+                    </ActionButton>
+                  )}
+                  <ActionButton action={toggleCampaign.bind(null, c.id, !c.active)} size="md">
+                    {c.active ? (
+                      <>
+                        <Pause aria-hidden className="size-4 shrink-0" /> Pause
+                      </>
+                    ) : (
+                      <>
+                        <Play aria-hidden className="size-4 shrink-0" /> Resume
+                      </>
+                    )}
+                  </ActionButton>
+                </>
               )}
-              <ActionButton action={toggleCampaign.bind(null, c.id, !c.active)} size="md">
-                {c.active ? (
-                  <>
-                    <Pause aria-hidden className="size-4 shrink-0" /> Pause
-                  </>
-                ) : (
-                  <>
-                    <Play aria-hidden className="size-4 shrink-0" /> Resume
-                  </>
-                )}
-              </ActionButton>
               <OverflowMenu title={c.name} label="More campaign actions">
                 <ActionButton action={sendCampaignTest.bind(null, c.id)} size="md" title={`Send one copy to your own numbers (customers tagged "${TEST_TAG}")`}>
                   <FlaskConical aria-hidden className="size-4 shrink-0" /> Send test to me
@@ -178,6 +212,42 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
           )
         }
       />
+
+      {paymentPaused && (
+        <Callout
+          tone="danger"
+          role="alert"
+          className="mb-5"
+          title="Campaign paused — Meta WhatsApp billing or eligibility issue"
+          action={
+            <div className="flex flex-wrap items-center gap-2">
+              <a
+                href={billingUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="btn sm"
+              >
+                <ExternalLink aria-hidden className="size-3.5 shrink-0" /> Open Meta Billing
+              </a>
+              {scope.canManage && (
+                <ActionButton
+                  action={resumeMetaPaymentCampaign.bind(null, c.id, { confirmed: true, runId: paymentPaused.id })}
+                  variant="primary"
+                  size="sm"
+                  confirm={paymentResumeConfirm}
+                >
+                  <RotateCcw aria-hidden className="size-3.5 shrink-0" /> Resume &amp; retry
+                </ActionButton>
+              )}
+            </div>
+          }
+        >
+          <p>
+            {paymentPaused.pausedError || "Meta reported a billing or payment eligibility issue (131042)."}{" "}
+            Remaining queued and payment-failed recipients were halted automatically so your campaign can continue cleanly once Meta Billing Hub is fixed.
+          </p>
+        </Callout>
+      )}
 
       <StaggerGroup className="mb-5 grid grid-cols-2 gap-3 sm:gap-4 xl:grid-cols-4">
         <StaggerItem>
@@ -324,7 +394,7 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
                     <li key={r.id} className="px-4 py-3.5">
                       <div className="flex items-center justify-between gap-2">
                         <p className="tabular text-sm font-medium text-ink">{fmtDate(r.startedAt, "EEE d MMM, h:mm a")}</p>
-                        <StatusBadge status={r.status} />
+                        <StatusBadge status={r.status} pauseReason={r.pauseReason} />
                       </div>
                       <dl className="tabular mt-2 grid grid-cols-3 gap-1.5 text-center sm:grid-cols-6">
                         {[
@@ -346,7 +416,16 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
                           Sales in 7 days: {fmtNumber(Number(salesOf(r.id)!.orders))} · {money(Number(salesOf(r.id)!.revenue))}
                         </p>
                       )}
-                      <div className="mt-1 flex justify-end">
+                      <div className="mt-1 flex justify-end gap-2">
+                        {r.status === "WAITING_FUNDS" && r.pauseReason === META_PAYMENT_PAUSE_REASON && scope.canManage ? (
+                          <ActionButton
+                            action={resumeMetaPaymentCampaign.bind(null, c.id, { confirmed: true, runId: r.id })}
+                            variant="primary"
+                            confirm={paymentResumeConfirm}
+                          >
+                            Resume
+                          </ActionButton>
+                        ) : null}
                         {running(r.status) && scope.canManage ? (
                           <ActionButton action={cancelRun.bind(null, r.id)} variant="danger" confirm={STOP_CONFIRM}>
                             Stop sending
@@ -361,7 +440,7 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
                   );
                 })}
               </ul>
-              <div className="max-sm:hidden">
+              <div className="max-sm:hidden overflow-x-auto">
                 <Table>
                   <thead>
                     <tr>
@@ -388,7 +467,7 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
                       return (
                         <tr key={r.id} className={rowClass}>
                           <Td className="tabular whitespace-nowrap">{fmtDate(r.startedAt)}</Td>
-                          <Td><StatusBadge status={r.status} /></Td>
+                          <Td><StatusBadge status={r.status} pauseReason={r.pauseReason} /></Td>
                           <Td numeric>{fmtNumber(r.total)}</Td>
                           <Td numeric>{fmtNumber(submitted)}</Td>
                           <Td numeric className="whitespace-nowrap">
@@ -410,7 +489,7 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
                             )}
                           </Td>
                           <Td className="py-2 text-right">
-                            {scope.canManage && running(r.status) ? (
+                            {scope.canManage && running(r.status) && !(r.status === "WAITING_FUNDS" && r.pauseReason === META_PAYMENT_PAUSE_REASON) ? (
                               <ActionButton action={cancelRun.bind(null, r.id)} variant="danger" confirm={STOP_CONFIRM}>
                                 Stop
                               </ActionButton>

@@ -7,6 +7,7 @@ import { senderFor } from "./senders";
 import { explainError, metaError, TRY_LATER_KINDS } from "./meta-errors";
 import { MetaError } from "./whatsapp";
 import { createSentTemplateMessage } from "./whatsapp/template-dispatch";
+import { withCampaignEligibleCustomer } from "./chat-archive";
 
 const PER_TICK = 30; // keep each scheduler call short
 const DAY = 86_400_000;
@@ -40,7 +41,7 @@ export async function sendRefillReminders(now = new Date(), paused: ReadonlySet<
         status: { not: "CANCELLED" },
         reminderSentAt: null,
         createdAt: { lte: due, gte: new Date(due.getTime() - GRACE_DAYS * DAY) },
-        customer: { optedOut: false, unreachable: false },
+        customer: withCampaignEligibleCustomer({ optedOut: false, unreachable: false, deletedAt: null }),
       },
       include: { customer: true },
       orderBy: { createdAt: "asc" },

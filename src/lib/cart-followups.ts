@@ -17,6 +17,7 @@ import { getSettings } from "./provider";
 import { quietUntil } from "./rules";
 import { staffActive } from "./order-assistant";
 import { bold, hello } from "./wa-text";
+import { withCampaignEligibleCustomer } from "./chat-archive";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -79,6 +80,7 @@ export async function nudgeUnfinishedOrders(now = new Date(), paused: ReadonlySe
       nudgeCount: { lt: 2 },
       createdAt: { gte: new Date(t - DAY), lte: new Date(t - FIRST_AFTER) },
       ...(paused.size ? { clientId: { notIn: [...paused] } } : {}),
+      customer: withCampaignEligibleCustomer({ optedOut: false, unreachable: false, deletedAt: null }),
     },
     select: {
       id: true, number: true, ref: true, total: true, currency: true, status: true, paidAmount: true, paidAt: true, createdAt: true, nudgeCount: true, nudgedAt: true,

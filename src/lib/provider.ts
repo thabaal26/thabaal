@@ -52,7 +52,7 @@ export async function deliver(
   customer: { name: string; phone: string; location?: string | null; region?: string | null; purchases?: string | null; extra?: unknown },
   cfg: WaConfig = waConfig(),
   otpCode?: string,
-  options?: { messageId?: string | null; variableOverrides?: Record<string, string> },
+  options?: { messageId?: string | null; bizOpaqueCallbackData?: string | null; variableOverrides?: Record<string, string> },
 ) {
   const isAuth = t.category === "AUTHENTICATION";
   const resolvedOtp = isAuth ? (otpCode?.trim() || String(Math.floor(100000 + Math.random() * 900000))) : null;
@@ -139,7 +139,7 @@ export async function deliver(
     urlButtonParams,
     otpCode: resolvedOtp,
     quickReplyPayloads: isAuth ? [] : await payloadsFor(t.clientId, buttons),
-    bizOpaqueCallbackData: options?.messageId ?? null,
+    bizOpaqueCallbackData: options?.bizOpaqueCallbackData ?? options?.messageId ?? null,
   });
   return { ...res, provider, text };
 }

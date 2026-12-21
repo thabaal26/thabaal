@@ -20,9 +20,9 @@ export async function GET() {
   if (!userId) return new NextResponse("Unauthorized", { status: 401 });
   const scope = await getScope();
   const mine = ownedMessages(scope);
-  const [replies, open, sent, orders, offers, people] = await Promise.all([
+  const [replies, open, sent, orders, offers, people, archived] = await Promise.all([
     db.reply.aggregate({ where: mine, _count: { _all: true }, _max: { receivedAt: true } }),
-    db.reply.count({ where: { ...mine, handled: false } }),
+    db.reply.count({ where: { customer: { ...owned(scope), chatArchivedAt: null }, handled: false } }),
     // Permanent historical chat visibility: never restrict by rolling day window so older outbound threads refresh live.
     db.message.aggregate({
       where: { ...mine, status: { notIn: ["QUEUED", "SKIPPED"] } },
@@ -32,6 +32,7 @@ export async function GET() {
     db.order.aggregate({ where: owned(scope), _count: { _all: true }, _max: { updatedAt: true } }),
     db.message.aggregate({ where: { ...mine, runId: { not: null } }, _max: { deliveredAt: true, readAt: true, failedAt: true } }),
     db.customer.aggregate({ where: owned(scope), _count: { _all: true }, _max: { updatedAt: true } }),
+    db.customer.count({ where: { ...owned(scope), chatArchivedAt: { not: null } } }),
   ]);
   const v = [
     replies._count._all,
@@ -50,6 +51,7 @@ export async function GET() {
     t(offers._max.failedAt),
     people._count._all,
     t(people._max.updatedAt),
+    archived,
   ].join(":");
   return NextResponse.json({ v }, { headers: { "Cache-Control": "no-store" } });
 }

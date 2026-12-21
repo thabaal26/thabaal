@@ -8,6 +8,8 @@ import { Button, type ButtonSize, type ButtonVariant } from "./ui";
 
 type Result = { ok: boolean; message?: string; errors?: string[] };
 
+type ConfirmPrompt = string | { title?: string; message: string; confirmLabel?: string; danger?: boolean };
+
 /** Runs a bound server action, with optional confirmation, then shows the result. Ignores repeat taps while it runs. */
 export function ActionButton({
   action,
@@ -22,7 +24,7 @@ export function ActionButton({
 }: {
   action: () => Promise<Result>;
   children: ReactNode;
-  confirm?: string;
+  confirm?: ConfirmPrompt;
   variant?: ButtonVariant;
   size?: ButtonSize;
   title?: string;

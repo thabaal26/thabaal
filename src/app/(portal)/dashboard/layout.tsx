@@ -27,6 +27,8 @@ import "./design.css";
 import { PlanDueBar } from "./plan-due-bar";
 import { ViewOnlyBar } from "./view-only-bar";
 import { DemoWorkspaceBanner } from "@/components/demo-workspace-banner";
+import { MetaPaymentWatcher } from "./meta-payment-popup";
+import { getActiveMetaPaymentPauses, type ActiveMetaPaymentPause } from "@/lib/meta-payment";
 import { LogOut } from "@/components/icons";
 import { logout } from "@/app/login/actions";
 import { clientAccessNow } from "@/lib/plan-access";
@@ -125,12 +127,12 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
   // Admins work in the admin panel. The business app opens for them only inside one business (Help a client ›
   // Open to make changes, or read-only); the old "All clients" view of every business together doesn't open.
   if (scope.isAdmin && !scope.clientId) redirect("/admin");
-  const [settings, client, sender, clients, rawOpenReplies, rawOrdersToHandle, rawPaymentsToCheck, requestsToCheck, access, plans] = await Promise.all([
+  const [settings, client, sender, clients, rawOpenReplies, rawOrdersToHandle, rawPaymentsToCheck, requestsToCheck, access, plans, metaPaymentPauses] = await Promise.all([
     getSettings(),
     brandedClient(),
     scope.clientId ? senderFor(scope.clientId) : null,
     scope.isAdmin ? db.client.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }) : [],
-    db.reply.groupBy({ by: ["customerId"], where: { handled: false, ...ownedMessages(scope) } }).then((g) => g.length),
+    db.reply.groupBy({ by: ["customerId"], where: { handled: false, customer: { ...owned(scope), chatArchivedAt: null } } }).then((g) => g.length),
     // New orders to confirm plus confirmed or paid ones to pack: the same work Home and Orders count.
     db.order.count({ where: { status: { in: ["NEW", "CONFIRMED", "PAID"] }, ...owned(scope) } }).catch(() => 0),
     // Payments that need someone: customers who say they paid (check the bank), and refunds still due.
@@ -150,6 +152,7 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
     // Plan payment state for the notice above each page (lib/plan-access.ts): already read by getScope this request.
     scope.clientId ? clientAccessNow(scope.clientId).catch(() => null) : null,
     scope.clientId ? livePlans().catch(() => []) : [],
+    scope.clientId ? getActiveMetaPaymentPauses(scope.clientId).catch(() => [] as ActiveMetaPaymentPause[]) : Promise.resolve([] as ActiveMetaPaymentPause[]),
   ]);
 
   const renewPlan = access ? plans.find((p) => p.k === access.plan) : undefined;
@@ -326,6 +329,7 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
                   {/* Unpaid business: pages open, and any change answers with the "Subscribe to continue" popup. */}
                   {scope.planLocked && <PlanLockPopup canPay={scope.manager && !scope.viewOnly} />}
                   {client?.billingMode === "wallet" && <WalletBanner clientId={client.id} lowAlert={client.walletLowAlert} />}
+                  <MetaPaymentWatcher initialPauses={metaPaymentPauses} />
                   {access && <PlanDueBar state={access.state} days={access.days} amount={renewAmount} isAdmin={scope.isAdmin} autoPay={autoPayOn} />}
                   {children}
                 </div>

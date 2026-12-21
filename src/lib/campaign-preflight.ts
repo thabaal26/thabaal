@@ -15,6 +15,7 @@ import { cleanSegments, segmentCustomerIds } from "./engagement-segments";
 import { SKIP_CODES, SKIP_DAYS } from "./held";
 import { INACTIVE_TAG, TEST_TAG } from "./schedule";
 import { notOpeningOffers } from "./engagement";
+import { withCampaignEligibleCustomer } from "./chat-archive";
 
 export type CampaignPreflightStatus = "READY_FOR_MANUAL_LAUNCH" | "CONDITIONAL_GO" | "NO_GO";
 
@@ -221,6 +222,8 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
       optedOut: true,
       unreachable: true,
       deletedAt: true,
+      chatArchivedAt: true,
+      chatArchiveExcludeCampaigns: true,
       optInAt: true,
       optInSource: true,
       tags: true,
@@ -259,7 +262,7 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
   const eligibleCustomers: { id: string; name: string; phoneMasked: string }[] = [];
 
   for (const c of allTenantRows) {
-    if (c.deletedAt) {
+    if (c.deletedAt || (c.chatArchivedAt && c.chatArchiveExcludeCampaigns)) {
       excludedDeleted++;
       continue;
     }
@@ -568,13 +571,17 @@ export async function partitionAudienceDetailed(
   const rawWhere: Prisma.CustomerWhereInput = isCohortFrozen && people.includeIds?.length
     ? {
         AND: [
-          audienceBase,
+          withCampaignEligibleCustomer(audienceBase),
           ...(people.excludeIds?.length ? [{ id: { notIn: people.excludeIds } }] : []),
         ],
       }
     : {
         AND: [
-          people.includeIds?.length ? { OR: [segmentedBase, { id: { in: people.includeIds }, clientId, deletedAt: null }] } : segmentedBase,
+          withCampaignEligibleCustomer(
+            people.includeIds?.length
+              ? { OR: [segmentedBase, { id: { in: people.includeIds }, clientId, deletedAt: null }] }
+              : segmentedBase,
+          ),
           ...(people.excludeIds?.length ? [{ id: { notIn: people.excludeIds } }] : []),
         ],
       };

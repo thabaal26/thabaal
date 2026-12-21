@@ -371,7 +371,10 @@ const STATUS: Record<string, { tone: Tone; label: string }> = {
   AUTHENTICATION: { tone: "amber", label: "Authentication" },
 };
 
-export function StatusBadge({ status }: { status: string }) {
+export function StatusBadge({ status, pauseReason }: { status: string; pauseReason?: string | null }) {
+  if (status === "WAITING_FUNDS" && pauseReason === "META_PAYMENT") {
+    return <Badge tone="red" dot>Paused: Meta billing</Badge>;
+  }
   const s = STATUS[status] ?? { tone: "gray" as const, label: status };
   return <Badge tone={s.tone} dot>{s.label}</Badge>;
 }

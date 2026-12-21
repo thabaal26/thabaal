@@ -7,6 +7,7 @@ import { senderFor } from "./senders";
 import { explainError, metaError, TRY_LATER_KINDS } from "./meta-errors";
 import { MetaError } from "./whatsapp";
 import { createSentTemplateMessage } from "./whatsapp/template-dispatch";
+import { withCampaignEligibleCustomer } from "./chat-archive";
 
 // Automatic tags from what customers do, kept up to date by the scheduler:
 //   customer   – has at least one order
@@ -69,7 +70,7 @@ export async function sendWinbacks(now = new Date(), paused: ReadonlySet<string>
     if (room <= 0) continue;
 
     const due = await db.customer.findMany({
-      where: { clientId: client.id, tags: { has: "lapsed" }, winbackSentAt: null, optedOut: false, unreachable: false, deletedAt: null },
+      where: withCampaignEligibleCustomer({ clientId: client.id, tags: { has: "lapsed" }, winbackSentAt: null, optedOut: false, unreachable: false, deletedAt: null }),
       take: room,
     });
     const { number, cfg } = await senderFor(client.id, null);

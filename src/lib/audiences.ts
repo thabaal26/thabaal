@@ -1,8 +1,10 @@
 import "server-only";
 import type { Prisma } from "@prisma/client";
 import { AUDIENCE_PREFIX, decodeTags } from "./audience-tags";
+import { normalizeExtraFilters } from "./customer-tags";
 import { db } from "./db";
 import { catalogFor, customersWithProducts } from "./product-scope";
+import { withCampaignEligibleCustomer } from "./chat-archive";
 import { normKey } from "./catalog-match";
 import { INACTIVE_TAG } from "./schedule";
 import { SKIP_CODES, SKIP_DAYS } from "./held";
@@ -18,6 +20,8 @@ export type AudienceFilter = {
   tags?: string[];
   /** And none of these. */
   excludeTags?: string[];
+  /** Custom imported Excel column filters (`extra[key]` IN values). */
+  extra?: Record<string, string[]>;
   region?: string;
   /** Area as written on the customer, e.g. "Sellur". */
   area?: string;
@@ -34,11 +38,13 @@ const DAY = 86_400_000;
 export { AUDIENCE_PREFIX };
 
 export function cleanFilter(f: AudienceFilter): AudienceFilter {
-  const tags = (xs?: string[]) => [...new Set((xs ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean))];
+  const tags = (xs?: string[]) => [...new Set((xs ?? []).map((t) => t.trim()).filter(Boolean))];
   const days = (n?: number) => (n && n > 0 && n <= 3650 ? Math.round(n) : undefined);
+  const extra = normalizeExtraFilters(f.extra);
   return {
     ...(tags(f.tags).length && { tags: tags(f.tags) }),
     ...(tags(f.excludeTags).length && { excludeTags: tags(f.excludeTags) }),
+    ...(Object.keys(extra).length && { extra }),
     ...(f.region?.trim() && { region: f.region.trim() }),
     ...(f.area?.trim() && { area: f.area.trim() }),
     ...(f.bought?.trim() && { bought: f.bought.trim().slice(0, 60) }),
@@ -52,16 +58,21 @@ export function cleanFilter(f: AudienceFilter): AudienceFilter {
 export async function audienceWhere(clientId: string, raw: AudienceFilter, now = new Date(), requirePositiveConsent = false): Promise<Prisma.CustomerWhereInput> {
   const f = cleanFilter(raw);
   const and: Prisma.CustomerWhereInput[] = [
-    {
+    withCampaignEligibleCustomer({
       clientId,
       optedOut: false,
       unreachable: false,
       deletedAt: null,
       ...(requirePositiveConsent ? { optInAt: { not: null }, optInSource: { not: null } } : {}),
-    },
+    }),
   ];
   if (f.tags) and.push({ tags: { hasEvery: f.tags } });
   if (f.excludeTags) and.push({ NOT: { tags: { hasSome: f.excludeTags } } });
+  if (f.extra) {
+    for (const [key, vals] of Object.entries(f.extra)) {
+      and.push({ OR: vals.map((v) => ({ extra: { path: [key], equals: v } })) });
+    }
+  }
   if (f.region) and.push({ region: { equals: f.region, mode: "insensitive" } });
   if (f.area) and.push({ location: { contains: f.area, mode: "insensitive" } });
   if (f.bought) {
@@ -86,9 +97,13 @@ export async function audienceWhere(clientId: string, raw: AudienceFilter, now =
 /** Plain-language summary, e.g. "tagged ghee · in Sellur · no order for 30 days". */
 export function describeFilter(raw: AudienceFilter) {
   const f = cleanFilter(raw);
+  const extraDesc = f.extra
+    ? Object.entries(f.extra).map(([k, vals]) => `${k}: ${vals.join(" / ")}`)
+    : [];
   const parts = [
     f.tags && `tagged ${f.tags.join(" + ")}`,
     f.excludeTags && `not tagged ${f.excludeTags.join(", ")}`,
+    ...extraDesc,
     f.region && f.region,
     f.area && `in ${f.area}`,
     f.bought && `bought “${f.bought}”`,
@@ -142,25 +157,25 @@ export async function campaignAudienceWhere(
   );
   if (isCohortFrozen) {
     const finalIds = exclude.length ? include.filter((id) => !exclude.includes(id)) : include;
-    return {
+    return withCampaignEligibleCustomer({
       id: { in: finalIds },
       clientId,
       optedOut: false,
       unreachable: false,
       deletedAt: null,
       ...(requirePositiveConsent ? { optInAt: { not: null }, optInSource: { not: null } } : {}),
-    };
+    });
   }
 
   if (!include.length && !exclude.length) return send;
-  const includeBase: Prisma.CustomerWhereInput = {
+  const includeBase: Prisma.CustomerWhereInput = withCampaignEligibleCustomer({
     id: { in: include },
     clientId,
     optedOut: false,
     unreachable: false,
     deletedAt: null,
     ...(requirePositiveConsent ? { optInAt: { not: null }, optInSource: { not: null } } : {}),
-  };
+  });
   return {
     AND: [
       include.length ? { OR: [send, includeBase] } : send,
@@ -224,13 +239,13 @@ export function alreadyReachedWhere(
 
 /** The customer filter for a campaign's audienceTag alone. */
 async function sendToWhere(clientId: string, audienceTag: string | null, requirePositiveConsent = false): Promise<Prisma.CustomerWhereInput> {
-  const base: Prisma.CustomerWhereInput = {
+  const base: Prisma.CustomerWhereInput = withCampaignEligibleCustomer({
     clientId,
     optedOut: false,
     unreachable: false,
     deletedAt: null,
     ...(requirePositiveConsent ? { optInAt: { not: null }, optInSource: { not: null } } : {}),
-  };
+  });
   if (!audienceTag) return base;
   if (audienceTag === "cohort:frozen") return { id: { in: [] } };
   if (audienceTag.startsWith(AUDIENCE_PREFIX)) {
@@ -273,11 +288,11 @@ export async function audienceTagCustomerIds(
     return [];
   }
 
-  const tagWhere: Prisma.CustomerWhereInput = {
+  const tagWhere: Prisma.CustomerWhereInput = withCampaignEligibleCustomer({
     clientId,
     deletedAt: null,
     tags: pick.match === "all" ? { hasEvery: pick.tags } : { hasSome: pick.tags },
-  };
+  });
   const matched = await db.customer.findMany({ where: tagWhere, select: { id: true } });
   return matched.map((m) => m.id);
 }

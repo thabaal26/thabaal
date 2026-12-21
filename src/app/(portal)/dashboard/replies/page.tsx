@@ -19,7 +19,8 @@ import { planGate } from "@/app/dashboard/plan-lock";
 import { chatAutomation } from "@/lib/engine/conversation";
 import { extractAutomationFields } from "@/lib/engine/field-registry";
 import { groupKey } from "@/lib/engagement-segments";
-import { getChatThreadByPick, listQualifyingChatThreads } from "@/lib/chat-threads";
+import { buildChatArchiveState } from "@/lib/chat-archive";
+import { chatNumberCounts, getChatThreadByPick, listQualifyingChatThreads, type ChatThreadView } from "@/lib/chat-threads";
 import { resolveHistoricalTemplate, type TemplateRenderSnapshotV1 } from "@/lib/whatsapp/template-snapshot";
 import {
   buildQuotedPreviewMap,
@@ -51,23 +52,56 @@ function isMissingSentTemplateSnapshotsTable(error: unknown): boolean {
 export default async function RepliesPage({ searchParams }: PageProps<"/dashboard/replies">) {
   const locked = await planGate();
   if (locked) return locked;
-  const { r: rawPicked, group: rawGroup = "", q: rawQ = "" } = await searchParams;
+  const {
+    r: rawPicked,
+    group: rawGroup = "",
+    q: rawQ = "",
+    sender: rawSender = "",
+    view: rawView = "",
+    tag: rawTag = "",
+  } = await searchParams;
   const picked = typeof rawPicked === "string" ? rawPicked : Array.isArray(rawPicked) ? rawPicked[0] : undefined;
-  const group = groupKey(typeof rawGroup === "string" ? rawGroup : (rawGroup[0] ?? ""));
+  const explicitView = typeof rawView === "string" ? rawView : (rawView[0] ?? "");
+  const rawArchiveTag = typeof rawTag === "string" ? rawTag.trim() : (rawTag[0] ?? "").trim();
   const initialSearch = typeof rawQ === "string" ? rawQ.trim() : "";
+  const reqSender = (typeof rawSender === "string" ? rawSender : (rawSender[0] ?? "")).trim();
   const scope = await getScope();
+
+  const [numberCounts, deepLinkedInitial] = await Promise.all([
+    chatNumberCounts(scope.clientId),
+    picked ? getChatThreadByPick(scope.clientId, picked, reqSender || null) : Promise.resolve(null),
+  ]);
+  const senderFilter = reqSender && numberCounts.some((n) => n.id === reqSender) ? reqSender : "";
+  const deepLinked =
+    deepLinkedInitial ??
+    (picked && !senderFilter ? await getChatThreadByPick(scope.clientId, picked, null) : null);
+
+  const view: ChatThreadView =
+    explicitView === "archived"
+      ? "archived"
+      : explicitView === "active"
+        ? "active"
+        : deepLinked?.customer.chatArchive
+          ? "archived"
+          : "active";
+  const group = view === "active" ? groupKey(typeof rawGroup === "string" ? rawGroup : (rawGroup[0] ?? "")) : "";
+  const archiveLabel = view === "archived" ? rawArchiveTag : "";
 
   const page = await listQualifyingChatThreads({
     clientId: scope.clientId,
+    view,
+    archiveLabel,
+    senderId: senderFilter || null,
     group,
     q: initialSearch,
   });
 
   const replies = [...page.items];
   let selected = replies.find((x) => x.id === picked || x.customer.id === picked);
-  if (!selected && picked) {
-    const deepLinked = await getChatThreadByPick(scope.clientId, picked);
-    if (deepLinked) {
+  if (!selected && deepLinked) {
+    const matchesCurrentView =
+      view === "archived" ? Boolean(deepLinked.customer.chatArchive) : !deepLinked.customer.chatArchive;
+    if (matchesCurrentView) {
       selected = deepLinked;
       if (!replies.some((r) => r.customer.id === deepLinked.customer.id)) {
         replies.unshift(deepLinked);
@@ -105,6 +139,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     const messageWhere = {
       customerId: selected.customer.id,
       ...(scope.clientId ? { customer: { clientId: scope.clientId } } : {}),
+      ...(senderFilter ? { senderId: senderFilter } : {}),
       status: { not: "QUEUED" as const },
     };
     const commonMessageInclude = {
@@ -152,7 +187,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     const [msgs, reps, info, automation, clientOrders] = await Promise.all([
       fetchMsgs(),
       db.reply.findMany({
-        where: { customerId: selected.customer.id },
+        where: { customerId: selected.customer.id, ...(senderFilter ? { senderId: senderFilter } : {}) },
         include: { sender: { select: { label: true } } },
         orderBy: { receivedAt: "desc" },
         take: 50,
@@ -176,6 +211,12 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
           optedOut: true,
           unreachable: true,
           deletedAt: true,
+          chatArchivedAt: true,
+          chatArchivedBy: true,
+          chatArchiveLabel: true,
+          chatArchiveKeepArchived: true,
+          chatArchiveExcludeAnalytics: true,
+          chatArchiveExcludeCampaigns: true,
           client: { select: { name: true, homeCity: true, customFields: true, defaultImageUrl: true, timezone: true } },
           _count: { select: { orders: true } },
           orders: { orderBy: { createdAt: "desc" }, take: 5, select: { id: true, number: true, ref: true, total: true, currency: true, status: true, createdAt: true } },
@@ -249,6 +290,7 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         optedOut: info.optedOut,
         unreachable: info.unreachable,
         isArchived: info.deletedAt != null,
+        chatArchive: buildChatArchiveState(info),
         orderCount: info._count.orders,
         orders: info.orders,
         automation: {
@@ -423,6 +465,11 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         totalFiltered={page.totalFiltered}
         nextCursor={page.nextCursor}
         initialSearch={initialSearch}
+        view={view}
+        archiveLabel={archiveLabel}
+        archivedCount={page.archivedCount}
+        archivedOpenCount={page.archivedOpenCount}
+        archivedLabels={page.archivedLabels}
         group={groups ? group : ""}
         groups={groups}
         openCount={openThreadsCount}
@@ -432,6 +479,8 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         showClient={!scope.clientId}
         templates={templates}
         numbers={numbers}
+        initialSender={senderFilter}
+        initialNumberCounts={numberCounts}
         regions={regions}
         customFields={customFields}
         defaultImageUrl={defaultImageUrl}

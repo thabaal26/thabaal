@@ -51,10 +51,12 @@ export async function campaignResults(clientId: string, days = 90): Promise<Camp
        SELECT c.id, c.name, t.name AS template, r.id AS run_id, msg."customerId" AS cust, msg.status,
               coalesce(msg."sentAt", msg."createdAt") AS at
        FROM "Message" msg
+       JOIN "Customer" cust ON cust.id = msg."customerId"
        JOIN "CampaignRun" r ON r.id = msg."runId"
        JOIN "Campaign" c ON c.id = r."campaignId"
        JOIN "Template" t ON t.id = c."templateId"
        WHERE c."clientId" = $1 AND msg."createdAt" >= $2 AND msg.status NOT IN ('QUEUED', 'SKIPPED')
+         AND (cust."chatArchivedAt" IS NULL OR cust."chatArchiveExcludeAnalytics" = false)
      ), x AS (
        SELECT m.*,
          EXISTS (SELECT 1 FROM "Reply" rp WHERE rp."customerId" = m.cust AND rp."receivedAt" BETWEEN m.at AND m.at + interval '3 days') AS replied,
@@ -152,17 +154,17 @@ export async function revenueReport(
   // The catalogue lookup (for the product filter) is read alongside the money figures.
   const [ordersRaw, openRaw, refundRows, dueRefundRaw, billable, catalog] = await Promise.all([
     db.order.findMany({
-      where: { clientId, ...who, createdAt: { gte: start, lt: end }, status: { not: "CANCELLED" } },
+      where: { clientId, ...who, customer: { OR: [{ chatArchivedAt: null }, { chatArchiveExcludeAnalytics: false }] }, createdAt: { gte: start, lt: end }, status: { not: "CANCELLED" } },
       select: { ...paySelect, createdAt: true, items: true },
     }),
     db.order.findMany({
-      where: { clientId, ...who, paidAt: null, status: { in: ["NEW", "CONFIRMED", "DISPATCHED", "DELIVERED"] }, createdAt: { gte: new Date(now.getTime() - 60 * DAY) } },
+      where: { clientId, ...who, customer: { OR: [{ chatArchivedAt: null }, { chatArchiveExcludeAnalytics: false }] }, paidAt: null, status: { in: ["NEW", "CONFIRMED", "DISPATCHED", "DELIVERED"] }, createdAt: { gte: new Date(now.getTime() - 60 * DAY) } },
       select: { ...paySelect, id: true, number: true, ref: true, customerId: true, items: true, createdAt: true, customer: { select: { name: true } } },
       orderBy: { createdAt: "desc" },
     }),
-    db.order.aggregate({ where: { clientId, ...who, refundedAt: { gte: start, lt: end } }, _sum: { refundAmount: true } }),
+    db.order.aggregate({ where: { clientId, ...who, customer: { OR: [{ chatArchivedAt: null }, { chatArchiveExcludeAnalytics: false }] }, refundedAt: { gte: start, lt: end } }, _sum: { refundAmount: true } }),
     db.order.findMany({
-      where: { clientId, ...who, status: "CANCELLED", refundedAt: null, OR: [{ paidAt: { not: null } }, { paidAmount: { gt: 0 } }] },
+      where: { clientId, ...who, customer: { OR: [{ chatArchivedAt: null }, { chatArchiveExcludeAnalytics: false }] }, status: "CANCELLED", refundedAt: null, OR: [{ paidAt: { not: null } }, { paidAmount: { gt: 0 } }] },
       select: { ...paySelect, id: true, number: true, ref: true, customerId: true, items: true, createdAt: true, customer: { select: { name: true } } },
       orderBy: { createdAt: "desc" },
       take: 50,
@@ -170,7 +172,9 @@ export async function revenueReport(
     db.$queryRaw<{ k: string; cat: string; n: bigint }[]>`
       SELECT to_char((m."createdAt" AT TIME ZONE 'UTC') AT TIME ZONE ${APP_TZ}, 'YYYY-MM-DD') AS k, m."pricingCategory" AS cat, count(*) AS n
       FROM "Message" m JOIN "Customer" c ON c.id = m."customerId"
-      WHERE c."clientId" = ${clientId} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[])) AND m.billable = true AND m."pricingCategory" IS NOT NULL
+      WHERE c."clientId" = ${clientId} AND (${ids}::text[] IS NULL OR c.id = ANY(${ids}::text[]))
+        AND (c."chatArchivedAt" IS NULL OR c."chatArchiveExcludeAnalytics" = false)
+        AND m.billable = true AND m."pricingCategory" IS NOT NULL
         AND m."createdAt" >= ${start} AND m."createdAt" < ${end}
       GROUP BY 1, 2`,
     catalogFor(clientId),
@@ -252,7 +256,7 @@ export async function comboReport(clientId: string, days = 365): Promise<ComboRe
   // The orders, the catalogue lookup and the catalogue's products, read together.
   const [orders, catalog, catalogue] = await Promise.all([
     db.order.findMany({
-      where: { clientId, createdAt: { gte: since }, status: { not: "CANCELLED" } },
+      where: { clientId, customer: { OR: [{ chatArchivedAt: null }, { chatArchiveExcludeAnalytics: false }] }, createdAt: { gte: since }, status: { not: "CANCELLED" } },
       select: { items: true, paidAt: true, paymentMethod: true, internalNote: true, status: true, createdAt: true },
     }),
     catalogFor(clientId),
@@ -333,12 +337,13 @@ export type WeeklyReport = {
 
 async function weekFigures(clientId: string, from: Date, to: Date): Promise<WeekFigures> {
   const range = { gte: from, lt: to };
+  const eligibleCust = { OR: [{ chatArchivedAt: null }, { chatArchiveExcludeAnalytics: false }] };
   const [orders, newCustomers, msgs, replies, repliers] = await Promise.all([
-    db.order.findMany({ where: { clientId, createdAt: range }, select: { total: true, paidAt: true, paymentMethod: true, internalNote: true, status: true, customerId: true } }),
-    db.customer.count({ where: { clientId, createdAt: range } }),
-    db.message.groupBy({ by: ["status"], where: { customer: { clientId }, createdAt: range, status: { notIn: ["QUEUED", "SKIPPED"] } }, _count: true }),
-    db.reply.count({ where: { customer: { clientId }, receivedAt: range } }),
-    db.reply.groupBy({ by: ["customerId"], where: { customer: { clientId }, receivedAt: range } }),
+    db.order.findMany({ where: { clientId, customer: eligibleCust, createdAt: range }, select: { total: true, paidAt: true, paymentMethod: true, internalNote: true, status: true, customerId: true } }),
+    db.customer.count({ where: { clientId, AND: [eligibleCust], createdAt: range } }),
+    db.message.groupBy({ by: ["status"], where: { customer: { clientId, AND: [eligibleCust] }, createdAt: range, status: { notIn: ["QUEUED", "SKIPPED"] } }, _count: true }),
+    db.reply.count({ where: { customer: { clientId, AND: [eligibleCust] }, receivedAt: range } }),
+    db.reply.groupBy({ by: ["customerId"], where: { customer: { clientId, AND: [eligibleCust] }, receivedAt: range } }),
   ]);
   const paid = orders.filter((o) => o.status !== "CANCELLED" && isBought(o));
   const n = (s: string) => msgs.find((m) => m.status === s)?._count ?? 0;
@@ -365,7 +370,7 @@ export async function weeklyReport(clientId: string, now = new Date()): Promise<
   const [cur, prev, orders] = await Promise.all([
     weekFigures(clientId, from, to),
     weekFigures(clientId, prevFrom, from),
-    db.order.findMany({ where: { clientId, createdAt: { gte: from, lt: to }, status: { not: "CANCELLED" } }, select: { items: true, total: true, paidAt: true, paymentMethod: true, internalNote: true, status: true, createdAt: true } }),
+    db.order.findMany({ where: { clientId, customer: { OR: [{ chatArchivedAt: null }, { chatArchiveExcludeAnalytics: false }] }, createdAt: { gte: from, lt: to }, status: { not: "CANCELLED" } }, select: { items: true, total: true, paidAt: true, paymentMethod: true, internalNote: true, status: true, createdAt: true } }),
   ]);
   const daily = Array.from({ length: 7 }, (_, i) => {
     const d = addDays(from, i);

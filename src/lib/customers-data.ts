@@ -2,6 +2,8 @@ import "server-only";
 import { Prisma } from "@prisma/client";
 import { db } from "./db";
 import { computeCustomerLoyalty, isInternalLoyaltyTag } from "./loyalty";
+import { isInternalCustomerTag } from "./customer-tags";
+import { readValues } from "./custom-fields";
 import { mergePurchases } from "./linked-numbers";
 import { engagementRows, type Segment } from "./engagement-segments";
 import { loyaltyRulesFor } from "./loyalty-rules";
@@ -42,6 +44,7 @@ export type CustomerRow = {
   redeemable: number;
   products: string[];
   tags: string[];
+  extra: Record<string, string>;
   badPhone: boolean;
   /** The same person's other numbers (lib/linked-numbers.ts), so a search by any of them finds every row. */
   others: string[];
@@ -77,6 +80,7 @@ export async function customersData(
       optedOut: boolean;
       unreachable: boolean;
       tags: string[];
+      extra: unknown;
       purchases: string | null;
       orders: bigint;
       spend: number | null;
@@ -88,7 +92,7 @@ export async function customersData(
       personId: string | null;
     }[]
   >`
-    SELECT c.id, c.name, c.phone, c.location, c.region, c."optedOut", c.unreachable, c.tags, c.purchases, c."personId",
+    SELECT c.id, c.name, c.phone, c.location, c.region, c."optedOut", c.unreachable, c.tags, c.extra, c.purchases, c."personId",
       count(o.id) FILTER (WHERE ${saleSql("o")}) AS orders,
       sum(o.total) FILTER (WHERE ${saleSql("o")}) AS spend,
       max(o."createdAt") FILTER (WHERE ${saleSql("o")}) AS last_at,
@@ -179,7 +183,8 @@ export async function customersData(
       pointsWorth: loyalty.rewardRupees,
       redeemable: loyalty.redeemableRupees,
       products: own.tags.filter((t) => t.startsWith("product:")).map((t) => t.slice(8)),
-      tags: own.tags.filter((t) => !t.startsWith("product:") && !isInternalLoyaltyTag(t) && plain(t) !== clientTag),
+      tags: own.tags.filter((t) => !isInternalCustomerTag(t) && !isInternalLoyaltyTag(t) && plain(t) !== clientTag),
+      extra: readValues(own.extra),
       badPhone: digits.length < 10,
       others: r.personId ? (numbersOf.get(r.personId) ?? []).filter((p) => p !== r.phone) : [],
       segment: reached ? (segmentOf.get(r.id) ?? null) : null,

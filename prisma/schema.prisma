@@ -366,22 +366,30 @@ model Customer {
   /// One person with several WhatsApp numbers (lib/linked-numbers.ts): every number is its own row, and rows with
   /// the same personId are the same person. Campaigns reach each number; null = a single number.
   personId         String?
-  deletedAt        DateTime?
-  deletedBy        String?
-  deleteReason     String?
-  createdAt        DateTime       @default(now())
-  updatedAt        DateTime       @updatedAt
-  messages         Message[]
-  replies          Reply[]
-  orders           Order[]
-  calls            Call[]
-  loyaltyEntries   LoyaltyEntry[]
-  conversation     Conversation?
+  deletedAt                   DateTime?
+  deletedBy                   String?
+  deleteReason                String?
+  /// WhatsApp-style conversation archive state (distinct from Customer.deletedAt soft-deletion).
+  chatArchivedAt              DateTime?
+  chatArchivedBy              String?
+  chatArchiveLabel            String?
+  chatArchiveKeepArchived     Boolean        @default(true)
+  chatArchiveExcludeAnalytics Boolean        @default(true)
+  chatArchiveExcludeCampaigns Boolean        @default(true)
+  createdAt                   DateTime       @default(now())
+  updatedAt                   DateTime       @updatedAt
+  messages                    Message[]
+  replies                     Reply[]
+  orders                      Order[]
+  calls                       Call[]
+  loyaltyEntries              LoyaltyEntry[]
+  conversation                Conversation?
 
   @@unique([clientId, phone])
   @@index([phone])
   @@index([clientId, personId])
   @@index([clientId, deletedAt])
+  @@index([clientId, chatArchivedAt])
   @@index([clientId, region])
   @@index([clientId, optedOut, unreachable])
 }
@@ -532,10 +540,17 @@ model CampaignRun {
   effectiveSenderId         String?
   marketingGapScopeSnapshot String?
   marketingGapHoursSnapshot Int?
+  /// Why the run was paused outside normal cooldowns (e.g. "META_PAYMENT"). Null for normal / wallet pauses.
+  pauseReason               String?
+  pausedErrorCode           Int?
+  pausedError               String?
+  pausedAt                  DateTime?
+  pausedWabaId              String?
   messages                  Message[]
 
   @@unique([campaignId, scheduledFor])
   @@index([status, nextBatchAt])
+  @@index([status, pauseReason])
 }
 
 enum MessageStatus {
@@ -545,6 +560,16 @@ enum MessageStatus {
   READ
   FAILED
   SKIPPED
+}
+
+enum MessageAttemptStatus {
+  PREPARED
+  SUBMITTING
+  ACCEPTED
+  DELIVERED
+  READ
+  FAILED
+  UNKNOWN
 }
 
 model Message {
@@ -576,6 +601,7 @@ model Message {
   billable        Boolean?
 
   sentTemplateSnapshot SentTemplateSnapshot?
+  deliveryAttempts     MessageDeliveryAttempt[]
 
   @@index([runId, status])
   @@index([createdAt])
@@ -583,6 +609,30 @@ model Message {
   @@index([customerId, createdAt])
   @@index([senderId])
   @@index([senderId, sentAt])
+}
+
+model MessageDeliveryAttempt {
+  id                String               @id @default(cuid())
+  clientId          String
+  messageId         String
+  message           Message              @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  attemptNumber     Int
+  idempotencyKey    String               @unique
+  provider          Provider             @default(META)
+  providerMessageId String?              @unique
+  requestSha256     String?
+  status            MessageAttemptStatus @default(PREPARED)
+  errorCode         Int?
+  error             String?
+  fbtraceId         String?
+  submittedAt       DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime             @default(now())
+  updatedAt         DateTime             @updatedAt
+
+  @@unique([messageId, attemptNumber])
+  @@index([clientId, messageId, status])
+  @@index([providerMessageId])
 }
 
 /// Cryptographically verified, immutable snapshot of an outbound Meta template message at send time.

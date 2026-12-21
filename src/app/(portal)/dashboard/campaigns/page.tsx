@@ -14,6 +14,9 @@ import { Automations } from "./automations";
 import { CampaignsDashboard, type CampaignItem } from "./campaigns-dashboard";
 import { planGate } from "@/app/dashboard/plan-lock";
 import { limitSummary } from "@/lib/limit-summary";
+import { getMetaAccountInfo } from "@/lib/meta-balance";
+import { withAnalyticsEligibleCustomer, withCampaignEligibleCustomer } from "@/lib/chat-archive";
+import { countPaymentRecoverableMessages, META_PAYMENT_PAUSE_REASON } from "@/lib/meta-payment";
 import { MetaLimitCard } from "./meta-limit-card";
 
 export const metadata: Metadata = { title: "Campaigns" };
@@ -48,14 +51,14 @@ export default async function CampaignsPage() {
     db.campaign.findMany({
       where: owned(scope),
       include: {
-        client: { select: { name: true, quietFrom: true, quietTo: true, marketingGapHours: true, marketingGapScope: true } },
+        client: { select: { name: true, billingMode: true, quietFrom: true, quietTo: true, marketingGapHours: true, marketingGapScope: true } },
         template: { select: { id: true, name: true, status: true, category: true, body: true, buttons: true } },
         runs: { orderBy: { startedAt: "desc" }, take: 1 },
         _count: { select: { runs: true } },
       },
       orderBy: [{ active: "desc" }, { nextRunAt: "asc" }],
     }),
-    db.customer.groupBy({ by: ["clientId"], where: { ...owned(scope), optedOut: false, unreachable: false }, _count: true }),
+    db.customer.groupBy({ by: ["clientId"], where: withCampaignEligibleCustomer({ ...owned(scope), optedOut: false, unreachable: false, deletedAt: null }), _count: true }),
     scope.clientId && scope.canManage
       ? db.client.findUnique({
           where: { id: scope.clientId },
@@ -70,14 +73,14 @@ export default async function CampaignsPage() {
         })
       : [],
     scope.clientId && scope.canManage
-      ? db.customer.count({ where: { clientId: scope.clientId, tags: { has: "lapsed" }, optedOut: false } })
+      ? db.customer.count({ where: withCampaignEligibleCustomer({ clientId: scope.clientId, tags: { has: "lapsed" }, optedOut: false, deletedAt: null }) })
       : 0,
     scope.clientId ? campaignResults(scope.clientId, 90) : Promise.resolve([] as CampaignResult[]),
     db.message.groupBy({
       by: ["status"],
       where: {
         createdAt: { gte: monthStart },
-        customer: scope.clientId ? { clientId: scope.clientId } : {},
+        customer: withAnalyticsEligibleCustomer(scope.clientId ? { clientId: scope.clientId } : {}),
       },
       _count: true,
     }),
@@ -93,6 +96,7 @@ export default async function CampaignsPage() {
 
   const stateOf = (c: (typeof campaigns)[number]): State => {
     const last = c.runs[0];
+    if (last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON) return "paused";
     if (last && LIVE_RUN.includes(last.status)) return "running";
     if (c.active && (c.nextRunAt || c.scheduleType === "WEEKLY")) return "scheduled";
     if (!c.active && c._count.runs === 0) return "drafts";
@@ -101,6 +105,10 @@ export default async function CampaignsPage() {
   };
 
   const when = (c: (typeof campaigns)[number], s: State) => {
+    const last = c.runs[0];
+    if (last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON) {
+      return "Paused · Meta WhatsApp billing or eligibility issue";
+    }
     if (s === "running") return `Sending now${WAITING[c.runs[0]?.status] ? ` · ${WAITING[c.runs[0].status]}` : ""}`;
     const next = c.active ? (c.nextRunAt && c.nextRunAt > now ? c.nextRunAt : computeNextRun(c, now)) : null;
     if (next) {
@@ -115,6 +123,12 @@ export default async function CampaignsPage() {
   };
 
   const rows = campaigns.map((c) => ({ c, s: stateOf(c), r: byId.get(c.id) }));
+  const latestRunIds = campaigns.map((c) => c.runs[0]?.id).filter(Boolean) as string[];
+  const [recoverableMap, metaAcc] = await Promise.all([
+    countPaymentRecoverableMessages(latestRunIds),
+    scope.clientId ? getMetaAccountInfo(null, scope.clientId).catch(() => null) : Promise.resolve(null),
+  ]);
+  const fallbackBillingUrl = metaAcc?.billingUrl || "https://business.facebook.com/latest/billing_hub/accounts/";
 
   const liveItems: CampaignItem[] = await Promise.all(
     rows.map(async ({ c, s, r }) => {
@@ -176,6 +190,9 @@ export default async function CampaignsPage() {
       }
 
       const activeRun = s === "running" ? last : null;
+      const isMetaPayPaused = Boolean(last && last.status === "WAITING_FUNDS" && last.pauseReason === META_PAYMENT_PAUSE_REASON);
+      const recoverablePayCount = last ? (recoverableMap.get(last.id) ?? 0) : 0;
+      const upcomingReach = Math.max(0, (targetCount || (last?.total ?? 0)) - skipped);
 
       return {
         id: c.id,
@@ -184,7 +201,7 @@ export default async function CampaignsPage() {
         tpl: templateLabel(c.template.name),
         s,
         aud: audienceLabel,
-        cnt: (targetCount || (last?.total ?? 0)) - skipped,
+        cnt: upcomingReach,
         skip: skipped,
         // Accepted by Meta; failures are counted apart.
         sent: r ? r.sent - r.failed : (last?.total ?? 0),
@@ -195,11 +212,20 @@ export default async function CampaignsPage() {
         sp: Math.round(spent),
         sale: Math.round(r?.revenue ?? 0),
         fail: r?.failed ?? 0,
-        est: Math.round((targetCount - skipped) * PER_MSG) || 1,
+        est: upcomingReach > 0 ? Math.max(1, Math.round(upcomingReach * PER_MSG)) : 0,
         body: c.template.body ?? "",
         buttons: templateButtons.length > 0 ? templateButtons : ["Order now"],
         isLive: true,
         targetAtStart: activeRun?.total ?? undefined,
+        pauseReason: isMetaPayPaused ? last?.pauseReason : null,
+        pausedError: isMetaPayPaused ? last?.pausedError : null,
+        paymentFailedCount: recoverablePayCount,
+        billingUrl: isMetaPayPaused || recoverablePayCount > 0 ? fallbackBillingUrl : null,
+        billingMode: c.client.billingMode,
+        scheduleType: c.scheduleType,
+        runsCount: c._count.runs,
+        lastRunStatus: last?.status ?? null,
+        lastRunAt: last ? fmtDate(last.completedAt ?? last.startedAt, "d MMM") : null,
       };
     })
   );

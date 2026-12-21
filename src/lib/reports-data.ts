@@ -9,6 +9,7 @@ import { numberHealth } from "./limits";
 import { spendSummary, RATES } from "./spend";
 import type { OrderItem } from "./orders";
 import { isSale } from "@/lib/sale";
+import { withAnalyticsEligibleCustomer, withAnalyticsEligibleRelation } from "./chat-archive";
 
 export type PeriodKey = "m" | "w";
 
@@ -209,12 +210,13 @@ function readPeriod(clientId: string, from: Date, to: Date) {
   const range = { gte: from, lt: to };
   return Promise.all([
     db.message.findMany({
-      where: { customer: { clientId }, createdAt: range, status: { notIn: ["QUEUED", "SKIPPED"] } },
+      where: { customer: withAnalyticsEligibleCustomer({ clientId }), createdAt: range, status: { notIn: ["QUEUED", "SKIPPED"] } },
       select: { status: true, pricingCategory: true, billable: true },
     }),
     db.order.findMany({
       where: {
         clientId,
+        ...withAnalyticsEligibleRelation(),
         status: { not: "CANCELLED" },
         OR: [
           { createdAt: range },
@@ -224,7 +226,7 @@ function readPeriod(clientId: string, from: Date, to: Date) {
       select: { id: true, total: true, status: true, createdAt: true, paidAt: true, paymentMethod: true, internalNote: true, refundAmount: true, refundedAt: true },
     }),
     db.reply.count({
-      where: { customer: { clientId }, receivedAt: range },
+      where: { customer: withAnalyticsEligibleCustomer({ clientId }), receivedAt: range },
     }),
   ]);
 }
@@ -404,15 +406,15 @@ export async function getComprehensiveReportData(clientId: string): Promise<Comp
     numberHealth(clientId).catch(() => []),
     campaignResults(clientId, 90).catch(() => []),
     db.reply.findMany({
-      where: { customer: { clientId } },
+      where: { customer: withAnalyticsEligibleCustomer({ clientId }) },
       select: { receivedAt: true },
     }),
     db.customer.findMany({
-      where: { clientId },
+      where: withAnalyticsEligibleCustomer({ clientId }),
       select: { id: true, createdAt: true, location: true, tags: true },
     }),
     db.order.findMany({
-      where: { clientId, status: { not: "CANCELLED" } },
+      where: { clientId, ...withAnalyticsEligibleRelation(), status: { not: "CANCELLED" } },
       select: {
         id: true,
         customerId: true,
@@ -427,7 +429,7 @@ export async function getComprehensiveReportData(clientId: string): Promise<Comp
     readPeriod(clientId, weekStart, tomorrow),
     db.message.findMany({
       where: {
-        customer: { clientId },
+        customer: withAnalyticsEligibleCustomer({ clientId }),
         createdAt: { gte: fourteenDaysAgo },
         status: { notIn: ["QUEUED", "SKIPPED"] },
       },

@@ -37,6 +37,12 @@ import { handleButtonTap } from "@/lib/engine/buttons";
 import { parseFlowPayload } from "@/lib/engine/flow-engine-core";
 import { runBotEngine } from "@/lib/engine/flow-runner";
 import { normalizePhone } from "@/lib/phone";
+import {
+  decodeAttemptCallbackData,
+  isMetaPaymentDeliveryError,
+  pauseWabaRunsForMetaPayment,
+  resolveCampaignWabaScope,
+} from "@/lib/meta-payment";
 
 export const dynamic = "force-dynamic";
 
@@ -92,45 +98,91 @@ const UNVERIFIED_NOTE = "WhatsApp reported a payment, but the webhook couldn't b
 const notSucceeded = (status: unknown) => typeof status === "string" && !["success", "completed", "captured", "paid"].includes(status.toLowerCase());
 
 async function applyStatus(s: StatusUpdate) {
-  let msg = await db.message.findUnique({
-    where: { waMessageId: s.id },
-    select: {
-      id: true,
-      status: true,
-      error: true,
-      errorCode: true,
-      customerId: true,
-      templateName: true,
-      pricingCategory: true,
-      template: { select: { category: true } },
-      customer: { select: { phone: true, name: true, clientId: true, client: { select: { name: true } } } },
-    },
+  const messageSelect = {
+    id: true,
+    status: true,
+    error: true,
+    errorCode: true,
+    waMessageId: true,
+    runId: true,
+    senderId: true,
+    customerId: true,
+    templateName: true,
+    pricingCategory: true,
+    template: { select: { category: true } },
+    run: { select: { campaign: { select: { clientId: true, senderId: true } } } },
+    sender: { select: { businessAccountId: true } },
+    customer: { select: { phone: true, name: true, clientId: true, client: { select: { name: true } } } },
+  } as const;
+
+  const decodedCb = decodeAttemptCallbackData(s.biz_opaque_callback_data);
+
+  // 1. Correlate to exact MessageDeliveryAttempt by WAMID or deterministic att:<attemptId> callback payload
+  let matchedAttempt = await db.messageDeliveryAttempt.findUnique({
+    where: { providerMessageId: s.id },
+    include: { message: { select: messageSelect } },
   });
 
-  // Crash window reconciliation: if not found by waMessageId, resolve via deterministic biz_opaque_callback_data (internal message.id)
-  if (!msg && s.biz_opaque_callback_data) {
+  if (!matchedAttempt && decodedCb?.kind === "attempt") {
+    const byId = await db.messageDeliveryAttempt.findUnique({
+      where: { id: decodedCb.attemptId },
+      include: { message: { select: messageSelect } },
+    });
+    if (byId) {
+      const candidateNorm = normalizePhone(byId.message.customer?.phone ?? "");
+      const recipientNorm = normalizePhone(s.recipient_id ?? "");
+      const phoneOk = !candidateNorm || !recipientNorm || candidateNorm === recipientNorm;
+      if (phoneOk && (!byId.providerMessageId || byId.providerMessageId === s.id)) {
+        if (!byId.providerMessageId) {
+          await db.messageDeliveryAttempt
+            .update({ where: { id: byId.id }, data: { providerMessageId: s.id } })
+            .catch(() => {});
+        }
+        matchedAttempt = byId;
+      }
+    }
+  }
+
+  let msg = matchedAttempt?.message ?? null;
+  let isLatestAttempt = true;
+
+  if (matchedAttempt) {
+    const latest = await db.messageDeliveryAttempt.findFirst({
+      where: { messageId: matchedAttempt.messageId },
+      orderBy: { attemptNumber: "desc" },
+      select: { attemptNumber: true },
+    });
+    isLatestAttempt = !latest || latest.attemptNumber === matchedAttempt.attemptNumber;
+  }
+
+  // 2. Fallback for direct/legacy sends without MessageDeliveryAttempt rows
+  if (!msg && !matchedAttempt) {
+    msg = await db.message.findUnique({
+      where: { waMessageId: s.id },
+      select: messageSelect,
+    });
+  }
+
+  // Crash window reconciliation for legacy raw message.id callback (never if attempt rows exist or waMessageId differs)
+  if (!msg && !matchedAttempt && decodedCb?.kind === "message") {
     const candidate = await db.message.findUnique({
-      where: { id: s.biz_opaque_callback_data },
+      where: { id: decodedCb.messageId },
       select: {
-        id: true,
-        status: true,
-        error: true,
-        errorCode: true,
-        customerId: true,
-        templateName: true,
-        pricingCategory: true,
-        template: { select: { category: true } },
-        customer: { select: { phone: true, name: true, clientId: true, client: { select: { name: true } } } },
+        ...messageSelect,
+        _count: { select: { deliveryAttempts: true } },
       },
     });
-    if (candidate) {
+    if (
+      candidate &&
+      candidate._count.deliveryAttempts === 0 &&
+      (!candidate.waMessageId || candidate.waMessageId === s.id)
+    ) {
       const candidateNorm = normalizePhone(candidate.customer?.phone ?? "");
       const recipientNorm = normalizePhone(s.recipient_id ?? "");
       if (candidateNorm && recipientNorm && candidateNorm === recipientNorm) {
-        await db.message.update({
-          where: { id: candidate.id },
-          data: { waMessageId: s.id },
-        }).catch(() => {});
+        await db.message
+          .updateMany({ where: { id: candidate.id, waMessageId: null }, data: { waMessageId: s.id } })
+          .catch(() => {});
         msg = candidate;
       }
     }
@@ -141,6 +193,55 @@ async function applyStatus(s: StatusUpdate) {
     await applyOwnerStatus(s).catch((e) => console.error("[owner message status]", e));
     return;
   }
+
+  const at = new Date(Number(s.timestamp) * 1000);
+  const next = s.status.toUpperCase();
+
+  // Keep attempt-level ledger updated monotonically; ignore stale superseded attempts on logical Message & run state
+  if (matchedAttempt) {
+    const attemptCurrentAsMsg =
+      matchedAttempt.status === "SUBMITTING"
+        ? "QUEUED"
+        : matchedAttempt.status === "ACCEPTED"
+          ? "SENT"
+          : matchedAttempt.status;
+    if (canTransitionStatus(attemptCurrentAsMsg, next)) {
+      if (next === "FAILED") {
+        const err = s.errors?.[0];
+        const code = err?.code ?? null;
+        const errorDetail = err?.error_data?.details || err?.message || err?.title || "Delivery failed";
+        await db.messageDeliveryAttempt.update({
+          where: { id: matchedAttempt.id },
+          data: {
+            status: "FAILED",
+            errorCode: code,
+            error: explainError(code, errorDetail),
+            completedAt: at,
+          },
+        }).catch(() => {});
+      } else {
+        const mappedAttempt =
+          next === "SENT" ? "ACCEPTED" : next === "DELIVERED" ? "DELIVERED" : next === "READ" ? "READ" : null;
+        if (mappedAttempt) {
+          await db.messageDeliveryAttempt.update({
+            where: { id: matchedAttempt.id },
+            data: {
+              status: mappedAttempt,
+              ...((next === "DELIVERED" || next === "READ") && { completedAt: at }),
+            },
+          }).catch(() => {});
+        }
+      }
+    }
+    if (!isLatestAttempt) {
+      // Stale callback from an older superseded WAMID: recorded on that attempt row only, never corrupting retry state.
+      return;
+    }
+    if (!msg.waMessageId && s.id) {
+      await db.message.updateMany({ where: { id: msg.id, waMessageId: null }, data: { waMessageId: s.id } }).catch(() => {});
+    }
+  }
+
   const clientName = msg.customer?.client?.name || "Thabaal";
   // Every status carries Meta's pricing; keep it for cost reporting even when the status itself is stale.
   if (s.pricing?.category) {
@@ -155,8 +256,6 @@ async function applyStatus(s: StatusUpdate) {
       await db.message.update({ where: { id: msg.id }, data: { pricingCategory: inferred, billable: inferred !== "service" } });
     }
   }
-  const at = new Date(Number(s.timestamp) * 1000);
-  const next = s.status.toUpperCase();
 
   // Enforce strict state-transition matrix:
   // Discard out-of-order, delayed, or duplicate webhooks that attempt to downgrade or overwrite terminal statuses.
@@ -172,6 +271,22 @@ async function applyStatus(s: StatusUpdate) {
       where: { id: msg.id },
       data: { status: "FAILED", failedAt: at, billable: false, errorCode: code, error: explainError(code, errorDetail) },
     });
+    if (isMetaPaymentDeliveryError(code)) {
+      const clientId = msg.run?.campaign?.clientId ?? msg.customer?.clientId ?? null;
+      if (clientId) {
+        const wabaId =
+          msg.sender?.businessAccountId ??
+          (await resolveCampaignWabaScope(clientId, msg.run?.campaign?.senderId ?? msg.senderId ?? null)).wabaId;
+        await pauseWabaRunsForMetaPayment({
+          clientId,
+          wabaId,
+          triggerRunId: msg.runId,
+          errorCode: code,
+          error: errorDetail,
+          at,
+        });
+      }
+    }
     await applyFailure(msg.customerId, code, errorDetail);
     // The address form can't show on this customer's WhatsApp (old app): ask them to type it or share a location.
     if (code === 1026 && msg.templateName === ADDRESS_FORM) await sendAddressFallback(msg.customerId).catch((e) => console.error("Address fallback failed", e));

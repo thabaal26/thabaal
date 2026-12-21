@@ -74,16 +74,39 @@ export async function paymentTemplateFor(clientId: string) {
 }
 
 /** The customer's last message (whose 24-hour window allows free-form messages) and the number to reply from. */
-export function replyContext(customer: { id: string; clientId: string }, now?: Date) {
+export function replyContext(customer: { id: string; clientId: string }, senderIdOrNow?: string | null | Date, nowArg?: Date) {
+  const senderId = typeof senderIdOrNow === "string" ? senderIdOrNow : null;
+  const now = senderIdOrNow instanceof Date ? senderIdOrNow : nowArg;
   const compute = async () => {
-    const last = await db.reply.findFirst({ where: { customerId: customer.id }, orderBy: { receivedAt: "desc" }, select: { receivedAt: true, senderId: true } });
-    const { number, cfg } = await senderFor(customer.clientId, last?.senderId);
+    let allowUnattributedLegacy = false;
+    if (senderId) {
+      const ownedNums = await db.whatsAppNumber.findMany({
+        where: { clientId: customer.clientId },
+        select: { id: true, isDefault: true },
+      });
+      const chosen = ownedNums.find((n) => n.id === senderId);
+      allowUnattributedLegacy = Boolean(chosen && (ownedNums.length <= 1 || chosen.isDefault));
+    }
+    const last = await db.reply.findFirst({
+      where: {
+        customerId: customer.id,
+        ...(senderId
+          ? allowUnattributedLegacy
+            ? { OR: [{ senderId }, { senderId: null }] }
+            : { senderId }
+          : {}),
+      },
+      orderBy: { receivedAt: "desc" },
+      select: { receivedAt: true, senderId: true },
+    });
+    const { number, cfg } = await senderFor(customer.clientId, senderId ?? last?.senderId);
     return { open: replyWindowEnd(last?.receivedAt, now ?? new Date()) !== null, number, cfg };
   };
   // Bypass request-level memo cache when evaluating against an injected simulated/scheduled clock.
   if (now) return compute();
   // Kept for the message being answered; recordReply forgets it when a new reply is saved.
-  return memo(replyContextKey(customer.id), compute);
+  const key = senderId ? `${replyContextKey(customer.id)}:${senderId}` : replyContextKey(customer.id);
+  return memo(key, compute);
 }
 
 export async function logMessage(
