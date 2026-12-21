@@ -623,6 +623,18 @@ export type ImportReconciliation = {
   archivedSamples: ArchivedSampleRow[];
 };
 
+export type RestoredRecordAudit = {
+  customerId: string;
+  previousDeletedAt: string | null;
+  previousDeletedBy: string | null;
+  previousDeleteReason: string | null;
+  preservedOptedOut: boolean;
+  preservedUnreachable: boolean;
+  preservedChatArchived: boolean;
+};
+
+const MAX_INLINE_RESTORED_AUDIT = 2000;
+
 export type ImportCommitSummary = {
   committedNew: number;
   committedUpdated: number;
@@ -632,9 +644,12 @@ export type ImportCommitSummary = {
   keptArchivedCount: number;
   skippedArchivedCount: number;
   optedOutPreservedCount: number;
+  unreachablePreservedCount: number;
   duplicatePhoneRows: number;
   actorUserId: string | null;
   completedAt: string;
+  restoredRecords?: RestoredRecordAudit[];
+  restoredRecordsTruncated?: boolean;
   idempotentReplay?: boolean;
 };
 
@@ -804,9 +819,12 @@ function readStoredCommitSummary(
       keptArchivedCount: Number(raw.keptArchivedCount ?? 0),
       skippedArchivedCount: Number(raw.skippedArchivedCount ?? 0),
       optedOutPreservedCount: Number(raw.optedOutPreservedCount ?? 0),
+      unreachablePreservedCount: Number(raw.unreachablePreservedCount ?? 0),
       duplicatePhoneRows: Number(raw.duplicatePhoneRows ?? batch.intraFileDups ?? 0),
       actorUserId: typeof raw.actorUserId === "string" ? raw.actorUserId : null,
       completedAt: typeof raw.completedAt === "string" ? raw.completedAt : (batch.completedAt ?? new Date()).toISOString(),
+      ...(Array.isArray(raw.restoredRecords) ? { restoredRecords: raw.restoredRecords as RestoredRecordAudit[] } : {}),
+      ...(raw.restoredRecordsTruncated ? { restoredRecordsTruncated: true } : {}),
       idempotentReplay: true,
     };
   }
@@ -819,6 +837,7 @@ function readStoredCommitSummary(
     keptArchivedCount: 0,
     skippedArchivedCount: 0,
     optedOutPreservedCount: 0,
+    unreachablePreservedCount: 0,
     duplicatePhoneRows: batch.intraFileDups ?? 0,
     actorUserId: null,
     completedAt: (batch.completedAt ?? new Date()).toISOString(),
@@ -863,6 +882,11 @@ export async function commitImportBatch(
         throw new Error(`Import batch is not ready to commit (status: ${latest.status}).`);
       }
 
+      // Per-tenant transaction advisory lock (zero DDL) serializes concurrent commits
+      // for the same tenant so two batches introducing the same brand-new phone never race
+      // past INSERT and drop the second batch's tags/fields. Different tenants run in parallel.
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`import_commit:${clientId}`}, 0))`;
+
       // Lock all matching tenant Customer rows in deterministic order to avoid deadlocks
       // and ensure commit-time archive/consent checks use live DB truth.
       await tx.$queryRaw`
@@ -889,6 +913,7 @@ export async function commitImportBatch(
           activeExistingCount: number;
           archivedExistingCount: number;
           existingOptedOutTotal: number;
+          existingUnreachableTotal: number;
         }>
       >`
         WITH valid_rows AS (
@@ -907,7 +932,8 @@ export async function commitImportBatch(
           COUNT(*)::int AS "uniqueValidPhones",
           COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NULL)::int AS "activeExistingCount",
           COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NOT NULL)::int AS "archivedExistingCount",
-          COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."optedOut" = true)::int AS "existingOptedOutTotal"
+          COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."optedOut" = true)::int AS "existingOptedOutTotal",
+          COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."unreachable" = true)::int AS "existingUnreachableTotal"
         FROM unique_phones up
         LEFT JOIN "Customer" c ON c."clientId" = ${clientId} AND c."phone" = up."phone"
       `;
@@ -919,6 +945,52 @@ export async function commitImportBatch(
       const activeExistingCount = Number(liveStats?.activeExistingCount ?? 0);
       const archivedExistingCount = Number(liveStats?.archivedExistingCount ?? 0);
       const optedOutPreservedCount = Number(liveStats?.existingOptedOutTotal ?? 0);
+      const unreachablePreservedCount = Number(liveStats?.existingUnreachableTotal ?? 0);
+
+      // Capture pre-restore archive metadata (opaque customerId only — no phone/name PII)
+      // BEFORE clearing deletedAt/deletedBy/deleteReason so restoration provenance survives permanently.
+      let restoredRecords: RestoredRecordAudit[] = [];
+      let restoredRecordsTruncated = false;
+      if (archivedPolicy === "RESTORE_AND_UPDATE" && archivedExistingCount > 0) {
+        const preRestoreRows = await tx.$queryRaw<
+          Array<{
+            id: string;
+            deletedAt: Date | null;
+            deletedBy: string | null;
+            deleteReason: string | null;
+            optedOut: boolean;
+            unreachable: boolean;
+            chatArchivedAt: Date | null;
+          }>
+        >`
+          SELECT c."id", c."deletedAt", c."deletedBy", c."deleteReason", c."optedOut", c."unreachable", c."chatArchivedAt"
+          FROM "Customer" c
+          WHERE c."clientId" = ${clientId}
+            AND c."deletedAt" IS NOT NULL
+            AND c."phone" IN (
+              SELECT DISTINCT s."normalizedPhone"
+              FROM "ImportStagingRecord" s
+              WHERE s."batchId" = ${batchId}
+                AND s."clientId" = ${clientId}
+                AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+                AND s."normalizedPhone" IS NOT NULL
+            )
+          ORDER BY c."id" ASC
+          LIMIT ${MAX_INLINE_RESTORED_AUDIT + 1}
+        `;
+        if (preRestoreRows.length > MAX_INLINE_RESTORED_AUDIT) {
+          restoredRecordsTruncated = true;
+        }
+        restoredRecords = preRestoreRows.slice(0, MAX_INLINE_RESTORED_AUDIT).map((r) => ({
+          customerId: r.id,
+          previousDeletedAt: r.deletedAt ? new Date(r.deletedAt).toISOString() : null,
+          previousDeletedBy: r.deletedBy ?? null,
+          previousDeleteReason: r.deleteReason ?? null,
+          preservedOptedOut: Boolean(r.optedOut),
+          preservedUnreachable: Boolean(r.unreachable),
+          preservedChatArchived: Boolean(r.chatArchivedAt),
+        }));
+      }
 
       // Step 1: Deterministic set-based update of PRE-EXISTING customers BEFORE inserting new rows,
       // so newly inserted rows are never immediately re-updated or double-counted in committedUpdated.
@@ -1249,34 +1321,38 @@ export async function commitImportBatch(
         ON CONFLICT ("clientId", "phone") DO NOTHING
       `;
 
-      // Register any newly imported extra Excel columns on Client.customFields atomically.
-      const customColsToRegister: CustomColumnMapping[] = [];
-      for (const f of batch.files) {
-        const cm = f.columnMapping as { customColumns?: CustomColumnMapping[] } | null;
-        if (Array.isArray(cm?.customColumns)) customColsToRegister.push(...cm.customColumns);
-      }
-      if (customColsToRegister.length > 0) {
-        const clientRow = await tx.client.findUnique({ where: { id: clientId }, select: { customFields: true } });
-        const existingFields = readFields(clientRow?.customFields);
-        const merged: CustomField[] = [...existingFields];
-        const haveCustomerKeys = new Set(existingFields.filter((f) => f.on === "customer").map((f) => f.key));
-        let added = false;
-        for (const col of customColsToRegister) {
-          const k = fieldKey(col.key || col.label);
-          const lbl = (col.label || "").trim().slice(0, 40);
-          if (!k || !lbl || RESERVED_FIELD_KEYS.has(k.toLowerCase()) || haveCustomerKeys.has(k)) continue;
-          if (merged.filter((f) => f.on === "customer").length >= MAX_FIELDS) break;
-          haveCustomerKeys.add(k);
-          merged.push({ key: k, label: lbl, type: "text", on: "customer" });
-          added = true;
+      const committedNew = Number(insertResult);
+      const committedUpdated = Number(updateResult);
+
+      // Register newly imported extra Excel columns atomically ONLY if at least one row was actually inserted/updated
+      // (avoids mutating tenant CRM config on an all-skipped SKIP_ARCHIVED batch).
+      if (committedNew > 0 || committedUpdated > 0) {
+        const customColsToRegister: CustomColumnMapping[] = [];
+        for (const f of batch.files) {
+          const cm = f.columnMapping as { customColumns?: CustomColumnMapping[] } | null;
+          if (Array.isArray(cm?.customColumns)) customColsToRegister.push(...cm.customColumns);
         }
-        if (added) {
-          await tx.client.update({ where: { id: clientId }, data: { customFields: merged } });
+        if (customColsToRegister.length > 0) {
+          const clientRow = await tx.client.findUnique({ where: { id: clientId }, select: { customFields: true } });
+          const existingFields = readFields(clientRow?.customFields);
+          const merged: CustomField[] = [...existingFields];
+          const haveCustomerKeys = new Set(existingFields.filter((f) => f.on === "customer").map((f) => f.key));
+          let added = false;
+          for (const col of customColsToRegister) {
+            const k = fieldKey(col.key || col.label);
+            const lbl = (col.label || "").trim().slice(0, 40);
+            if (!k || !lbl || RESERVED_FIELD_KEYS.has(k.toLowerCase()) || haveCustomerKeys.has(k)) continue;
+            if (merged.filter((f) => f.on === "customer").length >= MAX_FIELDS) break;
+            haveCustomerKeys.add(k);
+            merged.push({ key: k, label: lbl, type: "text", on: "customer" });
+            added = true;
+          }
+          if (added) {
+            await tx.client.update({ where: { id: clientId }, data: { customFields: merged } });
+          }
         }
       }
 
-      const committedNew = Number(insertResult);
-      const committedUpdated = Number(updateResult);
       const completedAtDate = new Date();
       const restoredCount = archivedPolicy === "RESTORE_AND_UPDATE" ? archivedExistingCount : 0;
       const keptArchivedCount = archivedPolicy === "KEEP_ARCHIVED" ? archivedExistingCount : 0;
@@ -1291,9 +1367,12 @@ export async function commitImportBatch(
         keptArchivedCount,
         skippedArchivedCount,
         optedOutPreservedCount,
+        unreachablePreservedCount,
         duplicatePhoneRows,
         actorUserId,
         completedAt: completedAtDate.toISOString(),
+        ...(restoredRecords.length > 0 ? { restoredRecords } : {}),
+        ...(restoredRecordsTruncated ? { restoredRecordsTruncated: true } : {}),
       };
 
       await tx.importBatch.update({
@@ -1329,6 +1408,9 @@ export async function commitImportBatch(
         keptArchivedCount: summary.keptArchivedCount,
         skippedArchivedCount: summary.skippedArchivedCount,
         optedOutPreservedCount: summary.optedOutPreservedCount,
+        unreachablePreservedCount: summary.unreachablePreservedCount,
+        restoredCustomerIdsSample: (summary.restoredRecords ?? []).slice(0, 50).map((r) => r.customerId),
+        restoredRecordsTruncated: Boolean(summary.restoredRecordsTruncated),
         duplicatePhoneRows: summary.duplicatePhoneRows,
         completedAt: summary.completedAt,
       })

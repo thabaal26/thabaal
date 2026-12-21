@@ -279,6 +279,21 @@ describe("Archived customer import policy & reconciliation", () => {
     assert.equal(res.archivedPolicy, "RESTORE_AND_UPDATE");
     assert.equal(res.restoredCount, 1);
     assert.equal(res.optedOutPreservedCount, 1);
+    assert.equal(res.unreachablePreservedCount, 1);
+    assert.ok(Array.isArray(res.restoredRecords) && res.restoredRecords.length === 1);
+    assert.equal(res.restoredRecords![0].customerId, cust.id);
+    assert.equal(res.restoredRecords![0].previousDeletedBy, "owner");
+    assert.equal(res.restoredRecords![0].previousDeleteReason, "bulk_cleanup");
+    assert.equal(res.restoredRecords![0].preservedOptedOut, true);
+    assert.equal(res.restoredRecords![0].preservedUnreachable, true);
+    assert.equal(res.restoredRecords![0].preservedChatArchived, true);
+    assert.ok(res.restoredRecords![0].previousDeletedAt !== null);
+
+    // Durable copy persisted on ImportBatch.commitSummary
+    const storedBatch = await db.importBatch.findUniqueOrThrow({ where: { id: batch.id } });
+    const storedJson = storedBatch.commitSummary as { restoredRecords?: Array<{ customerId: string; previousDeleteReason: string }> };
+    assert.equal(storedJson.restoredRecords?.[0]?.customerId, cust.id);
+    assert.equal(storedJson.restoredRecords?.[0]?.previousDeleteReason, "bulk_cleanup");
 
     const after = await db.customer.findUniqueOrThrow({ where: { id: cust.id } });
     assert.equal(after.deletedAt, null);
@@ -448,5 +463,150 @@ describe("Archived customer import policy & reconciliation", () => {
       () => commitImportBatch(batch.id, tenantB.id, { archivedPolicy: "RESTORE_AND_UPDATE" }),
       /Batch not found or unauthorized/
     );
+  });
+
+  test("concurrent two-batch commit for the same brand-new phone serializes via advisory lock and merges both tags", async () => {
+    const sharedNewPhone = "919333300099";
+    const batch1 = await makeBatch(tenantA.id);
+    const batch2 = await makeBatch(tenantA.id);
+    await db.importStagingRecord.create({
+      data: {
+        batchId: batch1.id,
+        fileId: batch1.files[0].id,
+        clientId: tenantA.id,
+        sourceRowNumber: 2,
+        sourceIdentity: `${batch1.files[0].id}:S:2`,
+        normalizedPhone: sharedNewPhone,
+        name: "Race Person",
+        tags: ["BATCH-ONE"],
+        classification: "VALID_SINGLE_NEW",
+      },
+    });
+    await db.importStagingRecord.create({
+      data: {
+        batchId: batch2.id,
+        fileId: batch2.files[0].id,
+        clientId: tenantA.id,
+        sourceRowNumber: 2,
+        sourceIdentity: `${batch2.files[0].id}:S:2`,
+        normalizedPhone: sharedNewPhone,
+        name: "Race Person",
+        tags: ["BATCH-TWO"],
+        classification: "VALID_SINGLE_NEW",
+      },
+    });
+
+    const [r1, r2] = await Promise.all([
+      commitImportBatch(batch1.id, tenantA.id),
+      commitImportBatch(batch2.id, tenantA.id),
+    ]);
+    assert.equal(r1.committedNew + r2.committedNew, 1, "Exactly one batch must insert the new phone");
+    assert.equal(r1.committedUpdated + r2.committedUpdated, 1, "Second serialized batch must update the inserted row");
+
+    const matches = await db.customer.findMany({ where: { clientId: tenantA.id, phone: sharedNewPhone } });
+    assert.equal(matches.length, 1);
+    assert.deepEqual(matches[0].tags.sort(), ["BATCH-ONE", "BATCH-TWO"]);
+  });
+
+  test("legacy batch compatibility: NULL policy STAGED defaults to KEEP_ARCHIVED, COMMITTING locked, legacy COMPLETED never re-runs", async () => {
+    // 1. Old STAGED batch with archivedPolicy = null
+    const arch = await db.customer.create({
+      data: {
+        clientId: tenantA.id,
+        phone: "919333300100",
+        name: "Legacy Batch Customer",
+        tags: ["old"],
+        deletedAt: new Date("2026-12-18T00:00:00Z"),
+      },
+    });
+    const oldStaged = await makeBatch(tenantA.id);
+    await db.importBatch.update({ where: { id: oldStaged.id }, data: { archivedPolicy: null, commitSummary: undefined } });
+    await db.importStagingRecord.create({
+      data: {
+        batchId: oldStaged.id,
+        fileId: oldStaged.files[0].id,
+        clientId: tenantA.id,
+        sourceRowNumber: 2,
+        sourceIdentity: `${oldStaged.files[0].id}:S:2`,
+        normalizedPhone: arch.phone,
+        name: "Legacy Batch Customer",
+        tags: ["legacy-tag"],
+        classification: "VALID_SINGLE_EXISTING",
+      },
+    });
+    const oldStagedRes = await commitImportBatch(oldStaged.id, tenantA.id);
+    assert.equal(oldStagedRes.archivedPolicy, "KEEP_ARCHIVED");
+    assert.ok((await db.customer.findUniqueOrThrow({ where: { id: arch.id } })).deletedAt !== null);
+
+    // 2. COMMITTING batch refuses concurrent policy change
+    const committing = await makeBatch(tenantA.id);
+    await db.importBatch.update({ where: { id: committing.id }, data: { status: "COMMITTING", archivedPolicy: "KEEP_ARCHIVED" } });
+    await assert.rejects(
+      () => commitImportBatch(committing.id, tenantA.id, { archivedPolicy: "RESTORE_AND_UPDATE" }),
+      /not ready to commit/
+    );
+
+    // 3. Legacy COMPLETED batch with commitSummary = NULL returns stored stats and never re-executes
+    const oldCompleted = await makeBatch(tenantA.id);
+    await db.importBatch.update({
+      where: { id: oldCompleted.id },
+      data: { status: "COMPLETED", committedNew: 5, committedUpdated: 2, archivedPolicy: null },
+    });
+    await db.importStagingRecord.create({
+      data: {
+        batchId: oldCompleted.id,
+        fileId: oldCompleted.files[0].id,
+        clientId: tenantA.id,
+        sourceRowNumber: 2,
+        sourceIdentity: `${oldCompleted.files[0].id}:S:2`,
+        normalizedPhone: arch.phone,
+        name: "Must Not Restore",
+        tags: ["should-never-apply"],
+        classification: "VALID_SINGLE_EXISTING",
+      },
+    });
+    const legacyReplay = await commitImportBatch(oldCompleted.id, tenantA.id, { archivedPolicy: "RESTORE_AND_UPDATE" });
+    assert.equal(legacyReplay.idempotentReplay, true);
+    assert.equal(legacyReplay.committedNew, 5);
+    assert.equal(legacyReplay.committedUpdated, 2);
+    const stillArch = await db.customer.findUniqueOrThrow({ where: { id: arch.id } });
+    assert.ok(stillArch.deletedAt !== null);
+    assert.ok(!stillArch.tags.includes("should-never-apply"));
+  });
+
+  test("SKIP_ARCHIVED-only batch does not register unused Client.customFields", async () => {
+    const archOnly = await db.customer.create({
+      data: {
+        clientId: tenantA.id,
+        phone: "919333300101",
+        name: "Only Skipped",
+        deletedAt: new Date("2026-12-18T00:00:00Z"),
+      },
+    });
+    const batch = await makeBatch(tenantA.id);
+    await db.importFile.update({
+      where: { id: batch.files[0].id },
+      data: { columnMapping: { phone: 0, customColumns: [{ colIndex: 1, key: "unused_skip_col", label: "Unused Skip Col" }] } },
+    });
+    await db.importStagingRecord.create({
+      data: {
+        batchId: batch.id,
+        fileId: batch.files[0].id,
+        clientId: tenantA.id,
+        sourceRowNumber: 2,
+        sourceIdentity: `${batch.files[0].id}:S:2`,
+        normalizedPhone: archOnly.phone,
+        name: "Only Skipped",
+        extra: { unused_skip_col: "val" },
+        classification: "VALID_SINGLE_EXISTING",
+      },
+    });
+    const beforeClient = await db.client.findUniqueOrThrow({ where: { id: tenantA.id }, select: { customFields: true } });
+    const res = await commitImportBatch(batch.id, tenantA.id, { archivedPolicy: "SKIP_ARCHIVED" });
+    assert.equal(res.committedNew, 0);
+    assert.equal(res.committedUpdated, 0);
+    assert.equal(res.skippedArchivedCount, 1);
+    const afterClient = await db.client.findUniqueOrThrow({ where: { id: tenantA.id }, select: { customFields: true } });
+    assert.deepEqual(afterClient.customFields, beforeClient.customFields, "SKIP_ARCHIVED-only batch must not mutate Client.customFields");
   });
 });

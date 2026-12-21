@@ -1155,10 +1155,27 @@ export function UniversalImportModal({
                       <p className="mt-1 text-sm font-bold text-amber-700 dark:text-amber-300">{sum.skippedArchivedCount.toLocaleString()}</p>
                     </div>
                   )}
-                  {sum.optedOutPreservedCount > 0 && (
-                    <div className="flex flex-col justify-between rounded-card border border-line bg-panel p-2.5">
-                      <p className="text-[11px] text-muted leading-tight">{ta ? "பாதுகாக்கப்பட்ட விலகியோர்" : "Opted-Out Protected"}</p>
-                      <p className="mt-1 text-sm font-bold text-ink">{sum.optedOutPreservedCount.toLocaleString()}</p>
+                  {(sum.optedOutPreservedCount > 0 || sum.unreachablePreservedCount > 0) && (
+                    <div className="col-span-2 sm:col-span-3 rounded-card border border-line bg-panel p-2.5">
+                      <p className="text-[11px] font-medium text-muted">
+                        {ta ? "பாதுகாக்கப்பட்ட கட்டுப்பாடுகள் (ஒன்றுடன் ஒன்று பொருந்தக்கூடும்):" : "Restrictions Preserved (counts may overlap):"}
+                      </p>
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {sum.optedOutPreservedCount > 0 && (
+                          <Badge tone="red">
+                            {ta
+                              ? `விலகியோர்: ${sum.optedOutPreservedCount.toLocaleString()}`
+                              : `Opted-Out Protected: ${sum.optedOutPreservedCount.toLocaleString()}`}
+                          </Badge>
+                        )}
+                        {sum.unreachablePreservedCount > 0 && (
+                          <Badge tone="amber">
+                            {ta
+                              ? `அடைய முடியாதோர்: ${sum.unreachablePreservedCount.toLocaleString()}`
+                              : `Unreachable Protected: ${sum.unreachablePreservedCount.toLocaleString()}`}
+                          </Badge>
+                        )}
+                      </div>
                     </div>
                   )}
                   {sum.duplicatePhoneRows > 0 && (
