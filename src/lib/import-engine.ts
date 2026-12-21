@@ -302,6 +302,7 @@ export async function stageImportFile(
   let validCount = 0;
   let invalidCount = 0;
   let ambiguousCount = 0;
+  let duplicateCount = 0;
 
   const seenPhonesInFile = new Set<string>();
   const chunk: any[] = [];
@@ -362,6 +363,7 @@ export async function stageImportFile(
       candidatePhones = phones;
       if (seenPhonesInFile.has(normalizedPhone)) {
         classification = "INTRA_FILE_DUPLICATE";
+        duplicateCount++;
       } else {
         seenPhonesInFile.add(normalizedPhone);
         classification = "VALID_SINGLE_NEW";
@@ -371,6 +373,7 @@ export async function stageImportFile(
       normalizedPhone = phones[0];
       if (seenPhonesInFile.has(normalizedPhone)) {
         classification = "INTRA_FILE_DUPLICATE";
+        duplicateCount++;
       } else {
         seenPhonesInFile.add(normalizedPhone);
         validCount++;
@@ -554,6 +557,7 @@ export async function stageImportFile(
       validSingleExist: existCount,
       invalidRows: invalidCount,
       ambiguousRows: ambiguousCount,
+      intraFileDups: duplicateCount,
       status: "STAGED",
     },
   });
@@ -562,122 +566,774 @@ export async function stageImportFile(
 }
 
 // ==========================================
+// ARCHIVED POLICY, RECONCILIATION & COMMIT
+// ==========================================
+
+export type ArchivedPolicy = "KEEP_ARCHIVED" | "RESTORE_AND_UPDATE" | "SKIP_ARCHIVED";
+
+export const DEFAULT_ARCHIVED_POLICY: ArchivedPolicy = "KEEP_ARCHIVED";
+
+export const VALID_ARCHIVED_POLICIES: readonly ArchivedPolicy[] = [
+  "KEEP_ARCHIVED",
+  "RESTORE_AND_UPDATE",
+  "SKIP_ARCHIVED",
+];
+
+/** Validates an archived-customer policy string. Empty/omitted falls back to KEEP_ARCHIVED; invalid values return null. */
+export function normalizeArchivedPolicy(raw: unknown): ArchivedPolicy | null {
+  if (raw === undefined || raw === null || raw === "") return DEFAULT_ARCHIVED_POLICY;
+  if (typeof raw !== "string") return null;
+  return (VALID_ARCHIVED_POLICIES as readonly string[]).includes(raw) ? (raw as ArchivedPolicy) : null;
+}
+
+const RESERVED_EXTRA_KEYS = Array.from(RESERVED_FIELD_KEYS);
+
+function maskPhone(phone: string): string {
+  const digits = phone.replace(/\D/g, "");
+  if (digits.length <= 4) return "••••";
+  const tail = digits.slice(-4);
+  if (digits.startsWith("91") && digits.length === 12) return `+91 ••••••${tail}`;
+  return `+${"•".repeat(Math.max(4, digits.length - 4))}${tail}`;
+}
+
+export type ArchivedSampleRow = {
+  name: string;
+  maskedPhone: string;
+  deletedAt: string | null;
+  optedOut: boolean;
+  unreachable: boolean;
+  chatArchived: boolean;
+};
+
+export type ImportReconciliation = {
+  totalRows: number;
+  uniqueValidPhones: number;
+  newCount: number;
+  activeExistingCount: number;
+  archivedExistingCount: number;
+  invalidRows: number;
+  ambiguousRows: number;
+  duplicatePhoneRows: number;
+  duplicateConflictRows: number;
+  // Overlapping subsets inside archived/active counts (must NOT be summed with archivedExistingCount)
+  archivedOptedOutCount: number;
+  archivedUnreachableCount: number;
+  archivedChatCount: number;
+  activeChatArchivedCount: number;
+  archivedSamples: ArchivedSampleRow[];
+};
+
+export type ImportCommitSummary = {
+  committedNew: number;
+  committedUpdated: number;
+  archivedPolicy: ArchivedPolicy;
+  activeUpdatedCount: number;
+  restoredCount: number;
+  keptArchivedCount: number;
+  skippedArchivedCount: number;
+  optedOutPreservedCount: number;
+  duplicatePhoneRows: number;
+  actorUserId: string | null;
+  completedAt: string;
+  idempotentReplay?: boolean;
+};
+
+/** Computes unique-phone reconciliation metrics directly against live Customer records for the tenant. */
+export async function getImportBatchReconciliation(batchId: string, clientId: string): Promise<ImportReconciliation> {
+  const [countsRow] = await db.$queryRaw<
+    Array<{
+      totalRows: number;
+      totalValidRows: number;
+      invalidRows: number;
+      ambiguousRows: number;
+      uniqueValidPhones: number;
+      newCount: number;
+      activeExistingCount: number;
+      archivedExistingCount: number;
+      archivedOptedOutCount: number;
+      archivedUnreachableCount: number;
+      archivedChatCount: number;
+      activeChatArchivedCount: number;
+      duplicateConflictRows: number;
+    }>
+  >`
+    WITH batch_stats AS (
+      SELECT
+        COUNT(*)::int AS "totalRows",
+        COUNT(*) FILTER (WHERE "classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE') AND "normalizedPhone" IS NOT NULL)::int AS "totalValidRows",
+        COUNT(*) FILTER (WHERE "classification" = 'INVALID_RECORD')::int AS "invalidRows",
+        COUNT(*) FILTER (WHERE "classification" = 'AMBIGUOUS_MULTI_PHONE')::int AS "ambiguousRows"
+      FROM "ImportStagingRecord"
+      WHERE "batchId" = ${batchId} AND "clientId" = ${clientId}
+    ),
+    grouped_phones AS (
+      SELECT
+        s."normalizedPhone" AS "phone",
+        COUNT(*)::int AS "rowCount",
+        COUNT(DISTINCT NULLIF(BTRIM(s."name"), '')) FILTER (WHERE NULLIF(BTRIM(s."name"), '') IS NOT NULL AND BTRIM(s."name") <> 'Customer')::int AS "distinctNames",
+        COUNT(DISTINCT NULLIF(BTRIM(s."location"), ''))::int AS "distinctLocations",
+        COUNT(DISTINCT NULLIF(BTRIM(s."region"), ''))::int AS "distinctRegions"
+      FROM "ImportStagingRecord" s
+      WHERE s."batchId" = ${batchId}
+        AND s."clientId" = ${clientId}
+        AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+        AND s."normalizedPhone" IS NOT NULL
+      GROUP BY s."normalizedPhone"
+    ),
+    matched AS (
+      SELECT
+        COUNT(*)::int AS "uniqueValidPhones",
+        COUNT(*) FILTER (WHERE c."id" IS NULL)::int AS "newCount",
+        COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NULL)::int AS "activeExistingCount",
+        COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NOT NULL)::int AS "archivedExistingCount",
+        COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NOT NULL AND c."optedOut" = true)::int AS "archivedOptedOutCount",
+        COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NOT NULL AND c."unreachable" = true)::int AS "archivedUnreachableCount",
+        COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NOT NULL AND c."chatArchivedAt" IS NOT NULL)::int AS "archivedChatCount",
+        COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NULL AND c."chatArchivedAt" IS NOT NULL)::int AS "activeChatArchivedCount",
+        COUNT(*) FILTER (WHERE gp."rowCount" > 1 AND (gp."distinctNames" > 1 OR gp."distinctLocations" > 1 OR gp."distinctRegions" > 1))::int AS "duplicateConflictRows"
+      FROM grouped_phones gp
+      LEFT JOIN "Customer" c ON c."clientId" = ${clientId} AND c."phone" = gp."phone"
+    )
+    SELECT
+      bs."totalRows",
+      bs."totalValidRows",
+      bs."invalidRows",
+      bs."ambiguousRows",
+      m."uniqueValidPhones",
+      m."newCount",
+      m."activeExistingCount",
+      m."archivedExistingCount",
+      m."archivedOptedOutCount",
+      m."archivedUnreachableCount",
+      m."archivedChatCount",
+      m."activeChatArchivedCount",
+      m."duplicateConflictRows"
+    FROM batch_stats bs CROSS JOIN matched m
+  `;
+
+  const archivedSampleRows = await db.$queryRaw<
+    Array<{
+      name: string;
+      phone: string;
+      deletedAt: Date | null;
+      optedOut: boolean;
+      unreachable: boolean;
+      chatArchivedAt: Date | null;
+    }>
+  >`
+    SELECT c."name", c."phone", c."deletedAt", c."optedOut", c."unreachable", c."chatArchivedAt"
+    FROM "Customer" c
+    WHERE c."clientId" = ${clientId}
+      AND c."deletedAt" IS NOT NULL
+      AND c."phone" IN (
+        SELECT DISTINCT s."normalizedPhone"
+        FROM "ImportStagingRecord" s
+        WHERE s."batchId" = ${batchId}
+          AND s."clientId" = ${clientId}
+          AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+          AND s."normalizedPhone" IS NOT NULL
+      )
+    ORDER BY c."deletedAt" DESC NULLS LAST, c."id" ASC
+    LIMIT 5
+  `;
+
+  const r = countsRow ?? {
+    totalRows: 0,
+    totalValidRows: 0,
+    invalidRows: 0,
+    ambiguousRows: 0,
+    uniqueValidPhones: 0,
+    newCount: 0,
+    activeExistingCount: 0,
+    archivedExistingCount: 0,
+    archivedOptedOutCount: 0,
+    archivedUnreachableCount: 0,
+    archivedChatCount: 0,
+    activeChatArchivedCount: 0,
+    duplicateConflictRows: 0,
+  };
+
+  return {
+    totalRows: Number(r.totalRows),
+    uniqueValidPhones: Number(r.uniqueValidPhones),
+    newCount: Number(r.newCount),
+    activeExistingCount: Number(r.activeExistingCount),
+    archivedExistingCount: Number(r.archivedExistingCount),
+    invalidRows: Number(r.invalidRows),
+    ambiguousRows: Number(r.ambiguousRows),
+    duplicatePhoneRows: Math.max(0, Number(r.totalValidRows) - Number(r.uniqueValidPhones)),
+    duplicateConflictRows: Number(r.duplicateConflictRows),
+    archivedOptedOutCount: Number(r.archivedOptedOutCount),
+    archivedUnreachableCount: Number(r.archivedUnreachableCount),
+    archivedChatCount: Number(r.archivedChatCount),
+    activeChatArchivedCount: Number(r.activeChatArchivedCount),
+    archivedSamples: archivedSampleRows.map((row) => ({
+      name: row.name || "Customer",
+      maskedPhone: maskPhone(row.phone),
+      deletedAt: row.deletedAt ? new Date(row.deletedAt).toISOString() : null,
+      optedOut: Boolean(row.optedOut),
+      unreachable: Boolean(row.unreachable),
+      chatArchived: Boolean(row.chatArchivedAt),
+    })),
+  };
+}
+
+// ==========================================
 // SET-BASED SQL INGESTION COMMITTER
 // ==========================================
 
-export async function commitImportBatch(batchId: string, clientId: string): Promise<{ committedNew: number; committedUpdated: number }> {
-  const batch = await db.importBatch.findFirst({
-    where: { id: batchId, clientId },
-    include: { files: { select: { columnMapping: true } } },
-  });
-  if (!batch) throw new Error("Batch not found or unauthorized");
-
-  await db.importBatch.update({
-    where: { id: batchId },
-    data: { status: "COMMITTING" },
-  });
-
-  // Step 1: Bulk Insert Fresh Customers (including region, purchases & imported custom extra columns)
-  const insertResult = await db.$executeRaw`
-    INSERT INTO "Customer" (
-      "id", "clientId", "name", "phone", "location", "region", "purchases", "tags", "extra", "optInSource", "optInAt", "createdAt", "updatedAt"
-    )
-    SELECT 
-      gen_random_uuid(),
-      s."clientId",
-      COALESCE(NULLIF(s."name", ''), 'Customer'),
-      s."normalizedPhone",
-      s."location",
-      s."region",
-      NULLIF(BTRIM(COALESCE(s."rawRowData"->>'purchases', '')), ''),
-      s."tags",
-      s."extra",
-      b."optInSource",
-      NOW(),
-      NOW(),
-      NOW()
-    FROM "ImportStagingRecord" s
-    JOIN "ImportBatch" b ON b."id" = s."batchId"
-    WHERE s."batchId" = ${batchId}
-      AND s."clientId" = ${clientId}
-      AND s."classification" = 'VALID_SINGLE_NEW'
-      AND s."normalizedPhone" IS NOT NULL
-    ON CONFLICT ("clientId", "phone") DO NOTHING
-  `;
-
-  // Step 2: Set-Based Update for Existing Customers (Safe Tag Union, JSONB extra merge, IMMUTABLE opt-out / consent)
-  const updateResult = await db.$executeRaw`
-    UPDATE "Customer" c
-    SET 
-      "tags" = ARRAY(SELECT DISTINCT unnest(c."tags" || s."tags")),
-      "location" = CASE 
-        WHEN ${batch.overwriteAreas} THEN COALESCE(s."location", c."location")
-        ELSE COALESCE(c."location", s."location")
-      END,
-      "region" = COALESCE(NULLIF(BTRIM(COALESCE(s."region", '')), ''), c."region"),
-      "purchases" = COALESCE(NULLIF(BTRIM(COALESCE(s."rawRowData"->>'purchases', '')), ''), c."purchases"),
-      "extra" = CASE
-        WHEN s."extra" IS NOT NULL THEN
-          CASE
-            WHEN COALESCE(c."extra", '{}'::jsonb) ? 'automation' THEN
-              jsonb_set(COALESCE(c."extra", '{}'::jsonb) || (s."extra" - 'automation'), '{automation}', c."extra"->'automation', true)
-            ELSE COALESCE(c."extra", '{}'::jsonb) || (s."extra" - 'automation')
-          END
-        ELSE c."extra"
-      END,
-      "name" = CASE
-        WHEN ${batch.overwriteNames} AND s."name" IS NOT NULL AND s."name" != '' AND s."name" != 'Customer' THEN s."name"
-        WHEN c."name" = 'Customer' OR c."name" IS NULL OR c."name" = '' THEN COALESCE(s."name", c."name")
-        ELSE c."name"
-      END,
-      "updatedAt" = NOW()
-    FROM "ImportStagingRecord" s
-    WHERE s."batchId" = ${batchId}
-      AND s."clientId" = ${clientId}
-      AND s."classification" = 'VALID_SINGLE_EXISTING'
-      AND s."normalizedPhone" IS NOT NULL
-      AND c."clientId" = ${clientId}
-      AND c."phone" = s."normalizedPhone"
-  `;
-
-  // Register any newly imported extra Excel columns on Client.customFields so they show cleanly on Customer Profiles & Templates.
-  const customColsToRegister: CustomColumnMapping[] = [];
-  for (const f of batch.files) {
-    const cm = f.columnMapping as { customColumns?: CustomColumnMapping[] } | null;
-    if (Array.isArray(cm?.customColumns)) customColsToRegister.push(...cm.customColumns);
+function readStoredCommitSummary(
+  batch: {
+    committedNew: number;
+    committedUpdated: number;
+    archivedPolicy: string | null;
+    commitSummary: unknown;
+    completedAt: Date | null;
+    intraFileDups: number;
+  },
+  fallbackPolicy: ArchivedPolicy
+): ImportCommitSummary {
+  const raw = batch.commitSummary as Partial<ImportCommitSummary> | null;
+  if (raw && typeof raw.committedNew === "number" && typeof raw.committedUpdated === "number") {
+    return {
+      committedNew: raw.committedNew,
+      committedUpdated: raw.committedUpdated,
+      archivedPolicy: normalizeArchivedPolicy(raw.archivedPolicy) ?? fallbackPolicy,
+      activeUpdatedCount: Number(raw.activeUpdatedCount ?? 0),
+      restoredCount: Number(raw.restoredCount ?? 0),
+      keptArchivedCount: Number(raw.keptArchivedCount ?? 0),
+      skippedArchivedCount: Number(raw.skippedArchivedCount ?? 0),
+      optedOutPreservedCount: Number(raw.optedOutPreservedCount ?? 0),
+      duplicatePhoneRows: Number(raw.duplicatePhoneRows ?? batch.intraFileDups ?? 0),
+      actorUserId: typeof raw.actorUserId === "string" ? raw.actorUserId : null,
+      completedAt: typeof raw.completedAt === "string" ? raw.completedAt : (batch.completedAt ?? new Date()).toISOString(),
+      idempotentReplay: true,
+    };
   }
-  if (customColsToRegister.length > 0) {
-    const clientRow = await db.client.findUnique({ where: { id: clientId }, select: { customFields: true } });
-    const existingFields = readFields(clientRow?.customFields);
-    const merged: CustomField[] = [...existingFields];
-    const haveCustomerKeys = new Set(existingFields.filter((f) => f.on === "customer").map((f) => f.key));
-    let added = false;
-    for (const col of customColsToRegister) {
-      const k = fieldKey(col.key || col.label);
-      const lbl = (col.label || "").trim().slice(0, 40);
-      if (!k || !lbl || RESERVED_FIELD_KEYS.has(k.toLowerCase()) || haveCustomerKeys.has(k)) continue;
-      if (merged.filter((f) => f.on === "customer").length >= MAX_FIELDS) break;
-      haveCustomerKeys.add(k);
-      merged.push({ key: k, label: lbl, type: "text", on: "customer" });
-      added = true;
-    }
-    if (added) {
-      await db.client.update({ where: { id: clientId }, data: { customFields: merged } });
-    }
+  return {
+    committedNew: batch.committedNew,
+    committedUpdated: batch.committedUpdated,
+    archivedPolicy: normalizeArchivedPolicy(batch.archivedPolicy) ?? fallbackPolicy,
+    activeUpdatedCount: batch.committedUpdated,
+    restoredCount: 0,
+    keptArchivedCount: 0,
+    skippedArchivedCount: 0,
+    optedOutPreservedCount: 0,
+    duplicatePhoneRows: batch.intraFileDups ?? 0,
+    actorUserId: null,
+    completedAt: (batch.completedAt ?? new Date()).toISOString(),
+    idempotentReplay: true,
+  };
+}
+
+export async function commitImportBatch(
+  batchId: string,
+  clientId: string,
+  options?: { archivedPolicy?: ArchivedPolicy; actorUserId?: string | null }
+): Promise<ImportCommitSummary> {
+  const archivedPolicy = normalizeArchivedPolicy(options?.archivedPolicy);
+  if (!archivedPolicy) {
+    throw new Error(`Invalid archivedPolicy: ${String(options?.archivedPolicy)}`);
   }
+  const actorUserId = options?.actorUserId ?? null;
 
-  const committedNew = Number(insertResult);
-  const committedUpdated = Number(updateResult);
+  const summary = await db.$transaction(
+    async (tx) => {
+      const batch = await tx.importBatch.findFirst({
+        where: { id: batchId, clientId },
+        include: { files: { select: { columnMapping: true } } },
+      });
+      if (!batch) throw new Error("Batch not found or unauthorized");
 
-  await db.importBatch.update({
-    where: { id: batchId },
-    data: {
-      status: "COMPLETED",
-      committedNew,
-      committedUpdated,
-      completedAt: new Date(),
+      if (batch.status === "COMPLETED") {
+        return readStoredCommitSummary(batch, archivedPolicy);
+      }
+
+      // Atomic conditional claim serializes concurrent double-commits on the batch row.
+      const claimed = await tx.importBatch.updateMany({
+        where: { id: batchId, clientId, status: "STAGED" },
+        data: { status: "COMMITTING", archivedPolicy },
+      });
+      if (claimed.count === 0) {
+        const latest = await tx.importBatch.findFirst({ where: { id: batchId, clientId } });
+        if (!latest) throw new Error("Batch not found or unauthorized");
+        if (latest.status === "COMPLETED") {
+          return readStoredCommitSummary(latest, archivedPolicy);
+        }
+        throw new Error(`Import batch is not ready to commit (status: ${latest.status}).`);
+      }
+
+      // Lock all matching tenant Customer rows in deterministic order to avoid deadlocks
+      // and ensure commit-time archive/consent checks use live DB truth.
+      await tx.$queryRaw`
+        SELECT c."id", c."phone"
+        FROM "Customer" c
+        WHERE c."clientId" = ${clientId}
+          AND c."phone" IN (
+            SELECT DISTINCT s."normalizedPhone"
+            FROM "ImportStagingRecord" s
+            WHERE s."batchId" = ${batchId}
+              AND s."clientId" = ${clientId}
+              AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+              AND s."normalizedPhone" IS NOT NULL
+          )
+        ORDER BY c."phone" ASC, c."id" ASC
+        FOR UPDATE
+      `;
+
+      // Recompute counts against live locked rows inside this transaction.
+      const [liveStats] = await tx.$queryRaw<
+        Array<{
+          totalValidRows: number;
+          uniqueValidPhones: number;
+          activeExistingCount: number;
+          archivedExistingCount: number;
+          existingOptedOutTotal: number;
+        }>
+      >`
+        WITH valid_rows AS (
+          SELECT s."normalizedPhone"
+          FROM "ImportStagingRecord" s
+          WHERE s."batchId" = ${batchId}
+            AND s."clientId" = ${clientId}
+            AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+            AND s."normalizedPhone" IS NOT NULL
+        ),
+        unique_phones AS (
+          SELECT DISTINCT "normalizedPhone" AS "phone" FROM valid_rows
+        )
+        SELECT
+          (SELECT COUNT(*)::int FROM valid_rows) AS "totalValidRows",
+          COUNT(*)::int AS "uniqueValidPhones",
+          COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NULL)::int AS "activeExistingCount",
+          COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."deletedAt" IS NOT NULL)::int AS "archivedExistingCount",
+          COUNT(*) FILTER (WHERE c."id" IS NOT NULL AND c."optedOut" = true)::int AS "existingOptedOutTotal"
+        FROM unique_phones up
+        LEFT JOIN "Customer" c ON c."clientId" = ${clientId} AND c."phone" = up."phone"
+      `;
+
+      const duplicatePhoneRows = Math.max(
+        0,
+        Number(liveStats?.totalValidRows ?? 0) - Number(liveStats?.uniqueValidPhones ?? 0)
+      );
+      const activeExistingCount = Number(liveStats?.activeExistingCount ?? 0);
+      const archivedExistingCount = Number(liveStats?.archivedExistingCount ?? 0);
+      const optedOutPreservedCount = Number(liveStats?.existingOptedOutTotal ?? 0);
+
+      // Step 1: Deterministic set-based update of PRE-EXISTING customers BEFORE inserting new rows,
+      // so newly inserted rows are never immediately re-updated or double-counted in committedUpdated.
+      // Consent & reachability (optedOut, optInSource, optInAt, unreachable, chatArchived*) are NEVER modified.
+      // Only RESTORE_AND_UPDATE clears deletedAt/deletedBy/deleteReason.
+      let updateResult = 0;
+      if (archivedPolicy === "RESTORE_AND_UPDATE") {
+        updateResult = await tx.$executeRaw`
+          WITH valid_staging AS (
+            SELECT *
+            FROM "ImportStagingRecord" s
+            WHERE s."batchId" = ${batchId}
+              AND s."clientId" = ${clientId}
+              AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+              AND s."normalizedPhone" IS NOT NULL
+          ),
+          merged_fields AS (
+            SELECT
+              vs."normalizedPhone",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."name"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."name"), '') IS NOT NULL AND BTRIM(vs."name") <> 'Customer'))[1] AS "name",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."location"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."location"), '') IS NOT NULL))[1] AS "location",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."region"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."region"), '') IS NOT NULL))[1] AS "region",
+              (ARRAY_AGG(NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') IS NOT NULL))[1] AS "purchases"
+            FROM valid_staging vs
+            GROUP BY vs."normalizedPhone"
+          ),
+          merged_tags AS (
+            SELECT
+              vs."normalizedPhone",
+              ARRAY_AGG(DISTINCT BTRIM(t) ORDER BY BTRIM(t)) AS "tags"
+            FROM valid_staging vs
+            CROSS JOIN LATERAL unnest(COALESCE(vs."tags", ARRAY[]::text[])) AS t
+            WHERE BTRIM(t) <> ''
+            GROUP BY vs."normalizedPhone"
+          ),
+          merged_extra_kv AS (
+            SELECT
+              vs."normalizedPhone",
+              e.key,
+              (ARRAY_AGG(e.value ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE e.value IS NOT NULL AND e.value <> 'null'::jsonb AND BTRIM(e.value #>> '{}') <> ''))[1] AS "val"
+            FROM valid_staging vs
+            CROSS JOIN LATERAL jsonb_each(COALESCE(vs."extra", '{}'::jsonb) - ${RESERVED_EXTRA_KEYS}::text[]) AS e(key, value)
+            GROUP BY vs."normalizedPhone", e.key
+          ),
+          merged_extra AS (
+            SELECT
+              "normalizedPhone",
+              jsonb_object_agg(key, "val") FILTER (WHERE "val" IS NOT NULL) AS "extra"
+            FROM merged_extra_kv
+            GROUP BY "normalizedPhone"
+          )
+          UPDATE "Customer" c
+          SET
+            "tags" = ARRAY(SELECT DISTINCT t FROM unnest(c."tags" || COALESCE(mt."tags", ARRAY[]::text[])) AS t WHERE t IS NOT NULL AND BTRIM(t) <> '' ORDER BY t),
+            "location" = CASE
+              WHEN ${batch.overwriteAreas} THEN COALESCE(mf."location", c."location")
+              ELSE COALESCE(c."location", mf."location")
+            END,
+            "region" = COALESCE(mf."region", c."region"),
+            "purchases" = COALESCE(mf."purchases", c."purchases"),
+            "extra" = CASE
+              WHEN me."extra" IS NOT NULL AND me."extra" <> '{}'::jsonb THEN
+                CASE
+                  WHEN COALESCE(c."extra", '{}'::jsonb) ? 'automation' THEN
+                    jsonb_set(COALESCE(c."extra", '{}'::jsonb) || me."extra", '{automation}', c."extra"->'automation', true)
+                  ELSE COALESCE(c."extra", '{}'::jsonb) || me."extra"
+                END
+              ELSE c."extra"
+            END,
+            "name" = CASE
+              WHEN ${batch.overwriteNames} AND mf."name" IS NOT NULL THEN mf."name"
+              WHEN c."name" = 'Customer' OR c."name" IS NULL OR c."name" = '' THEN COALESCE(mf."name", c."name")
+              ELSE c."name"
+            END,
+            "deletedAt" = NULL,
+            "deletedBy" = NULL,
+            "deleteReason" = NULL,
+            "updatedAt" = NOW()
+          FROM merged_fields mf
+          LEFT JOIN merged_tags mt ON mt."normalizedPhone" = mf."normalizedPhone"
+          LEFT JOIN merged_extra me ON me."normalizedPhone" = mf."normalizedPhone"
+          WHERE c."clientId" = ${clientId}
+            AND c."phone" = mf."normalizedPhone"
+        `;
+      } else if (archivedPolicy === "SKIP_ARCHIVED") {
+        updateResult = await tx.$executeRaw`
+          WITH valid_staging AS (
+            SELECT *
+            FROM "ImportStagingRecord" s
+            WHERE s."batchId" = ${batchId}
+              AND s."clientId" = ${clientId}
+              AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+              AND s."normalizedPhone" IS NOT NULL
+          ),
+          merged_fields AS (
+            SELECT
+              vs."normalizedPhone",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."name"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."name"), '') IS NOT NULL AND BTRIM(vs."name") <> 'Customer'))[1] AS "name",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."location"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."location"), '') IS NOT NULL))[1] AS "location",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."region"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."region"), '') IS NOT NULL))[1] AS "region",
+              (ARRAY_AGG(NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') IS NOT NULL))[1] AS "purchases"
+            FROM valid_staging vs
+            GROUP BY vs."normalizedPhone"
+          ),
+          merged_tags AS (
+            SELECT
+              vs."normalizedPhone",
+              ARRAY_AGG(DISTINCT BTRIM(t) ORDER BY BTRIM(t)) AS "tags"
+            FROM valid_staging vs
+            CROSS JOIN LATERAL unnest(COALESCE(vs."tags", ARRAY[]::text[])) AS t
+            WHERE BTRIM(t) <> ''
+            GROUP BY vs."normalizedPhone"
+          ),
+          merged_extra_kv AS (
+            SELECT
+              vs."normalizedPhone",
+              e.key,
+              (ARRAY_AGG(e.value ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE e.value IS NOT NULL AND e.value <> 'null'::jsonb AND BTRIM(e.value #>> '{}') <> ''))[1] AS "val"
+            FROM valid_staging vs
+            CROSS JOIN LATERAL jsonb_each(COALESCE(vs."extra", '{}'::jsonb) - ${RESERVED_EXTRA_KEYS}::text[]) AS e(key, value)
+            GROUP BY vs."normalizedPhone", e.key
+          ),
+          merged_extra AS (
+            SELECT
+              "normalizedPhone",
+              jsonb_object_agg(key, "val") FILTER (WHERE "val" IS NOT NULL) AS "extra"
+            FROM merged_extra_kv
+            GROUP BY "normalizedPhone"
+          )
+          UPDATE "Customer" c
+          SET
+            "tags" = ARRAY(SELECT DISTINCT t FROM unnest(c."tags" || COALESCE(mt."tags", ARRAY[]::text[])) AS t WHERE t IS NOT NULL AND BTRIM(t) <> '' ORDER BY t),
+            "location" = CASE
+              WHEN ${batch.overwriteAreas} THEN COALESCE(mf."location", c."location")
+              ELSE COALESCE(c."location", mf."location")
+            END,
+            "region" = COALESCE(mf."region", c."region"),
+            "purchases" = COALESCE(mf."purchases", c."purchases"),
+            "extra" = CASE
+              WHEN me."extra" IS NOT NULL AND me."extra" <> '{}'::jsonb THEN
+                CASE
+                  WHEN COALESCE(c."extra", '{}'::jsonb) ? 'automation' THEN
+                    jsonb_set(COALESCE(c."extra", '{}'::jsonb) || me."extra", '{automation}', c."extra"->'automation', true)
+                  ELSE COALESCE(c."extra", '{}'::jsonb) || me."extra"
+                END
+              ELSE c."extra"
+            END,
+            "name" = CASE
+              WHEN ${batch.overwriteNames} AND mf."name" IS NOT NULL THEN mf."name"
+              WHEN c."name" = 'Customer' OR c."name" IS NULL OR c."name" = '' THEN COALESCE(mf."name", c."name")
+              ELSE c."name"
+            END,
+            "updatedAt" = NOW()
+          FROM merged_fields mf
+          LEFT JOIN merged_tags mt ON mt."normalizedPhone" = mf."normalizedPhone"
+          LEFT JOIN merged_extra me ON me."normalizedPhone" = mf."normalizedPhone"
+          WHERE c."clientId" = ${clientId}
+            AND c."phone" = mf."normalizedPhone"
+            AND c."deletedAt" IS NULL
+        `;
+      } else {
+        // KEEP_ARCHIVED (safe default): update tags/fields on active & archived rows while keeping deletedAt untouched.
+        updateResult = await tx.$executeRaw`
+          WITH valid_staging AS (
+            SELECT *
+            FROM "ImportStagingRecord" s
+            WHERE s."batchId" = ${batchId}
+              AND s."clientId" = ${clientId}
+              AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+              AND s."normalizedPhone" IS NOT NULL
+          ),
+          merged_fields AS (
+            SELECT
+              vs."normalizedPhone",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."name"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."name"), '') IS NOT NULL AND BTRIM(vs."name") <> 'Customer'))[1] AS "name",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."location"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."location"), '') IS NOT NULL))[1] AS "location",
+              (ARRAY_AGG(NULLIF(BTRIM(vs."region"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(vs."region"), '') IS NOT NULL))[1] AS "region",
+              (ARRAY_AGG(NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') IS NOT NULL))[1] AS "purchases"
+            FROM valid_staging vs
+            GROUP BY vs."normalizedPhone"
+          ),
+          merged_tags AS (
+            SELECT
+              vs."normalizedPhone",
+              ARRAY_AGG(DISTINCT BTRIM(t) ORDER BY BTRIM(t)) AS "tags"
+            FROM valid_staging vs
+            CROSS JOIN LATERAL unnest(COALESCE(vs."tags", ARRAY[]::text[])) AS t
+            WHERE BTRIM(t) <> ''
+            GROUP BY vs."normalizedPhone"
+          ),
+          merged_extra_kv AS (
+            SELECT
+              vs."normalizedPhone",
+              e.key,
+              (ARRAY_AGG(e.value ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+                FILTER (WHERE e.value IS NOT NULL AND e.value <> 'null'::jsonb AND BTRIM(e.value #>> '{}') <> ''))[1] AS "val"
+            FROM valid_staging vs
+            CROSS JOIN LATERAL jsonb_each(COALESCE(vs."extra", '{}'::jsonb) - ${RESERVED_EXTRA_KEYS}::text[]) AS e(key, value)
+            GROUP BY vs."normalizedPhone", e.key
+          ),
+          merged_extra AS (
+            SELECT
+              "normalizedPhone",
+              jsonb_object_agg(key, "val") FILTER (WHERE "val" IS NOT NULL) AS "extra"
+            FROM merged_extra_kv
+            GROUP BY "normalizedPhone"
+          )
+          UPDATE "Customer" c
+          SET
+            "tags" = ARRAY(SELECT DISTINCT t FROM unnest(c."tags" || COALESCE(mt."tags", ARRAY[]::text[])) AS t WHERE t IS NOT NULL AND BTRIM(t) <> '' ORDER BY t),
+            "location" = CASE
+              WHEN ${batch.overwriteAreas} THEN COALESCE(mf."location", c."location")
+              ELSE COALESCE(c."location", mf."location")
+            END,
+            "region" = COALESCE(mf."region", c."region"),
+            "purchases" = COALESCE(mf."purchases", c."purchases"),
+            "extra" = CASE
+              WHEN me."extra" IS NOT NULL AND me."extra" <> '{}'::jsonb THEN
+                CASE
+                  WHEN COALESCE(c."extra", '{}'::jsonb) ? 'automation' THEN
+                    jsonb_set(COALESCE(c."extra", '{}'::jsonb) || me."extra", '{automation}', c."extra"->'automation', true)
+                  ELSE COALESCE(c."extra", '{}'::jsonb) || me."extra"
+                END
+              ELSE c."extra"
+            END,
+            "name" = CASE
+              WHEN ${batch.overwriteNames} AND mf."name" IS NOT NULL THEN mf."name"
+              WHEN c."name" = 'Customer' OR c."name" IS NULL OR c."name" = '' THEN COALESCE(mf."name", c."name")
+              ELSE c."name"
+            END,
+            "updatedAt" = NOW()
+          FROM merged_fields mf
+          LEFT JOIN merged_tags mt ON mt."normalizedPhone" = mf."normalizedPhone"
+          LEFT JOIN merged_extra me ON me."normalizedPhone" = mf."normalizedPhone"
+          WHERE c."clientId" = ${clientId}
+            AND c."phone" = mf."normalizedPhone"
+        `;
+      }
+
+      // Step 2: Deterministic set-based bulk insert of fresh customers (1 row per unique phone)
+      const insertResult = await tx.$executeRaw`
+        WITH valid_staging AS (
+          SELECT *
+          FROM "ImportStagingRecord" s
+          WHERE s."batchId" = ${batchId}
+            AND s."clientId" = ${clientId}
+            AND s."classification" IN ('VALID_SINGLE_NEW', 'VALID_SINGLE_EXISTING', 'INTRA_FILE_DUPLICATE')
+            AND s."normalizedPhone" IS NOT NULL
+        ),
+        merged_fields AS (
+          SELECT
+            vs."normalizedPhone",
+            (ARRAY_AGG(NULLIF(BTRIM(vs."name"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+              FILTER (WHERE NULLIF(BTRIM(vs."name"), '') IS NOT NULL AND BTRIM(vs."name") <> 'Customer'))[1] AS "name",
+            (ARRAY_AGG(NULLIF(BTRIM(vs."location"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+              FILTER (WHERE NULLIF(BTRIM(vs."location"), '') IS NOT NULL))[1] AS "location",
+            (ARRAY_AGG(NULLIF(BTRIM(vs."region"), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+              FILTER (WHERE NULLIF(BTRIM(vs."region"), '') IS NOT NULL))[1] AS "region",
+            (ARRAY_AGG(NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+              FILTER (WHERE NULLIF(BTRIM(COALESCE(vs."rawRowData"->>'purchases', '')), '') IS NOT NULL))[1] AS "purchases"
+          FROM valid_staging vs
+          GROUP BY vs."normalizedPhone"
+        ),
+        merged_tags AS (
+          SELECT
+            vs."normalizedPhone",
+            ARRAY_AGG(DISTINCT BTRIM(t) ORDER BY BTRIM(t)) AS "tags"
+          FROM valid_staging vs
+          CROSS JOIN LATERAL unnest(COALESCE(vs."tags", ARRAY[]::text[])) AS t
+          WHERE BTRIM(t) <> ''
+          GROUP BY vs."normalizedPhone"
+        ),
+        merged_extra_kv AS (
+          SELECT
+            vs."normalizedPhone",
+            e.key,
+            (ARRAY_AGG(e.value ORDER BY vs."sourceRowNumber" ASC, vs."id" ASC)
+              FILTER (WHERE e.value IS NOT NULL AND e.value <> 'null'::jsonb AND BTRIM(e.value #>> '{}') <> ''))[1] AS "val"
+          FROM valid_staging vs
+          CROSS JOIN LATERAL jsonb_each(COALESCE(vs."extra", '{}'::jsonb) - ${RESERVED_EXTRA_KEYS}::text[]) AS e(key, value)
+          GROUP BY vs."normalizedPhone", e.key
+        ),
+        merged_extra AS (
+          SELECT
+            "normalizedPhone",
+            jsonb_object_agg(key, "val") FILTER (WHERE "val" IS NOT NULL) AS "extra"
+          FROM merged_extra_kv
+          GROUP BY "normalizedPhone"
+        )
+        INSERT INTO "Customer" (
+          "id", "clientId", "name", "phone", "location", "region", "purchases", "tags", "extra", "optInSource", "optInAt", "createdAt", "updatedAt"
+        )
+        SELECT
+          gen_random_uuid(),
+          ${clientId},
+          COALESCE(mf."name", 'Customer'),
+          mf."normalizedPhone",
+          mf."location",
+          mf."region",
+          mf."purchases",
+          COALESCE(mt."tags", ARRAY[]::text[]),
+          NULLIF(me."extra", '{}'::jsonb),
+          ${batch.optInSource},
+          NOW(),
+          NOW(),
+          NOW()
+        FROM merged_fields mf
+        LEFT JOIN merged_tags mt ON mt."normalizedPhone" = mf."normalizedPhone"
+        LEFT JOIN merged_extra me ON me."normalizedPhone" = mf."normalizedPhone"
+        WHERE NOT EXISTS (
+          SELECT 1 FROM "Customer" existing
+          WHERE existing."clientId" = ${clientId} AND existing."phone" = mf."normalizedPhone"
+        )
+        ON CONFLICT ("clientId", "phone") DO NOTHING
+      `;
+
+      // Register any newly imported extra Excel columns on Client.customFields atomically.
+      const customColsToRegister: CustomColumnMapping[] = [];
+      for (const f of batch.files) {
+        const cm = f.columnMapping as { customColumns?: CustomColumnMapping[] } | null;
+        if (Array.isArray(cm?.customColumns)) customColsToRegister.push(...cm.customColumns);
+      }
+      if (customColsToRegister.length > 0) {
+        const clientRow = await tx.client.findUnique({ where: { id: clientId }, select: { customFields: true } });
+        const existingFields = readFields(clientRow?.customFields);
+        const merged: CustomField[] = [...existingFields];
+        const haveCustomerKeys = new Set(existingFields.filter((f) => f.on === "customer").map((f) => f.key));
+        let added = false;
+        for (const col of customColsToRegister) {
+          const k = fieldKey(col.key || col.label);
+          const lbl = (col.label || "").trim().slice(0, 40);
+          if (!k || !lbl || RESERVED_FIELD_KEYS.has(k.toLowerCase()) || haveCustomerKeys.has(k)) continue;
+          if (merged.filter((f) => f.on === "customer").length >= MAX_FIELDS) break;
+          haveCustomerKeys.add(k);
+          merged.push({ key: k, label: lbl, type: "text", on: "customer" });
+          added = true;
+        }
+        if (added) {
+          await tx.client.update({ where: { id: clientId }, data: { customFields: merged } });
+        }
+      }
+
+      const committedNew = Number(insertResult);
+      const committedUpdated = Number(updateResult);
+      const completedAtDate = new Date();
+      const restoredCount = archivedPolicy === "RESTORE_AND_UPDATE" ? archivedExistingCount : 0;
+      const keptArchivedCount = archivedPolicy === "KEEP_ARCHIVED" ? archivedExistingCount : 0;
+      const skippedArchivedCount = archivedPolicy === "SKIP_ARCHIVED" ? archivedExistingCount : 0;
+
+      const auditSummary: ImportCommitSummary = {
+        committedNew,
+        committedUpdated,
+        archivedPolicy,
+        activeUpdatedCount: activeExistingCount,
+        restoredCount,
+        keptArchivedCount,
+        skippedArchivedCount,
+        optedOutPreservedCount,
+        duplicatePhoneRows,
+        actorUserId,
+        completedAt: completedAtDate.toISOString(),
+      };
+
+      await tx.importBatch.update({
+        where: { id: batchId },
+        data: {
+          status: "COMPLETED",
+          archivedPolicy,
+          intraFileDups: duplicatePhoneRows,
+          committedNew,
+          committedUpdated,
+          commitSummary: auditSummary,
+          completedAt: completedAtDate,
+        },
+      });
+
+      return auditSummary;
     },
-  });
+    { maxWait: 10_000, timeout: 60_000 }
+  );
 
-  return { committedNew, committedUpdated };
+  if (!summary.idempotentReplay) {
+    console.info(
+      "[IMPORT_AUDIT]",
+      JSON.stringify({
+        batchId,
+        clientId,
+        actorUserId: summary.actorUserId,
+        archivedPolicy: summary.archivedPolicy,
+        committedNew: summary.committedNew,
+        committedUpdated: summary.committedUpdated,
+        activeUpdatedCount: summary.activeUpdatedCount,
+        restoredCount: summary.restoredCount,
+        keptArchivedCount: summary.keptArchivedCount,
+        skippedArchivedCount: summary.skippedArchivedCount,
+        optedOutPreservedCount: summary.optedOutPreservedCount,
+        duplicatePhoneRows: summary.duplicatePhoneRows,
+        completedAt: summary.completedAt,
+      })
+    );
+  }
+
+  return summary;
 }

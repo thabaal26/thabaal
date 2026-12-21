@@ -3,7 +3,16 @@
 import { db } from "@/lib/db";
 import { requireManager, requireUser } from "@/lib/session";
 import { checkTenantSpoolQuota, getSpoolFilePath, purgeBatchDir } from "@/lib/import-storage";
-import { inspectFileStructure, stageImportFile, commitImportBatch, type CustomColumnMapping } from "@/lib/import-engine";
+import {
+  inspectFileStructure,
+  stageImportFile,
+  commitImportBatch,
+  getImportBatchReconciliation,
+  normalizeArchivedPolicy,
+  type CustomColumnMapping,
+  type ImportCommitSummary,
+  type ImportReconciliation,
+} from "@/lib/import-engine";
 import { revalidatePath } from "next/cache";
 
 export type ActionResult<T = unknown> = { ok: true; data?: T; message?: string } | { ok: false; message: string };
@@ -168,8 +177,16 @@ export async function confirmMappingAndStage(
   }
 }
 
-/** Fetches real-time staging progress and metrics for the approval screen */
-export async function getImportBatchProgress(batchId: string): Promise<ActionResult<any>> {
+/** Fetches real-time staging progress and live reconciliation metrics for the approval screen */
+export async function getImportBatchProgress(batchId: string): Promise<
+  ActionResult<{
+    batch: any;
+    reconciliation: ImportReconciliation;
+    sampleValid: any[];
+    sampleInvalid: any[];
+    sampleAmbiguous: any[];
+  }>
+> {
   const s = await requireManager(true);
   if ("denied" in s) return { ok: false, message: s.denied };
 
@@ -182,26 +199,27 @@ export async function getImportBatchProgress(batchId: string): Promise<ActionRes
   });
   if (!batch) return { ok: false, message: "Batch not found." };
 
-  // Sample staged rows for preview
-  const sampleValid = await db.importStagingRecord.findMany({
-    where: { batchId, classification: { in: ["VALID_SINGLE_NEW", "VALID_SINGLE_EXISTING"] } },
-    take: 5,
-  });
-
-  const sampleInvalid = await db.importStagingRecord.findMany({
-    where: { batchId, classification: "INVALID_RECORD" },
-    take: 5,
-  });
-
-  const sampleAmbiguous = await db.importStagingRecord.findMany({
-    where: { batchId, classification: "AMBIGUOUS_MULTI_PHONE" },
-    take: 5,
-  });
+  const [reconciliation, sampleValid, sampleInvalid, sampleAmbiguous] = await Promise.all([
+    getImportBatchReconciliation(batchId, s.clientId),
+    db.importStagingRecord.findMany({
+      where: { batchId, clientId: s.clientId, classification: { in: ["VALID_SINGLE_NEW", "VALID_SINGLE_EXISTING"] } },
+      take: 5,
+    }),
+    db.importStagingRecord.findMany({
+      where: { batchId, clientId: s.clientId, classification: "INVALID_RECORD" },
+      take: 5,
+    }),
+    db.importStagingRecord.findMany({
+      where: { batchId, clientId: s.clientId, classification: "AMBIGUOUS_MULTI_PHONE" },
+      take: 5,
+    }),
+  ]);
 
   return {
     ok: true,
     data: {
       batch,
+      reconciliation,
       sampleValid,
       sampleInvalid,
       sampleAmbiguous,
@@ -209,27 +227,45 @@ export async function getImportBatchProgress(batchId: string): Promise<ActionRes
   };
 }
 
-/** Commits staged records into production Customer table */
-export async function approveAndCommitBatch(batchId: string): Promise<ActionResult<{ committedNew: number; committedUpdated: number }>> {
+/** Commits staged records into production Customer table with explicit archived-customer policy */
+export async function approveAndCommitBatch(
+  batchId: string,
+  options?: { archivedPolicy?: string }
+): Promise<ActionResult<ImportCommitSummary>> {
   const s = await requireManager(true);
   if ("denied" in s) return { ok: false, message: s.denied };
+  const user = await requireUser();
+
+  const archivedPolicy = normalizeArchivedPolicy(options?.archivedPolicy);
+  if (!archivedPolicy) {
+    return { ok: false, message: "Invalid archived customer handling choice. Please pick Keep Archived, Restore & Update, or Skip Archived." };
+  }
 
   const batch = await db.importBatch.findFirst({ where: { id: batchId, clientId: s.clientId } });
   if (!batch) return { ok: false, message: "Import batch not found." };
 
   const BATCH_TTL_MS = 24 * 60 * 60 * 1000;
-  if (Date.now() - batch.createdAt.getTime() > BATCH_TTL_MS) {
+  if (batch.status !== "COMPLETED" && Date.now() - batch.createdAt.getTime() > BATCH_TTL_MS) {
     return { ok: false, message: "Import draft has expired (24-hour limit). Please re-upload." };
   }
 
   try {
-    const res = await commitImportBatch(batchId, s.clientId);
+    const res = await commitImportBatch(batchId, s.clientId, { archivedPolicy, actorUserId: user.id });
     // Purge temporary disk file upon successful commit
     purgeBatchDir(s.clientId, batchId);
     revalidatePath("/dashboard", "layout");
     revalidatePath("/dashboard/customers");
     revalidatePath("/dashboard/templates");
-    return { ok: true, data: res, message: `Successfully imported ${res.committedNew} new customers and updated ${res.committedUpdated} existing records.` };
+    const extraParts: string[] = [];
+    if (res.restoredCount > 0) extraParts.push(`${res.restoredCount} restored from Archived`);
+    if (res.keptArchivedCount > 0) extraParts.push(`${res.keptArchivedCount} kept in Archived`);
+    if (res.skippedArchivedCount > 0) extraParts.push(`${res.skippedArchivedCount} archived skipped`);
+    const suffix = extraParts.length ? ` (${extraParts.join(", ")})` : "";
+    return {
+      ok: true,
+      data: res,
+      message: `Successfully imported ${res.committedNew} new customers and updated ${res.committedUpdated} existing records${suffix}.`,
+    };
   } catch (e: any) {
     console.error("Commit error:", e);
     return { ok: false, message: `Commit error: ${e.message}` };

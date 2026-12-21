@@ -189,11 +189,11 @@ export function CustomerTable({
     const n = chosen.length;
     if (!n) return;
     const ok = await confirmAction({
-      title: isTamil ? `${n} வாடிக்கையாளரை நீக்கவா?` : `Delete ${n} customer${n === 1 ? "" : "s"}?`,
+      title: isTamil ? `${n} வாடிக்கையாளரைக் காப்பகப்படுத்தவா?` : `Archive ${n} customer${n === 1 ? "" : "s"}?`,
       message: isTamil
-        ? "தேர்வு செய்யப்பட்ட வாடிக்கையாளர்கள் Archived Customers பகுதிக்கு மாற்றப்படுவர். அவர்களின் பழைய ஆர்டர்கள், செய்திகள் மற்றும் கட்டணப் பதிவுகள் பாதுகாக்கப்படும். தேவைப்பட்டால் மீண்டும் மீட்டெடுக்கலாம்."
+        ? "தேர்வு செய்யப்பட்ட வாடிக்கையாளர்கள் காப்பகப்படுத்தப்பட்ட வாடிக்கையாளர்கள் (Archived Customers) பகுதிக்கு மாற்றப்படுவர். அவர்களின் பழைய ஆர்டர்கள், செய்திகள் மற்றும் கட்டணப் பதிவுகள் பாதுகாக்கப்படும். தேவைப்பட்டால் எப்போது வேண்டுமானாலும் மீட்டெடுக்கலாம்."
         : "Selected customers will be moved to Archived Customers. Their order history, messages and payment records remain preserved and can be restored anytime.",
-      confirmLabel: isTamil ? `நீக்கு (${n})` : `Delete (${n})`,
+      confirmLabel: isTamil ? `காப்பகப்படுத்து (${n})` : `Move to Archived (${n})`,
       danger: true,
     });
     if (!ok) return;
@@ -401,7 +401,7 @@ export function CustomerTable({
             {canManage && !archived && (
               <button type="button" className="btn sm danger" disabled={pending} onClick={removeSelected}>
                 <Trash2 aria-hidden className="size-3.5 shrink-0" />
-                {isTamil ? "நீக்கு" : "Delete"}
+                {isTamil ? "காப்பகப்படுத்து" : "Archive"}
               </button>
             )}
             <button type="button" className="btn sm ghost" onClick={() => setPicked(new Set())}>

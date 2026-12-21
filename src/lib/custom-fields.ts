@@ -26,18 +26,41 @@ export const FIELD_TYPES: { id: CustomFieldType; label: string }[] = [
 
 export const MAX_FIELDS = 20;
 
-/** Lowercase keys reserved by Customer core columns and chatbot automation state. */
+/** Lowercase keys reserved by Customer core, consent, archive, and chatbot automation columns. */
 export const RESERVED_FIELD_KEYS = new Set([
   "id",
   "clientid",
+  "client_id",
   "phone",
   "phonenumber",
+  "phone_number",
   "optedout",
+  "opted_out",
   "optinsource",
+  "opt_in_source",
   "optinat",
+  "opt_in_at",
   "unreachable",
   "personid",
+  "person_id",
   "deletedat",
+  "deleted_at",
+  "deletedby",
+  "deleted_by",
+  "deletereason",
+  "delete_reason",
+  "chatarchivedat",
+  "chat_archived_at",
+  "chatarchivedby",
+  "chat_archived_by",
+  "chatarchivelabel",
+  "chat_archive_label",
+  "chatarchivekeeparchived",
+  "chat_archive_keep_archived",
+  "chatarchiveexcludeanalytics",
+  "chat_archive_exclude_analytics",
+  "chatarchiveexcludecampaigns",
+  "chat_archive_exclude_campaigns",
   "tags",
   "automation",
 ]);

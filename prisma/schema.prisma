@@ -1655,6 +1655,8 @@ model ImportBatch {
   overwriteNames   Boolean @default(false)
   overwriteAreas   Boolean @default(false)
   multiPhoneChoice String  @default("PRIMARY_ONLY") // "PRIMARY_ONLY" | "SEPARATE" | "LINKED"
+  archivedPolicy   String? // "KEEP_ARCHIVED" | "RESTORE_AND_UPDATE" | "SKIP_ARCHIVED"
+  commitSummary    Json? // Durable commit-time audit breakdown (counts, policy, actor, timestamp)
 
   // Worker Lease & Distributed Locking (No connection pool deadlocks)
   workerLeaseToken     String?

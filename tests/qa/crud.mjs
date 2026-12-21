@@ -86,8 +86,8 @@ await check("Customers", "Edit the customer; the form opens with the saved value
 await check("Customers", "Archive the customer from their profile (no orders)", async () => {
   const c = await db.customer.findFirstOrThrow({ where: { clientId: S.shopId, phone } });
   await go(manager, `/dashboard/customers/${c.id}`);
-  await manager.getByRole("button", { name: "Delete customer" }).first().click();
-  await manager.getByRole("alertdialog").getByRole("button", { name: "Delete Customer" }).click();
+  await manager.getByRole("button", { name: "Archive customer" }).first().click();
+  await manager.getByRole("alertdialog").getByRole("button", { name: "Move to Archived" }).click();
   await toast(manager, /Archived Customers/i);
   await manager.waitForURL(/\/dashboard\/customers(\?|$)/, { timeout: 15000 });
   const after = await db.customer.findUnique({ where: { id: c.id } });
@@ -99,8 +99,8 @@ await check("Customers", "Archiving a customer with orders preserves order/payme
   const c = await db.customer.findFirstOrThrow({ where: { clientId: S.shopId, name: "Meena Raj" } });
   const ordersBefore = await db.order.count({ where: { customerId: c.id } });
   await go(manager, `/dashboard/customers/${c.id}`);
-  await manager.getByRole("button", { name: "Delete customer" }).first().click();
-  await manager.getByRole("alertdialog").getByRole("button", { name: "Delete Customer" }).click();
+  await manager.getByRole("button", { name: "Archive customer" }).first().click();
+  await manager.getByRole("alertdialog").getByRole("button", { name: "Move to Archived" }).click();
   await toast(manager, /Archived Customers/i);
   await manager.waitForURL(/\/dashboard\/customers(\?|$)/, { timeout: 15000 });
   const after = await db.customer.findUnique({ where: { id: c.id } });

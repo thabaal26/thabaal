@@ -17,6 +17,7 @@ import {
 } from "@/components/icons";
 import { fieldKey, MAX_FIELDS } from "@/lib/custom-fields";
 import { useLanguage } from "@/lib/i18n/context";
+import type { ArchivedPolicy, ImportCommitSummary, ImportReconciliation } from "@/lib/import-engine";
 import {
   initImportSession,
   inspectImportBatch,
@@ -73,10 +74,11 @@ export function UniversalImportModal({
   });
   const [selectedExtraCols, setSelectedExtraCols] = useState<number[]>([]);
 
-  // Overwrite options
+  // Overwrite & archived customer options
   const [overwriteNames, setOverwriteNames] = useState(false);
   const [overwriteAreas, setOverwriteAreas] = useState(false);
   const [multiPhoneChoice, setMultiPhoneChoice] = useState<"PRIMARY_ONLY" | "HOLD">("PRIMARY_ONLY");
+  const [archivedPolicy, setArchivedPolicy] = useState<ArchivedPolicy>("KEEP_ARCHIVED");
 
   // Reconciliation Metrics & Progress
   const [metrics, setMetrics] = useState<{
@@ -88,6 +90,8 @@ export function UniversalImportModal({
     committedNew?: number;
     committedUpdated?: number;
   }>({ total: 0, valid: 0, invalid: 0, ambiguous: 0 });
+  const [reconciliation, setReconciliation] = useState<ImportReconciliation | null>(null);
+  const [commitSummary, setCommitSummary] = useState<ImportCommitSummary | null>(null);
 
   const [samples, setSamples] = useState<{
     valid: any[];
@@ -143,7 +147,10 @@ export function UniversalImportModal({
     setSelectedSheetIndex(0);
     setMapping({ phone: -1, name: -1, location: -1, region: -1, tags: -1, purchases: -1 });
     setSelectedExtraCols([]);
+    setArchivedPolicy("KEEP_ARCHIVED");
     setMetrics({ total: 0, valid: 0, invalid: 0, ambiguous: 0 });
+    setReconciliation(null);
+    setCommitSummary(null);
     setSamples({ valid: [], invalid: [], ambiguous: [] });
   }
 
@@ -295,15 +302,18 @@ export function UniversalImportModal({
           ambiguous: stageRes.data.ambiguous,
         });
 
-        // Fetch detailed preview samples
+        // Fetch live unique-phone reconciliation & preview samples
         const progressRes = await getImportBatchProgress(batchId);
-        if (progressRes.ok && progressRes.data) {
-          setSamples({
-            valid: progressRes.data.sampleValid || [],
-            invalid: progressRes.data.sampleInvalid || [],
-            ambiguous: progressRes.data.sampleAmbiguous || [],
-          });
+        if (!progressRes.ok || !progressRes.data) {
+          throw new Error(progressRes.message || (ta ? "மறுஆய்வு விவரங்களை ஏற்ற முடியவில்லை." : "Could not load import review summary."));
         }
+        setArchivedPolicy("KEEP_ARCHIVED");
+        setReconciliation(progressRes.data.reconciliation);
+        setSamples({
+          valid: progressRes.data.sampleValid || [],
+          invalid: progressRes.data.sampleInvalid || [],
+          ambiguous: progressRes.data.sampleAmbiguous || [],
+        });
 
         setStep("REVIEW");
       } catch (err: any) {
@@ -322,11 +332,12 @@ export function UniversalImportModal({
 
     startTransition(async () => {
       try {
-        const commitRes = await approveAndCommitBatch(batchId);
+        const commitRes = await approveAndCommitBatch(batchId, { archivedPolicy });
         if (!commitRes.ok || !commitRes.data) {
           throw new Error(commitRes.message || "Commit failed");
         }
 
+        setCommitSummary(commitRes.data);
         setMetrics((prev) => ({
           ...prev,
           committedNew: commitRes.data?.committedNew ?? 0,
@@ -706,167 +717,480 @@ export function UniversalImportModal({
           </div>
         )}
 
-        {/* STEP 4: RECONCILIATION LEDGER & AMBIGUOUS RESOLUTION */}
-        {step === "REVIEW" && (
-          <div className="space-y-4 text-xs">
-            {/* 100% MECE Row Accounting Ledger */}
-            <div className="rounded-card border border-line bg-panel p-4 space-y-3">
-              <p className="font-semibold text-ink text-sm flex items-center justify-between">
-                <span>{ta ? "முழுமையான வரிசை கணக்கீடு (100% MECE Ledger)" : "100% MECE Row Reconciliation Ledger"}</span>
-                <Badge tone="blue">{metrics.total.toLocaleString()} rows inspected</Badge>
-              </p>
+        {/* STEP 4: RECONCILIATION SUMMARY & ARCHIVED CUSTOMER POLICY */}
+        {step === "REVIEW" && (() => {
+          const rec = reconciliation;
+          const totalRows = rec?.totalRows ?? metrics.total;
+          const newCount = rec?.newCount ?? metrics.valid;
+          const activeExisting = rec?.activeExistingCount ?? 0;
+          const archivedExisting = rec?.archivedExistingCount ?? 0;
+          const invalidRows = rec?.invalidRows ?? metrics.invalid;
+          const ambiguousRows = rec?.ambiguousRows ?? metrics.ambiguous;
+          const duplicateRows = rec?.duplicatePhoneRows ?? 0;
+          const duplicateConflicts = rec?.duplicateConflictRows ?? 0;
+          const actionableCount =
+            newCount + activeExisting + (archivedPolicy === "SKIP_ARCHIVED" ? 0 : archivedExisting);
 
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                <div className="rounded-card border border-emerald-500/30 bg-emerald-500/10 p-2.5">
-                  <p className="text-muted text-[11px]">{ta ? "செல்லுபடியாகும் எண்கள்" : "Valid Candidates"}</p>
-                  <p className="text-base font-bold text-emerald-700 dark:text-emerald-400">
-                    {metrics.valid.toLocaleString()}
-                  </p>
+          const commitLabel =
+            archivedExisting > 0 && archivedPolicy === "RESTORE_AND_UPDATE"
+              ? ta
+                ? `${archivedExisting.toLocaleString()} பேரை மீட்டெடுத்து சேமி (${actionableCount.toLocaleString()})`
+                : `Restore ${archivedExisting.toLocaleString()} & Save (${actionableCount.toLocaleString()})`
+              : archivedExisting > 0 && archivedPolicy === "SKIP_ARCHIVED"
+              ? ta
+                ? `${actionableCount.toLocaleString()} பேரைச் சேமி (${archivedExisting.toLocaleString()} காப்பகத்தைத் தவிர்)`
+                : `Save ${actionableCount.toLocaleString()} (Skip ${archivedExisting.toLocaleString()} Archived)`
+              : ta
+              ? `${actionableCount.toLocaleString()} வாடிக்கையாளர்களை இறக்குமதி செய்`
+              : `Approve & Import ${actionableCount.toLocaleString()} Customers`;
+
+          return (
+            <div className="space-y-4 text-xs">
+              {/* Unique-phone review counts */}
+              <div className="rounded-card border border-line bg-panel p-4 space-y-3">
+                <p className="font-semibold text-ink text-sm flex flex-wrap items-center justify-between gap-2">
+                  <span>{ta ? "இறக்குமதி சரிபார்ப்பு சுருக்கம்" : "Import Review Summary"}</span>
+                  <Badge tone="blue">
+                    {ta
+                      ? `${totalRows.toLocaleString()} வரிசைகள் சரிபார்க்கப்பட்டன`
+                      : `${totalRows.toLocaleString()} rows checked`}
+                  </Badge>
+                </p>
+
+                <div className={ta ? "grid grid-cols-2 gap-2" : "grid grid-cols-2 sm:grid-cols-4 gap-2"}>
+                  <div className="flex flex-col justify-between rounded-card border border-emerald-500/30 bg-emerald-500/10 p-2.5">
+                    <p className="text-muted text-[11px] leading-tight">{ta ? "புதிய வாடிக்கையாளர்கள்" : "New"}</p>
+                    <p className="mt-1 text-base font-bold text-emerald-700 dark:text-emerald-400">
+                      {newCount.toLocaleString()}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col justify-between rounded-card border border-sky-500/30 bg-sky-500/10 p-2.5">
+                    <p className="text-muted text-[11px] leading-tight">{ta ? "செயலில் உள்ளோர்" : "Active"}</p>
+                    <p className="mt-1 text-base font-bold text-sky-700 dark:text-sky-400">
+                      {activeExisting.toLocaleString()}
+                    </p>
+                  </div>
+
+                  <div
+                    className={`flex flex-col justify-between rounded-card border p-2.5 ${
+                      archivedExisting > 0
+                        ? "border-amber-500/50 bg-amber-500/15"
+                        : "border-line bg-sunken"
+                    }`}
+                  >
+                    <p className="text-muted text-[11px] leading-tight">{ta ? "காப்பகத்தில்" : "Archived"}</p>
+                    <p
+                      className={`mt-1 text-base font-bold ${
+                        archivedExisting > 0 ? "text-amber-700 dark:text-amber-300" : "text-ink"
+                      }`}
+                    >
+                      {archivedExisting.toLocaleString()}
+                    </p>
+                  </div>
+
+                  <div className="flex flex-col justify-between rounded-card border border-rose-500/30 bg-rose-500/10 p-2.5">
+                    <p className="text-muted text-[11px] leading-tight">{ta ? "தவறான எண்கள்" : "Invalid"}</p>
+                    <p className="mt-1 text-base font-bold text-rose-700 dark:text-rose-400">
+                      {invalidRows.toLocaleString()}
+                    </p>
+                  </div>
                 </div>
 
-                <div className="rounded-card border border-amber-500/30 bg-amber-500/10 p-2.5">
-                  <p className="text-muted text-[11px]">{ta ? "பல எண்கள் உள்ளவை" : "Multi-Phone Rows"}</p>
-                  <p className="text-base font-bold text-amber-700 dark:text-amber-400">
-                    {metrics.ambiguous.toLocaleString()}
-                  </p>
-                </div>
-
-                <div className="rounded-card border border-rose-500/30 bg-rose-500/10 p-2.5">
-                  <p className="text-muted text-[11px]">{ta ? "பிழையான எண்கள்" : "Invalid Numbers"}</p>
-                  <p className="text-base font-bold text-rose-700 dark:text-rose-400">
-                    {metrics.invalid.toLocaleString()}
-                  </p>
-                </div>
-
-                <div className="rounded-card border border-line bg-sunken p-2.5">
-                  <p className="text-muted text-[11px]">{ta ? "இணைக்கப்படும் மொத்த நபர்கள்" : "Ready to Ingest"}</p>
-                  <p className="text-base font-bold text-ink">
-                    {metrics.valid.toLocaleString()}
-                  </p>
-                </div>
+                {(duplicateRows > 0 || ambiguousRows > 0 || (rec?.activeChatArchivedCount ?? 0) > 0) && (
+                  <div className="flex flex-wrap gap-2 pt-1 text-[11px]">
+                    {duplicateRows > 0 && (
+                      <span className="inline-flex items-center rounded-full bg-neutral-bg px-2.5 py-0.5 font-semibold text-neutral ring-1 ring-inset ring-neutral-border">
+                        {ta
+                          ? `${duplicateRows.toLocaleString()} இரட்டை வரிசை${duplicateRows === 1 ? "" : "கள்"} இணைக்கப்படும்${
+                              duplicateConflicts > 0 ? ` (${duplicateConflicts} வேறுபாடு)` : ""
+                            }`
+                          : `${duplicateRows.toLocaleString()} duplicate row${duplicateRows === 1 ? "" : "s"} merged${
+                              duplicateConflicts > 0 ? ` (${duplicateConflicts} with differing details)` : ""
+                            }`}
+                      </span>
+                    )}
+                    {ambiguousRows > 0 && (
+                      <span className="inline-flex items-center rounded-full bg-warning-bg px-2.5 py-0.5 font-semibold text-warning ring-1 ring-inset ring-warning-border">
+                        {ta
+                          ? `${ambiguousRows.toLocaleString()} பல எண் வரிசைகள்`
+                          : `${ambiguousRows.toLocaleString()} multi-phone row${ambiguousRows === 1 ? "" : "s"}`}
+                      </span>
+                    )}
+                    {(rec?.activeChatArchivedCount ?? 0) > 0 && (
+                      <span className="inline-flex items-center rounded-full bg-neutral-bg px-2.5 py-0.5 font-semibold text-neutral ring-1 ring-inset ring-neutral-border">
+                        {ta
+                          ? `${(rec?.activeChatArchivedCount ?? 0).toLocaleString()} செயலில் உள்ளோர் (சாட் காப்பகத்தில்)`
+                          : `${(rec?.activeChatArchivedCount ?? 0).toLocaleString()} active with archived chat`}
+                      </span>
+                    )}
+                  </div>
+                )}
               </div>
-            </div>
 
-            {/* Ambiguous Multi-Phone Handling Choice */}
-            {metrics.ambiguous > 0 && (
-              <div className="rounded-card border border-amber-500/35 bg-amber-500/10 p-3 space-y-2">
-                <p className="font-semibold text-ink flex items-center gap-1.5">
-                  <AlertCircle className="size-4 text-amber-600 shrink-0" />
-                  {ta
-                    ? `${metrics.ambiguous} வரிசைகளில் ஒன்றுக்கு மேற்பட்ட எண்கள் உள்ளன ("98653 10945 / 90805 53061")`
-                    : `${metrics.ambiguous} rows contain multiple phone numbers in a single cell`}
-                </p>
-                <p className="text-muted">
-                  {ta
-                    ? "இவற்றை எவ்வாறு கையாள விரும்புகிறீர்கள்?"
-                    : "How would you like to process these multi-phone records?"}
-                </p>
-                <div className="space-y-1.5">
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="multiphone-choice"
-                      checked={multiPhoneChoice === "PRIMARY_ONLY"}
-                      onChange={() => setMultiPhoneChoice("PRIMARY_ONLY")}
-                    />
-                    <span>
-                      {ta
-                        ? "முதல் சரியான எண்ணை முதன்மை வாடிக்கையாளராக சேர்க்கவும் (பாதுகாப்பானது)"
-                        : "Ingest the first valid number as the customer's active WhatsApp phone"}
-                    </span>
-                  </label>
-                  <label className="flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="radio"
-                      name="multiphone-choice"
-                      checked={multiPhoneChoice === "HOLD"}
-                      onChange={() => setMultiPhoneChoice("HOLD")}
-                    />
-                    <span>
-                      {ta
-                        ? "நிலுவையில் வைத்து பின்னர் ஒருவரேவா அல்லது இருவரா என உறுதிப்படுத்தவும்"
-                        : "Hold in Pending Customers list for manual verification"}
-                    </span>
-                  </label>
-                </div>
-              </div>
-            )}
-
-            {/* Sample Preview Tables */}
-            {samples.valid.length > 0 && (
-              <div className="space-y-1.5">
-                <p className="font-semibold text-ink text-[11px] text-muted">
-                  {ta ? "செல்லுபடியாகும் பதிவுகளின் மாதிரி:" : "Sample Valid Records:"}
-                </p>
-                <div className="rounded-card border border-line divide-y divide-line overflow-hidden">
-                  {samples.valid.slice(0, 3).map((r, i) => (
-                    <div key={i} className="flex justify-between p-2 bg-panel">
-                      <span className="font-medium text-ink">{r.name || "(No Name)"}</span>
-                      <span className="font-mono text-muted">+{r.normalizedPhone}</span>
-                      <span className="text-muted">{r.location || "—"}</span>
+              {/* Prominent Archived Customers Notice & Explicit Choice */}
+              {archivedExisting > 0 && (
+                <div className="rounded-card border border-amber-500/50 bg-amber-500/10 p-4 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                    <div className="space-y-1">
+                      <p className="font-semibold text-ink text-sm">
+                        {ta
+                          ? `${archivedExisting.toLocaleString()} வாடிக்கையாளர்${archivedExisting === 1 ? "" : "கள்"} தற்போது காப்பகத்தில் (Archived) உள்ள${archivedExisting === 1 ? "ார்" : "னர்"}`
+                          : `${archivedExisting.toLocaleString()} customer${archivedExisting === 1 ? " is" : "s are"} currently in Archived Customers`}
+                      </p>
+                      <p className="text-muted">
+                        {ta
+                          ? "முன்பு நீக்கப்பட்ட (காப்பகப்படுத்தப்பட்ட) வாடிக்கையாளர்களை மீட்டெடுக்காத வரை, அவர்கள் உங்கள் செயலில் உள்ள பட்டியலிலோ பிரச்சார டேக்குகளிலோ காட்டமாட்டார்கள்."
+                          : "These customers were previously archived. They will not appear in your active list or campaign tag filters unless you restore them."}
+                      </p>
                     </div>
-                  ))}
-                </div>
-              </div>
-            )}
+                  </div>
 
-            <div className="flex justify-between gap-2 pt-2">
-              <Button type="button" variant="ghost" onClick={handleClose}>
-                {ta ? "ரத்துசெய்" : "Cancel"}
-              </Button>
-              <Button
-                type="button"
-                disabled={metrics.valid === 0 || isPending}
-                loading={isPending}
-                onClick={handleApproveCommit}
-              >
-                <Check aria-hidden className="size-4 shrink-0" />
-                {ta
-                  ? `${metrics.valid.toLocaleString()} வாடிக்கையாளர்களை இறக்குமதி செய்`
-                  : `Approve & Ingest ${metrics.valid.toLocaleString()} Customers`}
-              </Button>
+                  {((rec?.archivedOptedOutCount ?? 0) > 0 ||
+                    (rec?.archivedUnreachableCount ?? 0) > 0 ||
+                    (rec?.archivedChatCount ?? 0) > 0) && (
+                    <div className="space-y-1">
+                      <p className="text-[11px] font-medium text-muted">
+                        {ta
+                          ? `இந்த ${archivedExisting.toLocaleString()} காப்பகப் பதிவுகளில் (ஒன்றுடன் ஒன்று பொருந்தக்கூடும்):`
+                          : `Inside these ${archivedExisting.toLocaleString()} archived records (counts may overlap):`}
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {(rec?.archivedOptedOutCount ?? 0) > 0 && (
+                          <Badge tone="red">
+                            {ta
+                              ? `விலகியோர்: ${rec!.archivedOptedOutCount.toLocaleString()}`
+                              : `Opted out: ${rec!.archivedOptedOutCount.toLocaleString()}`}
+                          </Badge>
+                        )}
+                        {(rec?.archivedUnreachableCount ?? 0) > 0 && (
+                          <Badge tone="amber">
+                            {ta
+                              ? `அடைய முடியாதோர்: ${rec!.archivedUnreachableCount.toLocaleString()}`
+                              : `Unreachable: ${rec!.archivedUnreachableCount.toLocaleString()}`}
+                          </Badge>
+                        )}
+                        {(rec?.archivedChatCount ?? 0) > 0 && (
+                          <Badge tone="gray">
+                            {ta
+                              ? `சாட் காப்பகத்தில்: ${rec!.archivedChatCount.toLocaleString()}`
+                              : `Chat archived: ${rec!.archivedChatCount.toLocaleString()}`}
+                          </Badge>
+                        )}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Masked sample of archived matches */}
+                  {(rec?.archivedSamples?.length ?? 0) > 0 && (
+                    <div className="rounded-card border border-amber-500/30 bg-panel divide-y divide-line overflow-hidden">
+                      {rec!.archivedSamples.slice(0, 5).map((sample, idx) => (
+                        <div key={idx} className="flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5 text-[11px]">
+                          <span className="font-medium text-ink">{sample.name}</span>
+                          <span className="font-mono text-muted">{sample.maskedPhone}</span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            {sample.deletedAt && (
+                              <span className="text-muted">
+                                {new Date(sample.deletedAt).toLocaleDateString("en-IN", { day: "2-digit", month: "short" })}
+                              </span>
+                            )}
+                            {sample.optedOut && <Badge tone="red">{ta ? "விலகினார்" : "Opted out"}</Badge>}
+                            {sample.unreachable && <Badge tone="amber">{ta ? "அடைய முடியாது" : "Unreachable"}</Badge>}
+                            {sample.chatArchived && <Badge tone="gray">{ta ? "சாட் காப்பகம்" : "Chat archived"}</Badge>}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* 3 explicit choices */}
+                  <div className="space-y-2 pt-1">
+                    <p className="font-semibold text-ink">
+                      {ta ? "இவர்களை என்ன செய்ய விரும்புகிறீர்கள்?" : "How would you like to handle archived customers?"}
+                    </p>
+
+                    <label className="flex items-start gap-2.5 rounded-card border border-line bg-panel p-2.5 cursor-pointer hover:border-line-strong">
+                      <input
+                        type="radio"
+                        className="mt-0.5"
+                        name="archived-policy"
+                        value="KEEP_ARCHIVED"
+                        checked={archivedPolicy === "KEEP_ARCHIVED"}
+                        onChange={() => setArchivedPolicy("KEEP_ARCHIVED")}
+                      />
+                      <div>
+                        <p className="font-semibold text-ink">
+                          {ta
+                            ? "காப்பகத்திலேயே வைத்திருந்து தகவல்களைப் புதுப்பி (பரிந்துரைக்கப்படுகிறது)"
+                            : "Keep in Archived & update details (Recommended)"}
+                        </p>
+                        <p className="text-muted text-[11px]">
+                          {ta
+                            ? "புதிய டேக்குகள் மற்றும் விவரங்கள் சேர்க்கப்படும்; வாடிக்கையாளர்கள் காப்பகப் பகுதியிலேயே பாதுகாப்பாக இருப்பார்கள்."
+                            : "Safely adds new tags and details while keeping these profiles in Archived Customers."}
+                        </p>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 rounded-card border border-line bg-panel p-2.5 cursor-pointer hover:border-line-strong">
+                      <input
+                        type="radio"
+                        className="mt-0.5"
+                        name="archived-policy"
+                        value="RESTORE_AND_UPDATE"
+                        checked={archivedPolicy === "RESTORE_AND_UPDATE"}
+                        onChange={() => setArchivedPolicy("RESTORE_AND_UPDATE")}
+                      />
+                      <div>
+                        <p className="font-semibold text-ink">
+                          {ta
+                            ? "செயலில் உள்ள பட்டியலுக்கு மீட்டெடுத்து புதுப்பி"
+                            : "Restore to Active & update"}
+                        </p>
+                        <p className="text-muted text-[11px]">
+                          {ta
+                            ? "இவர்களை மீண்டும் செயலில் உள்ள வாடிக்கையாளர் பட்டியலுக்குக் கொண்டுவந்து, வடிகட்டிகள் மற்றும் பிரச்சார டேக்குகளில் காட்டும்."
+                            : "Moves these customers back to your active list so they appear in filters and campaign tag audiences."}
+                        </p>
+                      </div>
+                    </label>
+
+                    <label className="flex items-start gap-2.5 rounded-card border border-line bg-panel p-2.5 cursor-pointer hover:border-line-strong">
+                      <input
+                        type="radio"
+                        className="mt-0.5"
+                        name="archived-policy"
+                        value="SKIP_ARCHIVED"
+                        checked={archivedPolicy === "SKIP_ARCHIVED"}
+                        onChange={() => setArchivedPolicy("SKIP_ARCHIVED")}
+                      />
+                      <div>
+                        <p className="font-semibold text-ink">
+                          {ta
+                            ? "காப்பக வாடிக்கையாளர்களைத் தவிர்"
+                            : "Skip archived customers"}
+                        </p>
+                        <p className="text-muted text-[11px]">
+                          {ta
+                            ? "காப்பகப் பதிவுகளில் எந்த மாற்றமும் செய்யப்படாது. புதிய மற்றும் செயலில் உள்ளோர் மட்டுமே புதுப்பிக்கப்படுவர்."
+                            : "Leaves archived records completely untouched. Only new and active customers will be saved."}
+                        </p>
+                      </div>
+                    </label>
+                  </div>
+
+                  <p className="rounded-card border border-line bg-panel/70 px-2.5 py-2 text-[11px] text-muted">
+                    {ta
+                      ? "பாதுகாப்புக் குறிப்பு: வாடிக்கையாளரை மீட்டெடுத்தாலும், விலகிய (Opted-out) அல்லது அடைய முடியாத எண்கள் மீண்டும் சந்தாவில் சேர்க்கப்பட மாட்டா. அவர்களின் ஒப்புதல் நிலை எப்போதும் பாதுகாக்கப்படும்."
+                      : "Safety note: Restoring a customer does NOT re-subscribe opted-out or unreachable numbers. Existing consent and opt-out settings are always protected."}
+                  </p>
+                </div>
+              )}
+
+              {/* Ambiguous Multi-Phone Handling Choice */}
+              {ambiguousRows > 0 && (
+                <div className="rounded-card border border-amber-500/35 bg-amber-500/10 p-3 space-y-2">
+                  <p className="font-semibold text-ink flex items-center gap-1.5">
+                    <AlertCircle className="size-4 text-amber-600 shrink-0" />
+                    {ta
+                      ? `${ambiguousRows} வரிசைகளில் ஒன்றுக்கு மேற்பட்ட எண்கள் உள்ளன ("98653 10945 / 90805 53061")`
+                      : `${ambiguousRows} rows contain multiple phone numbers in a single cell`}
+                  </p>
+                  <p className="text-muted">
+                    {ta
+                      ? "இவற்றை எவ்வாறு கையாள விரும்புகிறீர்கள்?"
+                      : "How would you like to process these multi-phone records?"}
+                  </p>
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="multiphone-choice"
+                        checked={multiPhoneChoice === "PRIMARY_ONLY"}
+                        onChange={() => setMultiPhoneChoice("PRIMARY_ONLY")}
+                      />
+                      <span>
+                        {ta
+                          ? "முதல் சரியான எண்ணை முதன்மை வாடிக்கையாளராக சேர்க்கவும் (பாதுகாப்பானது)"
+                          : "Ingest the first valid number as the customer's active WhatsApp phone"}
+                      </span>
+                    </label>
+                    <label className="flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="radio"
+                        name="multiphone-choice"
+                        checked={multiPhoneChoice === "HOLD"}
+                        onChange={() => setMultiPhoneChoice("HOLD")}
+                      />
+                      <span>
+                        {ta
+                          ? "நிலுவையில் வைத்து பின்னர் ஒருவரேவா அல்லது இருவரா என உறுதிப்படுத்தவும்"
+                          : "Hold in Pending Customers list for manual verification"}
+                      </span>
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {/* Sample Preview Tables */}
+              {samples.valid.length > 0 && (
+                <div className="space-y-1.5">
+                  <p className="font-semibold text-[11px] text-muted">
+                    {ta ? "செல்லுபடியாகும் பதிவுகளின் மாதிரி:" : "Sample Valid Records:"}
+                  </p>
+                  <div className="rounded-card border border-line divide-y divide-line overflow-hidden">
+                    {samples.valid.slice(0, 3).map((r, i) => (
+                      <div key={i} className="flex justify-between p-2 bg-panel">
+                        <span className="font-medium text-ink">{r.name || "(No Name)"}</span>
+                        <span className="font-mono text-muted">+{r.normalizedPhone}</span>
+                        <span className="text-muted">{r.location || "—"}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {actionableCount === 0 && (
+                <p className="text-[11px] text-amber-700 dark:text-amber-300">
+                  {ta
+                    ? "இறக்குமதி செய்ய எந்தப் பதிவும் தேர்ந்தெடுக்கப்படவில்லை. காப்பக வாடிக்கையாளர்களை மீட்டெடுக்க அல்லது புதுப்பிக்க மேலே வேறு விருப்பத்தைத் தேர்வு செய்யவும்."
+                    : "No records remain to import with the current choice. Pick Keep in Archived or Restore to Active above to continue."}
+                </p>
+              )}
+
+              <div className="flex flex-wrap justify-between gap-2 pt-2">
+                <Button type="button" variant="ghost" onClick={handleClose}>
+                  {ta ? "ரத்துசெய்" : "Cancel"}
+                </Button>
+                <Button
+                  type="button"
+                  disabled={actionableCount === 0 || isPending}
+                  loading={isPending}
+                  onClick={handleApproveCommit}
+                >
+                  <Check aria-hidden className="size-4 shrink-0" />
+                  {commitLabel}
+                </Button>
+              </div>
             </div>
-          </div>
-        )}
+          );
+        })()}
 
         {/* STEP 5: COMMITTING SPINNER */}
         {step === "COMMITTING" && (
           <div className="py-12 text-center space-y-3">
             <Loader2 className="size-8 animate-spin mx-auto text-brand-deep" />
             <p className="font-semibold text-ink text-sm">
-              {ta ? "வாடிக்கையாளர் பட்டியலில் இணைக்கப்படுகிறது..." : "Ingesting into production Customer directory..."}
+              {ta ? "வாடிக்கையாளர் பட்டியலில் இணைக்கப்படுகிறது..." : "Saving to your Customer directory..."}
             </p>
             <p className="text-xs text-muted max-w-sm mx-auto">
               {ta
-                ? "அதிவேக SQL மூலம் பதிவுகள் சேர்க்கப்படுகின்றன. விலகிய வாடிக்கையாளர்கள் மற்றும் ஒப்புதல்கள் பாதுகாக்கப்படுகின்றன."
-                : "Executing high-speed set-based SQL upserts. Preserving opt-out states, consent history, and tag unions."}
+                ? "பதிவுகள் பாதுகாப்பாகச் சேமிக்கப்படுகின்றன. விலகிய வாடிக்கையாளர்கள் மற்றும் ஒப்புதல் நிலைகள் மாற்றப்படாமல் பாதுகாக்கப்படுகின்றன."
+                : "Updating records safely. Opt-out preferences, consent history, and existing tags are protected."}
             </p>
           </div>
         )}
 
         {/* STEP 6: DONE CONFIRMATION */}
-        {step === "DONE" && (
-          <div className="py-8 text-center space-y-4 text-xs">
-            <div className="size-12 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 mx-auto flex items-center justify-center">
-              <Check className="size-6" />
+        {step === "DONE" && (() => {
+          const sum = commitSummary;
+          const firstTag = tags
+            .split(",")
+            .map((t) => t.trim())
+            .filter(Boolean)[0];
+          const customersHref = firstTag
+            ? `/dashboard/customers?tag=${encodeURIComponent(firstTag)}`
+            : "/dashboard/customers";
+          const hasArchivedLeft = (sum?.keptArchivedCount ?? 0) > 0 || (sum?.skippedArchivedCount ?? 0) > 0;
+          const navigateAfterClose = (href: string) => {
+            resetState();
+            onClose();
+            router.push(href);
+          };
+
+          return (
+            <div className="py-6 text-center space-y-4 text-xs">
+              <div className="size-12 rounded-full bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 mx-auto flex items-center justify-center">
+                <Check className="size-6" />
+              </div>
+              <div>
+                <p className="font-bold text-ink text-base">
+                  {ta ? "இறக்குமதி வெற்றிகரமாக முடிந்தது!" : "Import Completed Successfully!"}
+                </p>
+                <p className="text-muted mt-1">
+                  {(() => {
+                    const nNew = sum?.committedNew ?? metrics.committedNew ?? 0;
+                    const nUpd = sum?.committedUpdated ?? metrics.committedUpdated ?? 0;
+                    return ta
+                      ? `${nNew.toLocaleString()} புதிய வாடிக்கையாளர்${nNew === 1 ? "" : "கள்"} சேர்க்கப்பட்ட${nNew === 1 ? "ார்" : "னர்"}. ${nUpd.toLocaleString()} பதிவு${nUpd === 1 ? "" : "கள்"} புதுப்பிக்கப்பட்ட${nUpd === 1 ? "து" : "ன"}.`
+                      : `${nNew.toLocaleString()} new customer${nNew === 1 ? "" : "s"} added. ${nUpd.toLocaleString()} existing record${nUpd === 1 ? "" : "s"} updated.`;
+                  })()}
+                </p>
+              </div>
+
+              {sum && (
+                <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-left">
+                  <div className="flex flex-col justify-between rounded-card border border-line bg-panel p-2.5">
+                    <p className="text-[11px] text-muted leading-tight">{ta ? "புதிதாகச் சேர்க்கப்பட்டோர்" : "New Added"}</p>
+                    <p className="mt-1 text-sm font-bold text-emerald-700 dark:text-emerald-400">{sum.committedNew.toLocaleString()}</p>
+                  </div>
+                  <div className="flex flex-col justify-between rounded-card border border-line bg-panel p-2.5">
+                    <p className="text-[11px] text-muted leading-tight">{ta ? "செயலில் புதுப்பிக்கப்பட்டோர்" : "Active Updated"}</p>
+                    <p className="mt-1 text-sm font-bold text-sky-700 dark:text-sky-400">{sum.activeUpdatedCount.toLocaleString()}</p>
+                  </div>
+                  <div className="flex flex-col justify-between rounded-card border border-line bg-panel p-2.5">
+                    <p className="text-[11px] text-muted leading-tight">{ta ? "மீட்டெடுக்கப்பட்டோர்" : "Restored"}</p>
+                    <p className="mt-1 text-sm font-bold text-ink">{sum.restoredCount.toLocaleString()}</p>
+                  </div>
+                  {sum.keptArchivedCount > 0 && (
+                    <div className="flex flex-col justify-between rounded-card border border-amber-500/40 bg-amber-500/10 p-2.5">
+                      <p className="text-[11px] text-muted leading-tight">{ta ? "காப்பகத்திலேயே உள்ளோர்" : "Kept in Archived"}</p>
+                      <p className="mt-1 text-sm font-bold text-amber-700 dark:text-amber-300">{sum.keptArchivedCount.toLocaleString()}</p>
+                    </div>
+                  )}
+                  {sum.skippedArchivedCount > 0 && (
+                    <div className="flex flex-col justify-between rounded-card border border-amber-500/40 bg-amber-500/10 p-2.5">
+                      <p className="text-[11px] text-muted leading-tight">{ta ? "தவிர்க்கப்பட்ட காப்பகம்" : "Skipped Archived"}</p>
+                      <p className="mt-1 text-sm font-bold text-amber-700 dark:text-amber-300">{sum.skippedArchivedCount.toLocaleString()}</p>
+                    </div>
+                  )}
+                  {sum.optedOutPreservedCount > 0 && (
+                    <div className="flex flex-col justify-between rounded-card border border-line bg-panel p-2.5">
+                      <p className="text-[11px] text-muted leading-tight">{ta ? "பாதுகாக்கப்பட்ட விலகியோர்" : "Opted-Out Protected"}</p>
+                      <p className="mt-1 text-sm font-bold text-ink">{sum.optedOutPreservedCount.toLocaleString()}</p>
+                    </div>
+                  )}
+                  {sum.duplicatePhoneRows > 0 && (
+                    <div className="flex flex-col justify-between rounded-card border border-line bg-panel p-2.5">
+                      <p className="text-[11px] text-muted leading-tight">{ta ? "இணைக்கப்பட்ட இரட்டைகள்" : "Duplicates Merged"}</p>
+                      <p className="mt-1 text-sm font-bold text-ink">{sum.duplicatePhoneRows.toLocaleString()}</p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap justify-center gap-2 pt-2">
+                {hasArchivedLeft && (
+                  <Button type="button" variant="secondary" onClick={() => navigateAfterClose("/dashboard/customers?tab=archived")}>
+                    <RefreshCw aria-hidden className="size-3.5 shrink-0" />
+                    {ta ? "காப்பக வாடிக்கையாளர்களைப் பார்" : "View Archived Customers"}
+                  </Button>
+                )}
+                <Button type="button" variant="secondary" onClick={() => navigateAfterClose(customersHref)}>
+                  <UsersRound aria-hidden className="size-3.5 shrink-0" />
+                  {ta ? "வாடிக்கையாளர்களைப் பார்" : "View Imported Customers"}
+                </Button>
+                <Button type="button" variant="secondary" onClick={() => navigateAfterClose("/dashboard/campaigns/new")}>
+                  {ta ? "பிரச்சாரம் தொடங்கு" : "Create Campaign"}
+                </Button>
+                <Button type="button" onClick={handleClose}>
+                  {ta ? "முடிந்தது" : "Done"}
+                </Button>
+              </div>
             </div>
-            <div>
-              <p className="font-bold text-ink text-base">
-                {ta ? "இறக்குமதி வெற்றிகரமாக முடிந்தது!" : "Import Completed Successfully!"}
-              </p>
-              <p className="text-muted mt-1">
-                {ta
-                  ? `${metrics.committedNew ?? metrics.valid} புதிய வாடிக்கையாளர்கள் சேர்க்கப்பட்டனர். ${metrics.committedUpdated ?? 0} பதிவுகள் புதுப்பிக்கப்பட்டன.`
-                  : `${metrics.committedNew ?? metrics.valid} new customers added. ${metrics.committedUpdated ?? 0} existing records updated.`}
-              </p>
-            </div>
-            <div className="pt-2">
-              <Button type="button" onClick={handleClose}>
-                {ta ? "முடிந்தது" : "Done"}
-              </Button>
-            </div>
-          </div>
-        )}
+          );
+        })()}
       </div>
     </Sheet>
   );
