@@ -1972,9 +1972,17 @@ export async function processBotActionOutbox(
       where: { jobId, status: { in: ["PENDING", "DISPATCHING"] } },
     });
     if (remaining === 0) {
+      const [unknownCount, failedCount] = await Promise.all([
+        db.botActionOutbox.count({ where: { jobId, status: "UNKNOWN" } }),
+        db.botActionOutbox.count({ where: { jobId, status: "FAILED" } }),
+      ]);
+      const summaryErr =
+        unknownCount > 0 || failedCount > 0
+          ? `${unknownCount > 0 ? `${unknownCount} UNKNOWN` : ""}${unknownCount > 0 && failedCount > 0 ? ", " : ""}${failedCount > 0 ? `${failedCount} FAILED` : ""} outbox action(s); reconcile before retry`
+          : null;
       const res = await db.botScheduledJob.updateMany({
         where: { id: jobId, status: "OUTBOX_PENDING" },
-        data: { status: "COMPLETED", leaseUntil: null },
+        data: { status: "COMPLETED", leaseUntil: null, lastError: summaryErr },
       });
       jobsCompleted += res.count;
     }

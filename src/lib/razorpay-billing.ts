@@ -602,9 +602,10 @@ export async function processPendingRazorpayCancellations(
     const nextRetryAt = new Date(now.getTime() + backoffMs);
 
     try {
-      // Always fetch authoritative Razorpay status when state is uncertain or paused
+      // Always fetch authoritative Razorpay status on retries, uncertain states, or paused subscriptions
+      // so state transitions (e.g. created -> active, or cancelled externally) are honored before POST /cancel.
       let liveStatus = rec.status;
-      if (rec.cancelStatus === "CANCEL_UNKNOWN" || rec.status === "paused") {
+      if (rec.cancelStatus === "CANCEL_UNKNOWN" || rec.cancelStatus === "RETRY_PENDING" || rec.status === "paused") {
         const fetched = await rzp<RzpSubscription>("GET", `/subscriptions/${rec.rzpId}`);
         liveStatus = fetched.status;
         if (["cancelled", "completed", "expired"].includes(liveStatus)) {

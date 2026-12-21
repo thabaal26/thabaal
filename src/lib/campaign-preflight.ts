@@ -11,7 +11,7 @@ import { planCapacityBlock } from "./subscription";
 import { canSendLiveOutbound } from "./workspace-guard";
 import { resolveTenantReadiness } from "./tenant-activation";
 import { readPhones, normalizePhone } from "./phone";
-import { cleanSegments } from "./engagement-segments";
+import { cleanSegments, segmentCustomerIds } from "./engagement-segments";
 import { SKIP_CODES, SKIP_DAYS } from "./held";
 import { INACTIVE_TAG, TEST_TAG } from "./schedule";
 import { notOpeningOffers } from "./engagement";
@@ -559,6 +559,12 @@ export async function partitionAudienceDetailed(
     };
   }
 
+  const cleanedSegments = isCohortFrozen ? [] : cleanSegments(people.segments);
+  const segmentIds = cleanedSegments.length ? await segmentCustomerIds(clientId, cleanedSegments) : null;
+  const segmentedBase: Prisma.CustomerWhereInput = segmentIds
+    ? { AND: [audienceBase, { id: { in: segmentIds } }] }
+    : audienceBase;
+
   const rawWhere: Prisma.CustomerWhereInput = isCohortFrozen && people.includeIds?.length
     ? {
         AND: [
@@ -568,7 +574,7 @@ export async function partitionAudienceDetailed(
       }
     : {
         AND: [
-          people.includeIds?.length ? { OR: [audienceBase, { id: { in: people.includeIds }, clientId, deletedAt: null }] } : audienceBase,
+          people.includeIds?.length ? { OR: [segmentedBase, { id: { in: people.includeIds }, clientId, deletedAt: null }] } : segmentedBase,
           ...(people.excludeIds?.length ? [{ id: { notIn: people.excludeIds } }] : []),
         ],
       };

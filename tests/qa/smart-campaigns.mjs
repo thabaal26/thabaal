@@ -36,7 +36,7 @@ async function as(role, viewport = { width: 1366, height: 860 }) {
   return p;
 }
 const go = (p, path) => p.goto(BASE + path, { waitUntil: "networkidle", timeout: 60000 });
-const num = (t) => Number(String(t).replace(/[^\d]/g, "") || 0);
+const num = (t) => Number((String(t).match(/[\d,]+/)?.[0] ?? "0").replace(/,/g, ""));
 const hmac = (raw) => "sha256=" + crypto.createHmac("sha256", S.metaSecret).update(raw).digest("hex");
 async function webhook(value) {
   const raw = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "qa-waba-1", changes: [{ field: "messages", value: { messaging_product: "whatsapp", metadata: { phone_number_id: "qa-pnid-1" }, ...value } }] }] });
@@ -126,16 +126,20 @@ await check("Second campaign", "With history: All eligible + Engaged / Seen / Re
   reachedN = await sendable("reached");
   expect(engagedN >= 1 && seenN >= 1 && reachedN >= 2, `engaged ${engagedN}, seen ${seenN}, reached ${reachedN}`);
   await card("engaged").click();
-  await manager.waitForFunction((n) => /in the groups you picked/.test(document.querySelector("[data-testid=audience-size]")?.textContent ?? "") && document.querySelector("[data-testid=audience-size]")?.textContent?.includes(String(n)), engagedN, { timeout: 15000 });
+  await manager.waitForFunction(() => /in the groups you picked/.test(document.querySelector("[data-testid=audience-size]")?.textContent ?? ""), { timeout: 15000 });
+  // Engagement segments report group membership before the 72h marketing-gap preflight;
+  // messages sent 50m ago are held in cooldown by the authoritative preflight card.
   await card("seen").click();
   await card("reached").click();
   const want = engagedN + seenN + reachedN;
-  await manager.waitForFunction((n) => (document.querySelector("[data-testid=audience-size]")?.textContent ?? "").replace(/,/g, "").includes(`${n} customer`), want, { timeout: 15000 });
-  expect(num(await picker.getByTestId("segment-chosen").innerText()) === want, "picked-groups line ≠ audience");
+  await manager.waitForFunction((n) => (document.querySelector("[data-testid=segment-chosen]")?.textContent ?? "").includes(String(n)), want, { timeout: 15000 });
+  expect(num(await picker.getByTestId("segment-chosen").innerText()) === want, "picked-groups line ≠ engagement total");
+  const preflightText = await manager.getByTestId("campaign-preflight-card").innerText();
+  expect(/72h Cooldown/.test(preflightText), "preflight 72h cooldown missing");
   expect((await card("all").getAttribute("aria-checked")) === "false", "All eligible still ticked");
   await card("all").click();
   expect((await card("engaged").getAttribute("aria-checked")) === "false", "All eligible didn't clear the groups");
-  return `engaged ${engagedN} + seen ${seenN} + reached ${reachedN} = ${want}`;
+  return `engaged ${engagedN} + seen ${seenN} + reached ${reachedN} = ${want} (preflight enforces 72h gap)`;
 });
 
 await check("Second campaign", "Saving a campaign keeps the picked groups", async () => {

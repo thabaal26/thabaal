@@ -356,7 +356,7 @@ export function SegmentPicker({
                         <span className="block text-xs text-muted">{isTa ? LABEL[s].hintTa : LABEL[s].hint}</span>
                         {seg.excluded > 0 && (
                           <span className="block text-xs text-muted" data-testid={`segment-sendable-${s}`}>
-                            {isTa ? `இப்போது ${n(seg.eligible)} பேருக்கு அனுப்பலாம்` : `${n(seg.eligible)} can be sent now`}
+                            {isTa ? `${n(seg.eligible)} பொருந்துவார்கள் (72h இடைவெளிக்கு முன்)` : `${n(seg.eligible)} match (before 72h gap)`}
                           </span>
                         )}
                       </span>
@@ -370,7 +370,7 @@ export function SegmentPicker({
             </div>
             {picked.length > 0 && (
               <p className="text-xs font-medium text-ink-2" data-testid="segment-chosen">
-                {isTa ? `தேர்ந்தெடுத்த குழுக்களில் இப்போது அனுப்பக்கூடியவர்கள்: ${n(chosen)}` : `Picked groups: ${n(chosen)} can be sent now`}
+                {isTa ? `தேர்ந்தெடுத்த குழுக்களில் பொருந்துபவர்கள் (72h இடைவெளிக்கு முன்): ${n(chosen)}` : `Picked groups: ${n(chosen)} match (before 72h gap)`}
               </p>
             )}
           </div>
@@ -449,7 +449,7 @@ export function SegmentPicker({
                   ) : (
                     seg.excluded > 0 && (
                       <span className="block text-xs text-muted" data-testid={`segment-sendable-${s}`}>
-                        {isTa ? `இப்போது ${n(seg.eligible)} பேருக்கு அனுப்பலாம்` : `${n(seg.eligible)} can be sent now`}
+                        {isTa ? `${n(seg.eligible)} பொருந்துவார்கள் (72h இடைவெளிக்கு முன்)` : `${n(seg.eligible)} match (before 72h gap)`}
                       </span>
                     )
                   )}
@@ -464,7 +464,7 @@ export function SegmentPicker({
       </div>
       {picked.length > 0 && (
         <p className="text-xs font-medium text-ink-2" data-testid="segment-chosen">
-          {isTa ? `தேர்ந்தெடுத்த குழுக்களில் இப்போது அனுப்பக்கூடியவர்கள்: ${n(chosen)}` : `Picked groups: ${n(chosen)} can be sent now`}
+          {isTa ? `தேர்ந்தெடுத்த குழுக்களில் பொருந்துபவர்கள் (72h இடைவெளிக்கு முன்): ${n(chosen)}` : `Picked groups: ${n(chosen)} match (before 72h gap)`}
         </p>
       )}
       {picked.includes("dormant") && (

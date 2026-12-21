@@ -128,8 +128,8 @@ export function MetaBusinessConnectionCard({ data, canManageIntegration }: Props
           <div className="l" style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--muted, #64748b)" }}>
             <T ta="இணைப்பு முறை">Integration Channel</T>
           </div>
-          <div className="v" style={{ fontSize: 14, fontWeight: 600, color: "#059669", marginTop: 4, display: "flex", alignItems: "center", gap: 5 }}>
-            <ShieldCheck className="w-4 h-4 text-emerald-600" />
+          <div className="v" style={{ fontSize: 14, fontWeight: 600, color: "#047857", marginTop: 4, display: "flex", alignItems: "center", gap: 5 }}>
+            <ShieldCheck className="w-4 h-4 text-emerald-700" />
             <T ta="Meta Cloud API (Official)">Meta Cloud API (Official)</T>
           </div>
           <div className="d muted" style={{ fontSize: 11, marginTop: 2 }}>

@@ -39,8 +39,8 @@
   #main .thabaal-portal .wrapin>.wa-app{min-height:300px}
 }
 .thabaal-portal .wa-app{
-  --wa-bar:#F0F2F5; --wa-wall:#EFEAE2; --wa-in:#FFFFFF; --wa-out:#D9FDD3; --wa-bad:#FCE2DC; --wa-meta:#667781;
-  --wa-read:#53BDEB; --wa-sel:#F0F2F5; --wa-hover:#F5F6F6; --wa-time:#667781; --wa-doodle:rgba(11,20,26,.06);
+  --wa-bar:#F0F2F5; --wa-wall:#EFEAE2; --wa-in:#FFFFFF; --wa-out:#D9FDD3; --wa-bad:#FCE2DC; --wa-meta:#54656F;
+  --wa-read:#53BDEB; --wa-sel:#F0F2F5; --wa-hover:#F5F6F6; --wa-time:#54656F; --wa-doodle:rgba(11,20,26,.06);
   --wa-divider:rgba(11,20,26,.09); --wa-action-text:#008069; --wa-media-background:#f0f2f5; --wa-media-fallback-bg:#edf0ef;
   font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
   position:relative;display:grid;grid-template-columns:clamp(280px,27%,440px) minmax(0,1fr);
@@ -372,7 +372,7 @@ html.dark .thabaal-portal .wa-b-reply{border-color:rgba(255,255,255,.12);backgro
 /* Quoted reply bar */
 .thabaal-portal .wa-quote{display:flex;flex-direction:column;width:100%;text-align:left;margin-bottom:6px;padding:5px 8px;border:0;border-left:3.5px solid #00a884;border-radius:6px;background:rgba(11,20,26,.06);cursor:pointer;color:inherit}
 html.dark .thabaal-portal .wa-quote{background:rgba(0,0,0,.22)}
-.thabaal-portal .wa-quote-who{font-size:11.5px;font-weight:700;color:#008069}
+.thabaal-portal .wa-quote-who{font-size:11.5px;font-weight:700;color:#006B58}
 html.dark .thabaal-portal .wa-quote-who{color:#25d366}
 .thabaal-portal .wa-quote-txt{font-size:12px;opacity:.8;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 

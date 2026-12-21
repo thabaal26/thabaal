@@ -517,22 +517,22 @@ export function CampaignForm({
                     <div className="rounded-control border border-emerald-200 bg-emerald-50/70 p-2.5 dark:border-emerald-900/50 dark:bg-emerald-950/20">
                       <p className="text-2xs font-medium text-emerald-800 dark:text-emerald-300">{isTa ? "உடனே தயார்" : "Eligible Now"}</p>
                       <p className="tabular mt-0.5 text-lg font-bold text-emerald-700 dark:text-emerald-400">{partition.eligibleNow.toLocaleString("en-IN")}</p>
-                      <p className="text-2xs text-emerald-600/80 dark:text-emerald-400/70">{isTa ? "உடனடி அனுப்புதல்" : "Immediate send"}</p>
+                      <p className="text-2xs text-emerald-800 dark:text-emerald-300">{isTa ? "உடனடி அனுப்புதல்" : "Immediate send"}</p>
                     </div>
                     <div className="rounded-control border border-amber-200 bg-amber-50/70 p-2.5 dark:border-amber-900/50 dark:bg-amber-950/20">
                       <p className="text-2xs font-medium text-amber-800 dark:text-amber-300">{isTa ? "72h கூல்டவுன்" : "72h Cooldown"}</p>
                       <p className="tabular mt-0.5 text-lg font-bold text-amber-700 dark:text-amber-400">{partition.marketingGap.count.toLocaleString("en-IN")}</p>
-                      <p className="text-2xs text-amber-600/80 dark:text-amber-400/70">{isTa ? "சமீபத்தில் அனுப்பியவை" : "Recent marketing"}</p>
+                      <p className="text-2xs text-amber-800 dark:text-amber-300">{isTa ? "சமீபத்தில் அனுப்பியவை" : "Recent marketing"}</p>
                     </div>
                     <div className="rounded-control border border-purple-200 bg-purple-50/70 p-2.5 dark:border-purple-900/50 dark:bg-purple-950/20">
                       <p className="text-2xs font-medium text-purple-800 dark:text-purple-300">{isTa ? "Meta நிறுத்தியவை" : "Meta Holdback"}</p>
                       <p className="tabular mt-0.5 text-lg font-bold text-purple-700 dark:text-purple-400">{partition.metaHoldback.count.toLocaleString("en-IN")}</p>
-                      <p className="text-2xs text-purple-600/80 dark:text-purple-400/70">{isTa ? "பிழை 131049" : "Error 131049"}</p>
+                      <p className="text-2xs text-purple-800 dark:text-purple-300">{isTa ? "பிழை 131049" : "Error 131049"}</p>
                     </div>
                     <div className="rounded-control border border-rose-200 bg-rose-50/70 p-2.5 dark:border-rose-900/50 dark:bg-rose-950/20">
                       <p className="text-2xs font-medium text-rose-800 dark:text-rose-300">{isTa ? "விலக்கப்பட்டவை" : "Excluded"}</p>
                       <p className="tabular mt-0.5 text-lg font-bold text-rose-700 dark:text-rose-400">{partition.excluded.total.toLocaleString("en-IN")}</p>
-                      <p className="text-2xs text-rose-600/80 dark:text-rose-400/70">{isTa ? "STOP / பிழைகள்" : "Opt-out / Blocked"}</p>
+                      <p className="text-2xs text-rose-800 dark:text-rose-300">{isTa ? "STOP / பிழைகள்" : "Opt-out / Blocked"}</p>
                     </div>
                   </div>
                 )}
