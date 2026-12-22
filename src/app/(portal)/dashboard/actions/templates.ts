@@ -418,3 +418,148 @@ export async function setDefaultImage(url: string): Promise<ActionResult> {
   safeRevalidatePath("/dashboard/templates");
   return { ok: true, message: u ? "Default image saved. Image templates without their own picture now use it." : "Default image removed." };
 }
+
+/**
+ * Cross-WABA Template Clone Handoff (Gap 5):
+ * Copies template content into a target WABA owned by the same tenant and optionally submits
+ * a brand-new Meta review request. NEVER transfers approval status, `metaId`, or quality history.
+ */
+export async function cloneTemplateToWaba(
+  sourceTemplateId: string,
+  targetBusinessAccountId: string,
+  submitToMeta = true,
+): Promise<ActionResult & { status?: string; name?: string }> {
+  trackPress("template.clone_waba");
+  const s = await requireManager();
+  if ("denied" in s) return { ok: false, message: s.denied };
+  const src = await db.template.findUnique({ where: { id: sourceTemplateId } });
+  if (!src || !mine(s, src.clientId)) return { ok: false, message: "Source template not found." };
+  const clientId = src.clientId;
+
+  const numbers = await clientNumbers(clientId);
+  const targetWaba = targetBusinessAccountId.trim();
+  if (!targetWaba || !numbers.some((n) => n.businessAccountId === targetWaba)) {
+    return { ok: false, message: "Target WhatsApp Business Account was not found on this workspace." };
+  }
+  if (src.businessAccountId === targetWaba) {
+    return { ok: false, message: "This template already belongs to the selected WhatsApp Business Account." };
+  }
+
+  const block = await planCapacityBlock(clientId, "tmpl");
+  if (block) return { ok: false, message: block };
+
+  // Find an unused Meta-safe template name on target WABA
+  let candidateName = src.name;
+  for (let suffix = 2; suffix <= 20; suffix++) {
+    const taken = await db.template.findFirst({
+      where: { clientId, businessAccountId: targetWaba, name: candidateName, language: src.language },
+      select: { id: true },
+    });
+    if (!taken) break;
+    candidateName = `${src.name.slice(0, 48)}_w${suffix}`;
+  }
+
+  const created = await db.template.create({
+    data: {
+      clientId,
+      businessAccountId: targetWaba,
+      name: candidateName,
+      language: src.language,
+      category: src.category,
+      headerType: src.headerType,
+      headerText: src.headerText,
+      headerMediaUrl: src.headerMediaUrl,
+      body: src.body,
+      footer: src.footer,
+      buttons: src.buttons ?? [],
+      variables: src.variables ?? {},
+      codeExpiryMins: src.codeExpiryMins,
+      securityNote: src.securityNote,
+      // Approval is ALWAYS independent per WABA — never copy source APPROVED status or metaId!
+      status: "DRAFT",
+      metaId: null,
+      statusReason: null,
+    },
+  });
+
+  if (!submitToMeta) {
+    safeRevalidatePath("/dashboard/templates");
+    safeRevalidatePath("/dashboard/campaigns/new");
+    return {
+      ok: true,
+      id: created.id,
+      name: created.name,
+      status: "DRAFT",
+      message: `Copied "${created.name}" as a Draft to the target WhatsApp account. Submit it for Meta review before sending.`,
+    };
+  }
+
+  const settings = await getSettings();
+  const { cfg } = await senderForAccount(clientId, targetWaba);
+  if (settings.provider !== "META" || !cfg.live) {
+    await db.template.update({ where: { id: created.id }, data: { status: "PENDING" } });
+    safeRevalidatePath("/dashboard/templates");
+    safeRevalidatePath("/dashboard/campaigns/new");
+    return {
+      ok: true,
+      id: created.id,
+      name: created.name,
+      status: "PENDING",
+      message: `Copied "${created.name}" to the target WhatsApp account (Pending review — approval is independent per WABA).`,
+    };
+  }
+
+  try {
+    const draftPayload: TemplateDraft = {
+      name: created.name,
+      language: created.language,
+      category: created.category,
+      headerType: created.headerType,
+      headerText: created.headerText ?? "",
+      headerMediaUrl: created.headerMediaUrl ?? "",
+      body: created.body,
+      footer: created.footer ?? "",
+      buttons: (Array.isArray(created.buttons) ? created.buttons : []) as TemplateDraft["buttons"],
+      variables: (created.variables ?? {}) as VarMap,
+      codeExpiryMins: created.codeExpiryMins ?? 10,
+      securityNote: created.securityNote,
+      businessAccountId: targetWaba,
+    };
+    const res = await createMetaTemplate(cfg, {
+      name: created.name,
+      language: created.language,
+      category: created.category,
+      components: await metaComponents(cfg, draftPayload),
+    });
+    const mapped = mapMetaStatus(res.status);
+    await db.template.update({
+      where: { id: created.id },
+      data: { metaId: res.id, status: mapped, category: res.category as never, lastSyncedAt: new Date() },
+    });
+    if (mapped === "APPROVED" && created.headerMediaUrl) {
+      await markTemplateImagePublic(created.headerMediaUrl, clientId);
+    }
+    safeRevalidatePath("/dashboard/templates");
+    safeRevalidatePath("/dashboard/campaigns/new");
+    return {
+      ok: true,
+      id: created.id,
+      name: created.name,
+      status: mapped,
+      message:
+        mapped === "APPROVED"
+          ? `Copied "${created.name}" to the target WABA and Meta approved it.`
+          : `Copied "${created.name}" to the target WABA and submitted to Meta for independent review (status: ${mapped}).`,
+    };
+  } catch (e) {
+    await db.template.update({ where: { id: created.id }, data: { statusReason: errText(e) } });
+    safeRevalidatePath("/dashboard/templates");
+    return {
+      ok: false,
+      id: created.id,
+      name: created.name,
+      status: "DRAFT",
+      message: `Copied as a Draft on the target WABA, but Meta review submission failed: ${errText(e)}`,
+    };
+  }
+}

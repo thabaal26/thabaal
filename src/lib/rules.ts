@@ -51,7 +51,8 @@ export async function recentlyMarketed(
   const rows = await db.message.findMany({
     where: {
       customerId: { in: customerIds },
-      sentAt: { gte: new Date(nowMs - gapHours * 3_600_000) },
+      // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > now - gapHours
+      sentAt: { gt: new Date(nowMs - gapHours * 3_600_000) },
       status: { in: ["SENT", "DELIVERED", "READ"] },
       template: { category: "MARKETING" },
       ...marketingGapMessageSenderWhere(policy),

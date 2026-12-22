@@ -18,12 +18,18 @@ import { INACTIVE_GROUPS, inactiveCandidates, moveToInactive, type InactiveGroup
 import { assertSenderHealthy, senderFor, SenderHealthError } from "@/lib/senders";
 import { RISK_POLICY_VERSION } from "@/lib/marketing-frequency-shared";
 import {
+  computeDirectCampaignImpact,
   computeSevenWaySplitPreview,
+  evaluateDraftDrift,
+  findEquivalentTemplateOnWaba,
+  getCampaignFamilyIds,
   getRecentCampaignSuggestions,
   rankSendersByAffinity,
   resolveCooldownCustomerIds,
   resolveRecoveryPlanServerSide,
   type CombinedSplitPreview,
+  type DirectCampaignImpactPreview,
+  type DraftDriftReport,
   type PreviousCampaignStrategy,
   type RecentCampaignSuggestion,
   type SenderAffinityCandidate,
@@ -77,8 +83,15 @@ export type CampaignInput = {
     riskAck?: {
       accepted: boolean;
       audienceFingerprint: string;
+      impactHash?: string;
       riskPolicyVersion: string;
     };
+  };
+  /** Level 3 Impact Receipt acknowledgment for direct (Persona B) campaigns with same-offer repeat or material overlap. */
+  directImpactAck?: {
+    accepted: boolean;
+    impactHash: string;
+    riskPolicyVersion: string;
   };
 };
 
@@ -228,6 +241,34 @@ export async function saveCampaign(id: string | null, input: CampaignInput): Pro
     }
   }
 
+  // Verify optional Level 3 Direct Impact Receipt acknowledgment when submitted by Persona B
+  let verifiedDirectImpact: DirectCampaignImpactPreview | null = null;
+  if (!resolvedPlan && input.directImpactAck?.accepted && template?.category === "MARKETING") {
+    const scheduleKey = `${scheduleType}:${runDate}:${sendTime}:${[...new Set(input.daysOfWeek)].sort().join(",")}`;
+    const liveDirect = await computeDirectCampaignImpact(clientId, {
+      excludeCampaignId: id,
+      currentSenderId: input.senderId || null,
+      currentAudienceTag: input.audienceTag.trim() || null,
+      includeIds: includeIds.filter((x) => !excludeIds.includes(x)),
+      excludeIds,
+      segments: cleanedSegs,
+      templateId: input.templateId,
+      scheduleKey,
+    });
+    if (
+      input.directImpactAck.riskPolicyVersion !== RISK_POLICY_VERSION ||
+      input.directImpactAck.impactHash !== liveDirect.impactHash
+    ) {
+      return {
+        ok: false,
+        errors: [
+          "Campaign audience, template, schedule, or competing campaigns changed since your Impact Receipt confirmation. Please review the updated impact and confirm again.",
+        ],
+      };
+    }
+    verifiedDirectImpact = liveDirect;
+  }
+
   const data = {
     includeIds: resolvedPlan?.ok ? resolvedPlan.primary.includeIds : includeIds.filter((x) => !excludeIds.includes(x)),
     excludeIds: resolvedPlan?.ok ? resolvedPlan.primary.excludeIds : excludeIds,
@@ -266,7 +307,7 @@ export async function saveCampaign(id: string | null, input: CampaignInput): Pro
       ? await tx.campaign.update({ where: { id }, data: { ...data, nextRunAt } })
       : await tx.campaign.create({ data: { ...data, clientId, nextRunAt } });
 
-    // Durable append-only Risk Modal audit record (zero raw phone numbers)
+    // Durable append-only Risk Modal / Impact Receipt audit record (zero raw phone numbers)
     if (resolvedPlan?.ok && input.previousCampaignPlan?.strategy === "COMBINE_ALL_ELIGIBLE" && resolvedPlan.crossNumberRecentCount > 0) {
       const actorUserId = (await readCurrentSessionUserId()) ?? "unknown";
       await tx.campaignPolicyAck.create({
@@ -283,6 +324,25 @@ export async function saveCampaign(id: string | null, input: CampaignInput): Pro
           frequencyWarningCount: resolvedPlan.frequencyWarningCount,
           portfolioCapacitySnapshot: resolvedPlan.portfolioCapacitySnapshot,
           audienceFingerprint: resolvedPlan.audienceFingerprint,
+        },
+      });
+    } else if (verifiedDirectImpact && verifiedDirectImpact.requiresReceiptAck) {
+      const actorUserId = (await readCurrentSessionUserId()) ?? "unknown";
+      const clientRow = await tx.client.findUnique({ where: { id: clientId }, select: { marketingGapScope: true } });
+      await tx.campaignPolicyAck.create({
+        data: {
+          clientId,
+          campaignId: primary.id,
+          actorUserId,
+          riskPolicyVersion: RISK_POLICY_VERSION,
+          strategy: "DIRECT_IMPACT_ACK",
+          marketingGapScope: clientRow?.marketingGapScope ?? "PORTFOLIO",
+          selectedSenderIds: sender ? [sender.id] : [],
+          sourceCampaignId: verifiedDirectImpact.overlappingCampaigns[0]?.campaignId ?? null,
+          crossNumberRecentCount: verifiedDirectImpact.sameTemplateRepeatCount,
+          frequencyWarningCount: verifiedDirectImpact.tenantFrequencyProtected,
+          portfolioCapacitySnapshot: null,
+          audienceFingerprint: verifiedDirectImpact.impactHash,
         },
       });
     }
@@ -1116,6 +1176,8 @@ export async function getPreviousCampaignSuggestionsAction(
     excludeIds: opts.excludeIds,
     segments: cleanSegments(opts.segments),
     lookbackDays: 7,
+    // Gap 10: Surface 3 only shows campaigns whose active cooldown has NOT expired!
+    forNewCampaignCard: true,
   });
 }
 
@@ -1138,6 +1200,33 @@ export async function previewPreviousCampaignSplitAction(
   return computeSevenWaySplitPreview(clientId, {
     sourceCampaignId: opts.sourceCampaignId,
     strategy: opts.strategy,
+    excludeCampaignId: campaignId,
+    currentSenderId: opts.currentSenderId ?? null,
+    currentAudienceTag: opts.currentAudienceTag ?? null,
+    includeIds: opts.includeIds,
+    excludeIds: opts.excludeIds,
+    segments: cleanSegments(opts.segments),
+    templateId: opts.templateId ?? null,
+    scheduleKey: opts.scheduleKey,
+  });
+}
+
+export async function getDirectCampaignImpactAction(
+  campaignId: string | null,
+  opts: {
+    currentSenderId?: string | null;
+    currentAudienceTag?: string | null;
+    includeIds?: string[];
+    excludeIds?: string[];
+    segments?: string[];
+    templateId?: string | null;
+    scheduleKey?: string;
+  },
+): Promise<DirectCampaignImpactPreview | null> {
+  const clientId = await formClient(campaignId);
+  if (!clientId) return null;
+  return computeDirectCampaignImpact(clientId, {
+    excludeCampaignId: campaignId,
     currentSenderId: opts.currentSenderId ?? null,
     currentAudienceTag: opts.currentAudienceTag ?? null,
     includeIds: opts.includeIds,
@@ -1155,5 +1244,163 @@ export async function getRankedSendersAction(
   const clientId = await formClient(campaignId);
   if (!clientId) return [];
   return rankSendersByAffinity(clientId, { templateId: templateId ?? null });
+}
+
+export async function findEquivalentTemplateAction(
+  campaignId: string | null,
+  sourceTemplateId: string,
+  targetBusinessAccountId: string,
+) {
+  const clientId = await formClient(campaignId);
+  if (!clientId) return { matchId: null, matchName: null, matchStatus: "NONE" as const };
+  return findEquivalentTemplateOnWaba(clientId, sourceTemplateId, targetBusinessAccountId);
+}
+
+/**
+ * Lineage-safe Draft Audience Refresh (Gap 10):
+ * - KEEP_HISTORY (default): preserves `originCampaignId` and removes STOP/unreachable/131049/130472/already-reached-in-family
+ *   from the frozen cohort while letting expired HELD_GAP recipients become eligible.
+ * - INDEPENDENT_COPY: creates a separate independent Draft (`originCampaignId: null`) without erasing the original's lineage.
+ */
+export async function refreshDraftAudienceAction(
+  campaignId: string,
+  mode: "KEEP_HISTORY" | "INDEPENDENT_COPY" = "KEEP_HISTORY",
+): Promise<ActionResult> {
+  trackPress("campaign.refresh_draft");
+  const s = await requireManager();
+  if ("denied" in s) return { ok: false, message: s.denied };
+  const camp = await db.campaign.findUnique({
+    where: { id: campaignId },
+    include: {
+      template: { select: { category: true } },
+      runs: { take: 1, select: { id: true } },
+    },
+  });
+  if (!camp || !mine(s, camp.clientId)) return { ok: false, message: "Campaign not found." };
+  if (camp.runs.length > 0 && mode === "KEEP_HISTORY") {
+    return { ok: false, message: "This campaign has already run. Use 'Create independent campaign' instead." };
+  }
+
+  const now = new Date();
+  const isMarketing = camp.template.category === "MARKETING";
+  const skipCutoff = new Date(now.getTime() - SKIP_DAYS * 86_400_000);
+  const { familyIds } = camp.originCampaignId
+    ? await getCampaignFamilyIds(camp.clientId, camp.id)
+    : { familyIds: [camp.id] };
+
+  // Re-evaluate live eligible IDs from the frozen cohort (or base audience)
+  const rawIds =
+    camp.audienceTag === "cohort:frozen"
+      ? [...new Set(camp.includeIds)]
+      : (
+          await db.customer.findMany({
+            where: await campaignAudienceWhere(
+              camp.clientId,
+              camp.audienceTag?.trim() || null,
+              { includeIds: camp.includeIds, excludeIds: camp.excludeIds, segments: camp.segments },
+              { requirePositiveConsent: isMarketing },
+            ),
+            select: { id: true },
+          })
+        ).map((c) => c.id);
+
+  const [eligibleRows, heldRows, famSentRows] = rawIds.length
+    ? await Promise.all([
+        db.customer.findMany({
+          where: withCampaignEligibleCustomer({
+            clientId: camp.clientId,
+            id: { in: rawIds },
+            optedOut: false,
+            unreachable: false,
+            deletedAt: null,
+            ...(isMarketing ? { optInAt: { not: null }, optInSource: { not: null } } : {}),
+          }),
+          select: { id: true, optInSource: true },
+        }),
+        isMarketing
+          ? db.message.findMany({
+              where: { customerId: { in: rawIds }, status: "FAILED", errorCode: { in: SKIP_CODES }, failedAt: { gt: skipCutoff } },
+              select: { customerId: true },
+              distinct: ["customerId"],
+            })
+          : [],
+        mode === "KEEP_HISTORY" && camp.originCampaignId
+          ? db.message.findMany({
+              where: {
+                customerId: { in: rawIds },
+                status: { in: ["SENT", "DELIVERED", "READ"] },
+                run: { campaignId: { in: familyIds } },
+              },
+              select: { customerId: true },
+              distinct: ["customerId"],
+            })
+          : [],
+      ])
+    : [[], [], []];
+
+  const heldSet = new Set(heldRows.map((h) => h.customerId));
+  const famSentSet = new Set(famSentRows.map((r) => r.customerId));
+  const cleanIds = eligibleRows
+    .filter((c) => !c.optInSource?.includes("(WhatsApp: Yes)"))
+    .map((c) => c.id)
+    .filter((id) => !heldSet.has(id) && !famSentSet.has(id));
+
+  if (mode === "INDEPENDENT_COPY") {
+    const created = await db.campaign.create({
+      data: {
+        clientId: camp.clientId,
+        name: `${camp.name} (Fresh Independent)`,
+        templateId: camp.templateId,
+        senderId: camp.senderId,
+        originCampaignId: null,
+        audienceTag: camp.audienceTag === "cohort:frozen" ? "cohort:frozen" : camp.audienceTag,
+        includeIds: camp.audienceTag === "cohort:frozen" ? cleanIds : camp.includeIds,
+        excludeIds: camp.audienceTag === "cohort:frozen" ? [] : camp.excludeIds,
+        skipUnread: camp.skipUnread,
+        segments: camp.audienceTag === "cohort:frozen" ? [] : camp.segments,
+        scheduleType: "ONCE",
+        daysOfWeek: [],
+        sendTime: camp.sendTime,
+        runAt: camp.runAt,
+        timezone: camp.timezone,
+        batchSize: camp.batchSize,
+        intervalMinutes: camp.intervalMinutes,
+        active: false,
+        nextRunAt: null,
+      },
+    });
+    refresh(created.id);
+    return {
+      ok: true,
+      id: created.id,
+      message: `Independent draft created with ${cleanIds.length.toLocaleString("en-IN")} currently eligible customers (original campaign history preserved).`,
+    };
+  }
+
+  // KEEP_HISTORY: preserves originCampaignId strictly; trims dropped contacts from frozen cohort.
+  if (camp.audienceTag === "cohort:frozen") {
+    await db.campaign.update({
+      where: { id: camp.id },
+      data: { includeIds: cleanIds },
+    });
+  }
+  refresh(camp.id);
+  const removed = Math.max(0, rawIds.length - cleanIds.length);
+  return {
+    ok: true,
+    id: camp.id,
+    message:
+      removed > 0
+        ? `Audience refreshed (${cleanIds.length.toLocaleString("en-IN")} eligible · ${removed.toLocaleString("en-IN")} blocked/already-reached removed). Original campaign history preserved.`
+        : `Audience verified (${cleanIds.length.toLocaleString("en-IN")} eligible). Original campaign history preserved.`,
+  };
+}
+
+export async function getDraftDriftAction(campaignId: string): Promise<DraftDriftReport | null> {
+  const s = await requireManager();
+  if ("denied" in s) return null;
+  const owner = await db.campaign.findUnique({ where: { id: campaignId }, select: { clientId: true } });
+  if (!owner || !mine(s, owner.clientId)) return null;
+  return evaluateDraftDrift(owner.clientId, campaignId);
 }
 

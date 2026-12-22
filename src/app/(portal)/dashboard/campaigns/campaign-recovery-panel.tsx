@@ -26,11 +26,12 @@ export function CampaignRecoveryPanel({
 }) {
   const { lang } = useLanguage();
   const isTa = lang === "ta";
-  const recoverable = summary.counts.heldByGap + summary.counts.heldBySoftRule;
+  const isCooldownActive = summary.suggestionState === "ACTIVE_COOLDOWN";
+  const recoverable = isCooldownActive ? summary.counts.heldByGap + summary.counts.heldBySoftRule : 0;
   const retryCountdown = formatHonestCountdown(summary.earliestRetry131049At, Date.now(), isTa);
   const healthyAlt = senders.find((s) => s.isHealthyForMarketing && s.id !== summary.senderId) ?? null;
 
-  if (!recoverable && !summary.counts.meta131049 && senders.length <= 1) return null;
+  if (!recoverable && !summary.counts.meta131049 && !summary.counts.otherFailed && senders.length <= 1) return null;
 
   const reasonLabel = (tag: SenderAffinityCandidate["reasonTag"]) => {
     if (isTa) {
@@ -66,19 +67,38 @@ export function CampaignRecoveryPanel({
         }
         action={
           canManage && recoverable > 0 ? (
-            <Link
-              href={`/dashboard/campaigns/new?fromCampaign=${encodeURIComponent(campaignId)}&bucket=HELD_GAP${healthyAlt ? `&sender=${encodeURIComponent(healthyAlt.id)}` : ""}`}
-              className="btn sm primary"
-            >
+            summary.existingRecoveryDraftId &&
+            (summary.existingRecoveryStatus === "DRAFTED" || summary.existingRecoveryStatus === "SCHEDULED") ? (
+              <Link
+                href={`/dashboard/campaigns/${encodeURIComponent(summary.existingRecoveryDraftId)}`}
+                className="btn sm primary"
+              >
+                {summary.existingRecoveryStatus === "SCHEDULED"
+                  ? isTa ? "திட்டமிட்ட மீட்பைத் திற" : "Open scheduled recovery"
+                  : isTa ? "மீட்பு வரைவைத் திற" : "Open recovery draft"}
+                <ArrowRight aria-hidden className="size-3.5 shrink-0" />
+              </Link>
+            ) : (
+              <Link
+                href={`/dashboard/campaigns/new?fromCampaign=${encodeURIComponent(campaignId)}&bucket=HELD_GAP${healthyAlt ? `&sender=${encodeURIComponent(healthyAlt.id)}` : ""}`}
+                className="btn sm primary"
+              >
+                {isTa
+                  ? healthyAlt
+                    ? `${healthyAlt.label.split(" · ")[0]} மூலம் மீட்டெடு`
+                    : "மீட்பு கேம்பெயின் உருவாக்கு"
+                  : healthyAlt
+                    ? `Recover ${recoverable.toLocaleString("en-IN")} on ${healthyAlt.label.split(" · ")[0]}`
+                    : `Create recovery campaign (${recoverable.toLocaleString("en-IN")})`}
+                <ArrowRight aria-hidden className="size-3.5 shrink-0" />
+              </Link>
+            )
+          ) : !isCooldownActive && summary.gapHours > 0 ? (
+            <Badge tone="green">
               {isTa
-                ? healthyAlt
-                  ? `${healthyAlt.label.split(" · ")[0]} மூலம் மீட்டெடு`
-                  : "மீட்பு கேம்பெயின் உருவாக்கு"
-                : healthyAlt
-                  ? `Recover ${recoverable.toLocaleString("en-IN")} on ${healthyAlt.label.split(" · ")[0]}`
-                  : `Create recovery campaign (${recoverable.toLocaleString("en-IN")})`}
-              <ArrowRight aria-hidden className="size-3.5 shrink-0" />
-            </Link>
+                ? `${summary.gapHours}h கேப் முடிந்தது · மூல எண் தயார்`
+                : `${summary.gapHours}h gap expired · original number ready`}
+            </Badge>
           ) : undefined
         }
       />
@@ -111,11 +131,16 @@ export function CampaignRecoveryPanel({
           </div>
           <div className="rounded-control border border-rose-200 bg-rose-50/70 p-2.5 dark:border-rose-900/50 dark:bg-rose-950/20">
             <p className="text-2xs font-medium text-rose-800 dark:text-rose-300">
-              {isTa ? "நிரந்தரத் தடை / STOP" : "Blocked / STOP"}
+              {isTa ? "நிரந்தரத் தடை / பிற தோல்வி" : "Blocked / Other Failed"}
             </p>
             <p className="tabular mt-0.5 text-lg font-bold text-rose-700 dark:text-rose-400">
-              {summary.counts.permanentlyBlocked.toLocaleString("en-IN")}
+              {(summary.counts.permanentlyBlocked + summary.counts.otherFailed).toLocaleString("en-IN")}
             </p>
+            {summary.counts.otherFailed > 0 && (
+              <p className="text-2xs text-rose-700/80 dark:text-rose-300/80">
+                {isTa ? `பிற Meta பிழைகள்: ${summary.counts.otherFailed}` : `Other Meta errors: ${summary.counts.otherFailed}`}
+              </p>
+            )}
           </div>
         </div>
 

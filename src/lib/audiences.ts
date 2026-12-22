@@ -200,7 +200,8 @@ export function offerSkipWhere(
   if (gapHours > 0) {
     recent.push({
       status: { in: ["SENT", "DELIVERED", "READ"] },
-      sentAt: { gte: new Date(at.getTime() - gapHours * 3_600_000) },
+      // Exact boundary: cooldownActive = (at - sentAt) < gapHours => sentAt > at - gapHours
+      sentAt: { gt: new Date(at.getTime() - gapHours * 3_600_000) },
       template: { category: "MARKETING" },
       ...marketingGapMessageSenderWhere(policy),
     });

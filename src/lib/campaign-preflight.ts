@@ -203,7 +203,8 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
         where: {
           customer: { clientId },
           status: { in: ["SENT", "DELIVERED", "READ"] },
-          sentAt: { gte: gapCutoff },
+          // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > gapCutoff
+          sentAt: { gt: gapCutoff },
           template: { category: "MARKETING" },
           ...marketingGapMessageSenderWhere(gapPolicy),
         },
@@ -691,7 +692,8 @@ export async function partitionAudienceDetailed(
       where: {
         customerId: { in: validCandidateIds },
         status: { in: ["SENT", "DELIVERED", "READ"] },
-        sentAt: { gte: gapCutoff },
+        // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > gapCutoff
+        sentAt: { gt: gapCutoff },
         template: { category: "MARKETING" },
       },
       select: { customerId: true, sentAt: true, senderId: true },

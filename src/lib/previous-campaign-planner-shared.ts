@@ -1,6 +1,6 @@
 /**
  * Browser-safe shared types, classifiers, ranking rules, and honest countdown helpers
- * for Thabaal's Multi-Number Campaign Strategy Engine (V2).
+ * for Thabaal's Customer Contact & Multi-Number Strategy Engine (V3-P0/A).
  */
 
 import { computeEffectiveSenderCapacity } from "./marketing-frequency-shared";
@@ -23,6 +23,60 @@ export type SevenWayBucketKey =
   | "recoveredUnreached"
   | "freshReady";
 
+export type ContactDecision = "READY_NOW" | "SCHEDULE_AT" | "NEEDS_REVIEW" | "BLOCKED";
+
+export type SuggestionState = "ACTIVE_COOLDOWN" | "RETRY_131049_ONLY" | "EXPIRED";
+
+export type OpportunityStatus = "OPEN" | "DRAFTED" | "SCHEDULED" | "RESOLVED";
+
+export type ImpactTier = "LEVEL_1_INLINE" | "LEVEL_2_EXPANDED" | "LEVEL_3_MODAL";
+
+export type UnlockWave = {
+  unlockAt: string;
+  count: number;
+  reason: "ROLLING_24H" | "ROLLING_7D" | "SENDER_GAP" | "META_131049";
+};
+
+export type CampaignOverlapItem = {
+  campaignId: string;
+  campaignName: string;
+  scheduleType: "ONCE" | "WEEKLY";
+  nextRunAt: string | null;
+  totalEligible: number;
+  overlapCount: number;
+  projectedAfter: number;
+  status: "SCHEDULED" | "RUNNING";
+};
+
+export type DraftDriftReport = {
+  campaignId: string;
+  isFrozenCohort: boolean;
+  originRootId: string | null;
+  originCampaignName: string | null;
+  parentGapHours: number;
+  isParentGapExpired: boolean;
+  parentGapExpiredAt: string | null;
+  originalCount: number;
+  stillReady: number;
+  newlyOptedOut: number;
+  newlyUnreachable: number;
+  newly131049: number;
+  newly130472: number;
+  newlyFreqBlocked: number;
+  newlyReachedInFamily: number;
+  newlyReachedElsewhere: number;
+  senderHealthy: boolean;
+  senderHealthReason: string | null;
+  templateApproved: boolean;
+  crossNumberStillNeeded: number;
+  hasMaterialDrift: boolean;
+  recommendedAction:
+    | "READY_AS_IS"
+    | "REFRESH_KEEP_HISTORY"
+    | "FIX_SENDER_OR_TEMPLATE"
+    | "WAIT_COOLDOWN";
+};
+
 export type SoftSkipKind = "HELD_GAP" | "HELD_SOFT" | "NON_RECOVERABLE";
 
 /**
@@ -34,7 +88,7 @@ export function classifySkipErrorForRecovery(error: string | null | undefined): 
   if (!err) return "NON_RECOVERABLE";
   // Never recover permanent suppressions, consent blocks, Meta holds, in-flight markers, or manual stops.
   if (
-    /opted out|can't receive whatsapp|archived|deleted|consent unverified|meta is holding back|submitting|stopped from dashboard|retry of a held-back|sending whatsapp number itself/i.test(
+    /opted out|can't receive whatsapp|archived|deleted|consent unverified|meta is holding back|submitting|stopped from dashboard|retry of a held-back|sending whatsapp number itself|rolling.*frequency|24h.*limit|7d.*limit/i.test(
       err,
     )
   ) {
@@ -58,6 +112,9 @@ export type RecentCampaignSuggestion = {
   lastRunAt: string;
   daysAgo: number;
   hoursAgo: number;
+  gapHours: number;
+  gapExpiresAt: string | null;
+  suggestionState: SuggestionState;
   senderId: string | null;
   senderLabel: string;
   isDifferentSender: boolean;
@@ -68,12 +125,17 @@ export type RecentCampaignSuggestion = {
     heldBySoftRule: number;
     meta131049: number;
     meta130472: number;
+    otherFailed: number;
     permanentlyBlocked: number;
     nonRecoverableSkipped: number;
   };
   retryReady131049Count: number;
   earliestRetry131049At: string | null;
   overlapWithCurrentAudience: number;
+  existingRecoveryDraftId: string | null;
+  existingRecoveryCampaignName: string | null;
+  existingRecoveryScheduledAt: string | null;
+  existingRecoveryStatus: OpportunityStatus;
 };
 
 export type SevenWayCounts = {
@@ -98,6 +160,7 @@ export type SevenWayCounts = {
   metaDetail: {
     held131049: number;
     held130472: number;
+    otherFailedCount: number;
     earliestRecommendedRetryAt: string | null;
   };
   /** Caution count inside crossNumberRecent / sendable where 7d touches >= 2. */
@@ -111,6 +174,7 @@ export type CombinedSplitPreview = {
   ok: boolean;
   error?: string;
   strategy: PreviousCampaignStrategy;
+  suggestionState: SuggestionState;
   marketingGapScope: "PORTFOLIO" | "PER_NUMBER";
   gapHours: number;
   sourceCampaign: {
@@ -144,9 +208,11 @@ export type CombinedSplitPreview = {
   unlocks: {
     earliestThisNumberUnlockAt: string | null;
     earliestCrossNumberUnlockAt: string | null;
+    earliestFreqUnlockAt: string | null;
     recommendedPart2At: string | null;
     earliestMetaRetryAt: string | null;
   };
+  unlockWaves: UnlockWave[];
   estimates: {
     costNowInr: number;
     costPart2Inr: number;
@@ -154,16 +220,37 @@ export type CombinedSplitPreview = {
     gstRate: number;
     calculatedAt: string;
   };
+  impactTier: ImpactTier;
+  impactReasons: string[];
+  sameTemplateRepeatCount: number;
+  overlappingCampaigns: CampaignOverlapItem[];
   requiresRiskAck: boolean;
   combineBlockedReason: string | null;
   audienceFingerprint: string;
+  impactHash: string;
   riskPolicyVersion: string;
+};
+
+export type DirectCampaignImpactPreview = {
+  ok: boolean;
+  impactTier: ImpactTier;
+  impactReasons: string[];
+  sameTemplateRepeatCount: number;
+  sameTemplateSignal: "EXACT_REPEAT" | "SAME_OFFER_VARIANT" | "CREATIVE_SIMILAR_DIFF_OFFER" | "DISTINCT";
+  overlappingCampaigns: CampaignOverlapItem[];
+  tenantFrequencyProtected: number;
+  earliestFreqUnlockAt: string | null;
+  unlockWaves: UnlockWave[];
+  recommendedScheduleAt: string | null;
+  impactHash: string;
+  requiresReceiptAck: boolean;
 };
 
 export type SenderAffinityCandidate = {
   id: string;
   label: string;
   businessAccountId: string;
+  isDefault: boolean;
   qualityRating: string | null;
   statusCheckedAt: string | null;
   isHealthyForMarketing: boolean;
@@ -176,24 +263,26 @@ export type SenderAffinityCandidate = {
   portfolioLeft: number | null;
   effectiveCapacity: number | null;
   reasonTag: "established" | "healthy_same_waba" | "healthy_other_waba" | "needs_sync" | "unhealthy" | "capped";
+  notRecommendedReason: "needs_sync" | "unhealthy" | "template_missing" | "capped" | "other_waba" | null;
   score: number;
 };
 
 /**
- * Ranks WhatsApp senders by **affinity and health** — NEVER by "lowest recent overlap"
+ * Ranks WhatsApp senders by **affinity, primary identity, and health** — NEVER by "lowest recent overlap"
  * so the recommender never acts as a number-rotation optimizer!
  *
  * Priority:
  * 1. Healthy (`GREEN`, fresh <24h) for MARKETING
- * 2. Established conversation number for this audience (preferred / explicit routing)
- * 3. Same WABA template compatibility (instant send, shared Meta approval)
- * 4. Remaining effective capacity (`MIN(sender dailyCap left, portfolio left)`)
+ * 2. Remaining effective capacity (`MIN(sender dailyCap left, portfolio left)`)
+ * 3. Established conversation number for this audience (or tenant's configured primary `isDefault` when no history)
+ * 4. Same WABA template compatibility (instant send, shared Meta approval)
  */
 export function rankSendersByAffinityPure(
   candidates: Array<{
     id: string;
     label: string;
     businessAccountId: string;
+    isDefault?: boolean;
     qualityRating: string | null;
     statusCheckedAt: string | null;
     isHealthyForMarketing: boolean;
@@ -209,6 +298,7 @@ export function rankSendersByAffinityPure(
   const healthyPreferredCounts = candidates.filter((c) => c.isHealthyForMarketing).map((c) => c.preferredCount);
   const maxPreferred = Math.max(0, ...healthyPreferredCounts);
   const scored: SenderAffinityCandidate[] = candidates.map((c) => {
+    const isDefault = Boolean(c.isDefault);
     const effectiveCapacity = computeEffectiveSenderCapacity({
       senderDailyCapLeft: c.senderDailyCapLeft,
       portfolioLeft: c.portfolioLeft,
@@ -222,27 +312,37 @@ export function rankSendersByAffinityPure(
     if (c.sameWabaAsTemplate) score += 120;
     if (c.hasApprovedMarketingTemplate) score += 80;
     if (isPreferred) score += 150;
-    // Small tie-breaker based on remaining cap (capped so cap doesn't override affinity).
+    // When no established conversation history exists yet, prefer the tenant's configured primary number
+    // rather than whichever secondary number has the fewest historic sends.
+    if (maxPreferred === 0 && isDefault && c.isHealthyForMarketing) score += 90;
+    // Small tie-breaker based on remaining cap (capped so cap doesn't override affinity/primary).
     score += effectiveCapacity === null ? 40 : Math.min(39, Math.floor(effectiveCapacity / 100));
 
     let reasonTag: SenderAffinityCandidate["reasonTag"];
+    let notRecommendedReason: SenderAffinityCandidate["notRecommendedReason"] = null;
     if (!c.isHealthyForMarketing) {
       reasonTag = c.isStaleHealth || !c.qualityRating || c.qualityRating === "UNKNOWN" ? "needs_sync" : "unhealthy";
+      notRecommendedReason = reasonTag === "needs_sync" ? "needs_sync" : "unhealthy";
     } else if (!hasCapacity) {
       reasonTag = "capped";
+      notRecommendedReason = "capped";
     } else if (isPreferred) {
       reasonTag = "established";
+      if (!c.sameWabaAsTemplate) notRecommendedReason = "other_waba";
     } else if (c.sameWabaAsTemplate) {
       reasonTag = "healthy_same_waba";
     } else {
       reasonTag = "healthy_other_waba";
+      notRecommendedReason = c.hasApprovedMarketingTemplate ? "other_waba" : "template_missing";
     }
 
     return {
       ...c,
+      isDefault,
       isPreferredForAudience: isPreferred,
       effectiveCapacity,
       reasonTag,
+      notRecommendedReason,
       score,
     };
   });
@@ -253,17 +353,19 @@ export function rankSendersByAffinityPure(
 export const RISK_MODAL_COPY = {
   en: {
     title: "Confirm cross-number marketing send",
+    directTitle: "Confirm campaign impact receipt",
     warning:
-      "Sending promotional messages frequently across multiple numbers can make the business appear repetitive or unwanted to customers. This may increase blocks and reports and could contribute to WhatsApp restrictions. Changing the sender does not bypass Meta's recipient-level marketing limits.",
+      "Sending promotional messages frequently across multiple numbers or repeating the same offer can make the business appear repetitive or unwanted. This may increase blocks/reports and risk WhatsApp restrictions. Changing numbers never bypasses Meta's limits or Thabaal's 1/24h & 3/7d customer frequency caps.",
     checkbox:
-      "I understand the risk and confirm sending to these cross-number contacts now (STOP, unreachable, consent, Meta 131049/130472, and rolling 24h/7d frequency guards remain enforced).",
+      "I have reviewed the impact above and confirm proceeding (STOP, unreachable, consent, Meta 131049/130472, and non-bypassable 1/24h & 3/7d frequency caps remain enforced).",
   },
   ta: {
     title: "மற்றொரு எண்ணிலிருந்து மார்க்கெட்டிங் அனுப்புவதை உறுதிப்படுத்தவும்",
+    directTitle: "பிரச்சார தாக்கத்தை உறுதிப்படுத்தவும்",
     warning:
-      "பல எண்களில் இருந்து ஒரே வாடிக்கையாளருக்கு அடிக்கடி விளம்பரச் செய்திகள் அனுப்பினால், வணிகம் தேவையற்றதாகத் தோன்றலாம். இதனால் block / report அதிகரித்து WhatsApp கட்டுப்பாடுகள் ஏற்பட வாய்ப்புள்ளது. எண்ணை மாற்றுவதால் Meta-வின் வாடிக்கையாளர் அளவிலான மார்க்கெட்டிங் வரம்புகளைத் தவிர்க்க முடியாது.",
+      "பல எண்களில் இருந்து அடிக்கடி விளம்பரச் செய்திகள் அல்லது ஒரே சலுகையை மீண்டும் அனுப்பினால், வணிகம் தேவையற்றதாகத் தோன்றலாம். இதனால் block / report அதிகரித்து WhatsApp கட்டுப்பாடுகள் ஏற்படலாம். எண்ணை மாற்றுவதால் Meta கட்டுப்பாடுகளையோ 1/24h & 3/7d வரம்புகளையோ தவிர்க்க முடியாது.",
     checkbox:
-      "இந்த அபாயத்தை நான் புரிந்துகொண்டு, இந்த வாடிக்கையாளர்களுக்கு இப்போது அனுப்புவதை உறுதிப்படுத்துகிறேன் (STOP, unreachable, opt-in, Meta 131049/130472, மற்றும் 24h/7d வரம்புகள் எப்போதும் பாதுகாப்பாகச் செயல்படும்).",
+      "மேலே உள்ள தாக்கத்தை நான் சரிபார்த்துவிட்டேன், தொடர உறுதிப்படுத்துகிறேன் (STOP, unreachable, opt-in, Meta 131049/130472, மற்றும் 1/24h & 3/7d வரம்புகள் எப்போதும் பாதுகாப்பாகச் செயல்படும்).",
   },
 } as const;
 
@@ -291,12 +393,78 @@ export function formatHonestCountdown(iso: string | null | undefined, nowMs = Da
 export type MultiNumberOpportunityItem = {
   id: string;
   kind: "recover_skipped" | "retry_131049" | "alt_sender_healthy";
+  status: OpportunityStatus;
   campaignId: string;
   campaignName: string;
   count: number;
+  eligibleAudienceCount?: number;
   senderLabel: string;
   suggestedSenderId: string | null;
   suggestedSenderLabel: string | null;
+  linkedCampaignId?: string | null;
+  linkedCampaignName?: string | null;
+  scheduledAtIso?: string | null;
   href: string;
   countdownIso: string | null;
 };
+
+/**
+ * Deterministic 2-stage priority class for competing marketing campaigns (V3 Stage 2).
+ * Earliest confirmed `scheduledAt` wins first; lower `priorityClass` breaks ties deterministically.
+ */
+export function campaignConflictPriorityClass(kind:
+  | "EXISTING_CLAIM"
+  | "CONSENTED_REMINDER"
+  | "SCHEDULED_ONCE"
+  | "PART_2_FAMILY"
+  | "REFILL_REMINDER"
+  | "RETRY_131049"
+  | "SCHEDULED_WEEKLY"
+  | "NEW_RECOVERY"
+  | "DRAFT"): number {
+  switch (kind) {
+    case "EXISTING_CLAIM": return 1;
+    case "CONSENTED_REMINDER": return 2;
+    case "SCHEDULED_ONCE": return 3;
+    case "PART_2_FAMILY": return 4;
+    case "REFILL_REMINDER": return 5;
+    case "RETRY_131049": return 6;
+    case "SCHEDULED_WEEKLY": return 7;
+    case "NEW_RECOVERY": return 8;
+    case "DRAFT": return 9;
+  }
+}
+
+export type ConflictCandidateSlot = {
+  campaignId: string;
+  kind: Parameters<typeof campaignConflictPriorityClass>[0];
+  scheduledAtMs: number;
+  confirmedAtMs: number;
+  campaignRunId?: string;
+};
+
+/**
+ * Deterministic winner selection when multiple eligible campaigns compete for the same customer slot.
+ * Order: existing claim -> earliest scheduledAt -> priorityClass -> confirmedAt -> campaignRunId -> campaignId.
+ */
+export function selectWinningCampaignSlot(candidates: readonly ConflictCandidateSlot[]): ConflictCandidateSlot | null {
+  if (!candidates.length) return null;
+  return [...candidates].sort((a, b) => {
+    const aClaim = a.kind === "EXISTING_CLAIM" ? 0 : 1;
+    const bClaim = b.kind === "EXISTING_CLAIM" ? 0 : 1;
+    if (aClaim !== bClaim) return aClaim - bClaim;
+    // Drafts never preempt a committed scheduled campaign
+    const aDraft = a.kind === "DRAFT" ? 1 : 0;
+    const bDraft = b.kind === "DRAFT" ? 1 : 0;
+    if (aDraft !== bDraft) return aDraft - bDraft;
+    if (a.scheduledAtMs !== b.scheduledAtMs) return a.scheduledAtMs - b.scheduledAtMs;
+    const pa = campaignConflictPriorityClass(a.kind);
+    const pb = campaignConflictPriorityClass(b.kind);
+    if (pa !== pb) return pa - pb;
+    if (a.confirmedAtMs !== b.confirmedAtMs) return a.confirmedAtMs - b.confirmedAtMs;
+    const ra = a.campaignRunId ?? "";
+    const rb = b.campaignRunId ?? "";
+    if (ra !== rb) return ra.localeCompare(rb);
+    return a.campaignId.localeCompare(b.campaignId);
+  })[0];
+}

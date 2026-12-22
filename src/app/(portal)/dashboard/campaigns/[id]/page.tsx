@@ -24,8 +24,9 @@ import { getMetaAccountInfo } from "@/lib/meta-balance";
 import { META_PAYMENT_PAUSE_REASON } from "@/lib/meta-payment";
 import { CampaignForm } from "../campaign-form";
 import { CampaignRecoveryPanel } from "../campaign-recovery-panel";
+import { DraftDriftBanner } from "../draft-drift-banner";
 import { FailureSummary, SkippedSummary } from "../failure-summary";
-import { getRecentCampaignSuggestions, rankSendersByAffinity } from "@/lib/previous-campaign-planner";
+import { evaluateDraftDrift, getRecentCampaignSuggestions, rankSendersByAffinity } from "@/lib/previous-campaign-planner";
 import { campaignFormData } from "../form-data";
 import { templateLabel } from "@/lib/plain-error";
 import { STOP_CONFIRM } from "@/lib/held";
@@ -122,16 +123,23 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
     confirmLabel: "Yes, verify & resume",
   };
 
-  // Multi-number recovery summary for Surface 2 (marketing campaigns that have run before).
-  const [recoverySuggestions, rankedSenders] =
+  // Multi-number recovery summary for Surface 2 (marketing campaigns that have run before)
+  // and live Draft Drift check (Gap 10) for unlaunched marketing drafts.
+  const [recoverySuggestions, rankedSenders, draftDrift] = await Promise.all([
     runIds.length && c.template.category === "MARKETING"
-      ? await Promise.all([
-          getRecentCampaignSuggestions(c.clientId, { lookbackDays: 30 }).then((rows) =>
-            rows.filter((r) => r.campaignId === c.id),
-          ).catch(() => []),
-          rankSendersByAffinity(c.clientId, { templateId: c.templateId }).catch(() => []),
-        ])
-      : [[], []];
+      ? getRecentCampaignSuggestions(c.clientId, {
+          lookbackDays: 30,
+          includeExpired: true,
+          onlyCampaignId: c.id,
+        }).catch(() => [])
+      : Promise.resolve([]),
+    runIds.length && c.template.category === "MARKETING"
+      ? rankSendersByAffinity(c.clientId, { templateId: c.templateId }).catch(() => [])
+      : Promise.resolve([]),
+    !runIds.length && c.template.category === "MARKETING"
+      ? evaluateDraftDrift(c.clientId, c.id).catch(() => null)
+      : Promise.resolve(null),
+  ]);
   const recoverySummary = recoverySuggestions[0] ?? null;
 
   return (
@@ -325,6 +333,8 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
           </dl>
         </Card>
       )}
+
+      {draftDrift && <DraftDriftBanner report={draftDrift} canManage={scope.canManage} />}
 
       {!scope.canManage ? (
         <Card className="card-3d">

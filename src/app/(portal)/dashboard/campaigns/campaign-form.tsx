@@ -16,10 +16,27 @@ import { templateLabel } from "@/lib/plain-error";
 import { useTr } from "@/lib/i18n/context";
 import { dayName, DAYS, describeScheduleSummary, effectiveInterval, estimateDuration, formatMinutes, SCHEDULER_TICK_MINUTES, TIME_PRESETS, WEEKLY_PAIRS } from "@/lib/schedule";
 import { AUDIENCE_PREFIX, decodeTags, describeTags, encodeTags, TAGS_PREFIX, type TagPick } from "@/lib/audience-tags";
-import { countCampaignAudience, countCampaignAudienceDetailed, saveCampaign, searchCampaignCustomers, type AudienceDetailedPartition, type CampaignInput } from "../actions/campaigns";
+import {
+  countCampaignAudience,
+  countCampaignAudienceDetailed,
+  findEquivalentTemplateAction,
+  getDirectCampaignImpactAction,
+  getRankedSendersAction,
+  saveCampaign,
+  searchCampaignCustomers,
+  type AudienceDetailedPartition,
+  type CampaignInput,
+} from "../actions/campaigns";
+import { cloneTemplateToWaba } from "../actions/templates";
 import { SegmentPicker, type Capacity, type SegmentSummaryProps } from "./segment-picker";
 import { PreviousCampaignCard, type ActiveRecoveryPlan } from "./previous-campaign-card";
-import type { PreviousCampaignStrategy } from "@/lib/previous-campaign-planner-shared";
+import {
+  RISK_MODAL_COPY,
+  type DirectCampaignImpactPreview,
+  type PreviousCampaignStrategy,
+  type SenderAffinityCandidate,
+} from "@/lib/previous-campaign-planner-shared";
+import { RISK_POLICY_VERSION } from "@/lib/marketing-frequency-shared";
 
 type SendTo = "all" | "tags" | "saved";
 type ScheduleMode = "DATE" | "WEEKLY_1" | "WEEKLY_2" | "WEEKDAYS" | "DAILY" | "CUSTOM";
@@ -160,6 +177,105 @@ export function CampaignForm({
   const [activeTab, setActiveTab] = useState<"eligible" | "gap" | "meta" | "excluded">("eligible");
   const [cohortStrategy, setCohortStrategy] = useState<"ALL_ELIGIBLE" | "SPLIT_CHILD_DRAFT" | "DEFER_ALL">("ALL_ELIGIBLE");
   const [recoveryPlan, setRecoveryPlan] = useState<ActiveRecoveryPlan | null>(null);
+  const [recoveryModalNonce, setRecoveryModalNonce] = useState(0);
+
+  // Gap 1: Recommended Number Advisor inside "Send from" picker
+  const [rankedSenders, setRankedSenders] = useState<SenderAffinityCandidate[]>([]);
+  const [cloningTemplate, setCloningTemplate] = useState(false);
+
+  // Persona B: Direct Campaign Impact Preview & Level 3 Receipt Modal (when recoveryPlan is not active)
+  const [directImpact, setDirectImpact] = useState<DirectCampaignImpactPreview | null>(null);
+  const [directModalOpen, setDirectModalOpen] = useState(false);
+  const [directChecked, setDirectChecked] = useState(false);
+  const [acceptedDirectImpactHash, setAcceptedDirectImpactHash] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (numbers.length <= 1) return;
+    let active = true;
+    const t = setTimeout(async () => {
+      const rows = await getRankedSendersAction(id, c.templateId || null).catch(() => []);
+      if (active) setRankedSenders(rows);
+    }, 150);
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
+  }, [id, c.templateId, numbers.length]);
+
+  const scheduleKey = `${c.scheduleType}:${c.runDate}:${c.sendTime}:${[...c.daysOfWeek].sort().join(",")}`;
+
+  const applyUnlockSchedule = (isoUtc: string) => {
+    try {
+      const d = new Date(isoUtc);
+      const runDate = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(d);
+      const timeParts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }).formatToParts(d);
+      const hh = timeParts.find((p) => p.type === "hour")?.value ?? "10";
+      const mm = timeParts.find((p) => p.type === "minute")?.value ?? "00";
+      const sendTime = `${hh === "24" ? "00" : hh}:${mm}`;
+      setScheduleMode("DATE");
+      set({ scheduleType: "ONCE", runDate, sendTime, daysOfWeek: [] });
+      toast(
+        true,
+        isTa
+          ? `அன்லாக் நேரத்திற்கு (${formatUnlockIST(isoUtc, true)}) திட்டமிடப்பட்டது.`
+          : `Scheduled for unlock window (${formatUnlockIST(isoUtc, false)} IST).`,
+      );
+    } catch {
+      // Ignore invalid date
+    }
+  };
+
+  const handleSelectSender = async (nextId: string) => {
+    const next = numbers.find((n) => n.id === nextId) ?? numbers[0];
+    const prevTemplateId = c.templateId;
+    const keep = templates.find(
+      (t) => t.id === prevTemplateId && (!t.businessAccountId || t.businessAccountId === next.businessAccountId),
+    );
+    // Immediately clear stale counts & recovery previews when switching sender!
+    setPartition(null);
+    setRecoveryPlan(null);
+    setDirectImpact(null);
+    setAcceptedDirectImpactHash(null);
+    set({ senderId: nextId, templateId: keep ? prevTemplateId : "" });
+
+    // Gap 5: If template belonged to another WABA, auto-match strict approved equivalent on target WABA!
+    if (!keep && prevTemplateId && next?.businessAccountId) {
+      const parity = await findEquivalentTemplateAction(id, prevTemplateId, next.businessAccountId).catch(() => null);
+      if (parity?.matchId && parity.matchStatus === "EXACT_APPROVED") {
+        set({ senderId: nextId, templateId: parity.matchId });
+        toast(
+          true,
+          isTa
+            ? `இந்த எண்ணின் WABA-வில் பொருந்தும் அனுமதிக்கப்பட்ட டெம்ப்ளேட் "${templateLabel(parity.matchName ?? "")}" தானாகத் தேர்ந்தெடுக்கப்பட்டது.`
+            : `Auto-selected exact approved equivalent "${templateLabel(parity.matchName ?? "")}" on ${next.label}.`,
+        );
+      }
+    }
+  };
+
+  const handleCloneTemplateToCurrentWaba = async (sourceTplId: string) => {
+    if (!sender?.businessAccountId || cloningTemplate) return;
+    setCloningTemplate(true);
+    try {
+      const res = await safeAction(() => cloneTemplateToWaba(sourceTplId, sender.businessAccountId, true));
+      toastResult(res);
+      if (res.ok) {
+        router.refresh();
+      }
+    } finally {
+      setCloningTemplate(false);
+    }
+  };
 
   useEffect(() => {
     const t = setTimeout(async () => {
@@ -216,6 +332,61 @@ export function CampaignForm({
   );
   const isBlockedByQuality = isSenderRed && isMarketing;
   const hasApprovedMarketingForSender = usable.some((t) => t.category === "MARKETING" && t.status === "APPROVED");
+  const otherWabaMarketingTemplate = useMemo(
+    () =>
+      sender
+        ? templates.find(
+            (t) =>
+              t.category === "MARKETING" &&
+              t.status === "APPROVED" &&
+              t.businessAccountId &&
+              t.businessAccountId !== sender.businessAccountId,
+          ) ?? null
+        : null,
+    [sender, templates],
+  );
+  const recommendedSender = useMemo(
+    () => rankedSenders.find((s) => s.isHealthyForMarketing) ?? rankedSenders[0] ?? null,
+    [rankedSenders],
+  );
+
+  // Persona B live cross-campaign impact + 14d same-offer repeat + 1/24h–3/7d unlock waves
+  const directImpactKey = JSON.stringify([
+    id,
+    c.senderId,
+    c.templateId,
+    c.audienceTag,
+    c.includeIds,
+    c.excludeIds,
+    picked,
+    scheduleKey,
+    Boolean(recoveryPlan),
+    isMarketing,
+  ]);
+  useEffect(() => {
+    if (!isMarketing || recoveryPlan || c.audienceTag === "cohort:frozen") {
+      setDirectImpact(null);
+      return;
+    }
+    let active = true;
+    const t = setTimeout(async () => {
+      const res = await getDirectCampaignImpactAction(id, {
+        currentSenderId: c.senderId || null,
+        currentAudienceTag: c.audienceTag || null,
+        includeIds: c.includeIds,
+        excludeIds: c.excludeIds,
+        segments: picked,
+        templateId: c.templateId || null,
+        scheduleKey,
+      }).catch(() => null);
+      if (active) setDirectImpact(res);
+    }, 350);
+    return () => {
+      active = false;
+      clearTimeout(t);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [directImpactKey]);
 
   // Real send reach: respects active previous-campaign recovery plan or chosen cooldown strategy
   const gapHours = partition?.marketingGap.gapHours ?? 72;
@@ -255,12 +426,17 @@ export function CampaignForm({
       return;
     }
     if (recoveryPlan?.preview.requiresRiskAck && !recoveryPlan.riskAck?.accepted) {
-      toast(
-        false,
-        isTa
-          ? "தொடர்வதற்கு முன் பல-எண் அபாய உறுதிப்படுத்தலை நிறைவு செய்யவும்."
-          : "Please review and confirm the cross-number risk modal before saving.",
-      );
+      setRecoveryModalNonce((n) => n + 1);
+      return;
+    }
+    if (
+      !recoveryPlan &&
+      isMarketing &&
+      directImpact?.requiresReceiptAck &&
+      acceptedDirectImpactHash !== directImpact.impactHash
+    ) {
+      setDirectChecked(false);
+      setDirectModalOpen(true);
       return;
     }
     start(async () => {
@@ -277,7 +453,15 @@ export function CampaignForm({
                 riskAck: recoveryPlan.riskAck,
               },
             }
-          : {}),
+          : directImpact?.requiresReceiptAck && acceptedDirectImpactHash === directImpact.impactHash
+            ? {
+                directImpactAck: {
+                  accepted: true,
+                  impactHash: directImpact.impactHash,
+                  riskPolicyVersion: RISK_POLICY_VERSION,
+                },
+              }
+            : {}),
       };
       const r = await safeAction(() => saveCampaign(id, payload));
       toastResult(r);
@@ -322,23 +506,79 @@ export function CampaignForm({
               <input className="field" placeholder="Weekly offers" value={c.name} onChange={(e) => set({ name: e.target.value })} />
             </Field>
             {numbers.length > 1 && (
-              <div className="sm:col-span-2">
-                <label htmlFor="sender" className="mb-1.5 block text-sm font-medium text-ink-2">{tr("Send from")}</label>
+              <div className="sm:col-span-2 space-y-2">
+                <label htmlFor="sender" className="block text-sm font-medium text-ink-2">{tr("Send from")}</label>
                 <Picker
                   id="sender"
                   title="Send from"
                   value={c.senderId}
-                  onChange={(id) => {
-                    const next = numbers.find((n) => n.id === id) ?? numbers[0];
-                    const keep = templates.find((t) => t.id === c.templateId && (!t.businessAccountId || t.businessAccountId === next.businessAccountId));
-                    set({ senderId: id, templateId: keep ? c.templateId : "" });
+                  onChange={(nextId) => {
+                    void handleSelectSender(nextId);
                   }}
                   options={[
                     { value: "", label: "Default number", hint: numbers.find((n) => n.isDefault)?.label ?? numbers[0].label },
                     ...numbers.map((n) => ({ value: n.id, label: n.label, hint: n.dailyLimit ? (isTa ? `நாளுக்கு ${n.dailyLimit.toLocaleString("en-IN")} பேர் வரை` : `Up to ${n.dailyLimit.toLocaleString("en-IN")} people a day`) : "No daily limit" })),
                   ]}
                 />
-                <p className="mt-1.5 text-xs text-muted">{tr("Templates below are the ones approved for this number.")}</p>
+                {/* Gap 1: Recommended Number Advisor inside "Send from" */}
+                {recommendedSender && (
+                  <div
+                    data-testid="recommended-sender-advisor"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-emerald-300/60 bg-emerald-50/45 px-3 py-2 text-xs dark:border-emerald-800/50 dark:bg-emerald-950/20"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="pill ok">{isTa ? "பரிந்துரைக்கப்படும் எண்" : "Best fit"}</span>
+                        <span className="font-semibold text-ink">{recommendedSender.label}</span>
+                        {recommendedSender.isHealthyForMarketing && (
+                          <span className="text-2xs font-medium text-emerald-700 dark:text-emerald-400">GREEN</span>
+                        )}
+                        {recommendedSender.sameWabaAsTemplate && (
+                          <span className="text-2xs text-muted">· {isTa ? "அதே WABA" : "Same WABA"}</span>
+                        )}
+                        {recommendedSender.isPreferredForAudience ? (
+                          <span className="text-2xs text-muted">· {isTa ? "வழக்கமான வாடிக்கையாளர் எண்" : "Established thread"}</span>
+                        ) : recommendedSender.isDefault ? (
+                          <span className="text-2xs text-muted">· {isTa ? "முதன்மை எண்" : "Primary number"}</span>
+                        ) : null}
+                      </div>
+                      {rankedSenders.some((s) => s.id !== recommendedSender.id && s.notRecommendedReason) && (
+                        <p className="text-2xs text-muted">
+                          {rankedSenders
+                            .filter((s) => s.id !== recommendedSender.id && s.notRecommendedReason)
+                            .slice(0, 2)
+                            .map((s) => {
+                              const r =
+                                s.notRecommendedReason === "needs_sync"
+                                  ? isTa ? "Sync தேவை" : "Needs health sync"
+                                  : s.notRecommendedReason === "unhealthy"
+                                    ? isTa ? "தரம் நிறுத்தம்" : "Paused (Health)"
+                                    : s.notRecommendedReason === "template_missing"
+                                      ? isTa ? "டெம்ப்ளேட் இல்லை" : "Template unavailable"
+                                      : s.notRecommendedReason === "capped"
+                                        ? isTa ? "தினசரி வரம்பு" : "Daily cap reached"
+                                        : isTa ? "வேறு WABA" : "Other WABA";
+                              return `${s.label.split(" · ")[0]}: ${r}`;
+                            })
+                            .join(" · ")}
+                        </p>
+                      )}
+                    </div>
+                    {effectiveSenderId !== recommendedSender.id && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="secondary"
+                        onClick={() => {
+                          void handleSelectSender(recommendedSender.id);
+                        }}
+                      >
+                        {isTa ? "பரிந்துரைத்த எண்ணைப் பயன்படுத்து" : "Use recommended number"}
+                      </Button>
+                    )}
+                  </div>
+                )}
+                <p className="text-xs text-muted">{tr("Templates below are the ones approved for this number.")}</p>
               </div>
             )}
             <div className="sm:col-span-2">
@@ -368,8 +608,23 @@ export function CampaignForm({
                         : `No approved Marketing template is available for ${sender.label} yet.`}
                   </span>
                   <div className="flex flex-wrap gap-2">
+                    {otherWabaMarketingTemplate && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="primary"
+                        loading={cloningTemplate}
+                        onClick={() => {
+                          void handleCloneTemplateToCurrentWaba(otherWabaMarketingTemplate.id);
+                        }}
+                      >
+                        {isTa
+                          ? `"${templateLabel(otherWabaMarketingTemplate.name)}"-ஐ இந்த WABA-க்கு நகலெடுத்து அனுப்பு`
+                          : `Copy "${templateLabel(otherWabaMarketingTemplate.name)}" to this WABA & submit`}
+                      </Button>
+                    )}
                     <a
-                      className="btn sm primary"
+                      className="btn sm secondary"
                       href={`/dashboard/templates/new?waba=${encodeURIComponent(sender.businessAccountId)}`}
                     >
                       {isTa ? "இந்த எண்ணிற்கு உருவாக்கு" : "Create for this number"}
@@ -518,12 +773,187 @@ export function CampaignForm({
                   includeIds={c.includeIds}
                   excludeIds={c.excludeIds}
                   segments={picked}
-                  scheduleKey={`${c.scheduleType}:${c.runDate}:${c.sendTime}:${[...c.daysOfWeek].sort().join(",")}`}
+                  scheduleKey={scheduleKey}
                   initialFromCampaignId={initialRecovery?.fromCampaignId}
                   initialStrategy={initialRecovery?.strategy}
+                  openModalNonce={recoveryModalNonce}
+                  onApplySchedule={applyUnlockSchedule}
                   onPlanChange={setRecoveryPlan}
                 />
               )}
+
+              {/* Persona B: Live Cross-Campaign Ripple, 14d Same-Offer Repeat & 1/24h–3/7d Unlock Waves (Direct Send) */}
+              {!recoveryPlan && isMarketing && directImpact && directImpact.impactTier !== "LEVEL_1_INLINE" && (
+                <div
+                  data-testid="direct-impact-strip"
+                  className={cn(
+                    "space-y-2 rounded-control border p-3 text-xs",
+                    directImpact.impactTier === "LEVEL_3_MODAL"
+                      ? "border-amber-400/70 bg-amber-50/55 dark:border-amber-700/60 dark:bg-amber-950/25"
+                      : "border-indigo-300/60 bg-indigo-50/45 dark:border-indigo-800/50 dark:bg-indigo-950/20",
+                  )}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="flex items-center gap-1.5 font-semibold text-ink">
+                      <AlertCircle aria-hidden className="size-4 shrink-0 text-amber-600" />
+                      {directImpact.impactTier === "LEVEL_3_MODAL"
+                        ? isTa ? "லைவ் பிரச்சார தாக்க அறிவிப்பு (உறுதிப்படுத்தல் தேவை)" : "Live Campaign Impact Notice (Confirmation Required)"
+                        : isTa ? "லைவ் பிரச்சார அட்டவணை & வரம்பு விபரம்" : "Live Schedule & Frequency Notice"}
+                    </span>
+                    <div className="flex flex-wrap gap-1.5">
+                      {directImpact.recommendedScheduleAt && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => applyUnlockSchedule(directImpact.recommendedScheduleAt!)}
+                        >
+                          <CalendarIcon aria-hidden className="size-3.5 shrink-0" />
+                          {isTa ? "அன்லாக் நேரத்தில் திட்டமிடு" : "Schedule at unlock"}
+                        </Button>
+                      )}
+                      {directImpact.requiresReceiptAck && acceptedDirectImpactHash !== directImpact.impactHash && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="primary"
+                          onClick={() => {
+                            setDirectChecked(false);
+                            setDirectModalOpen(true);
+                          }}
+                        >
+                          {isTa ? "தாக்கத்தைச் சரிபார்" : "Review Impact"}
+                        </Button>
+                      )}
+                    </div>
+                  </div>
+                  <ul className="list-disc space-y-1 pl-4 text-2xs text-muted">
+                    {directImpact.tenantFrequencyProtected > 0 && (
+                      <li>
+                        {isTa
+                          ? `${directImpact.tenantFrequencyProtected} பேர் 1/24h–3/7d வரம்பில் உள்ளனர் (மீற முடியாது; அன்லாக் மதிப்பீடு: ${formatUnlockIST(directImpact.earliestFreqUnlockAt, true)}).`
+                          : `${directImpact.tenantFrequencyProtected} contact(s) protected by 1/24h–3/7d cap (non-bypassable; est. eligible ${formatUnlockIST(directImpact.earliestFreqUnlockAt, false)}).`}
+                      </li>
+                    )}
+                    {directImpact.sameTemplateRepeatCount > 0 && (
+                      <li className="font-medium text-amber-800 dark:text-amber-300">
+                        {isTa
+                          ? `ஒரே சலுகை / டெம்ப்ளேட் (14 நாட்கள்): ${directImpact.sameTemplateRepeatCount} பேர் ஏற்கனவே பெற்றுள்ளனர்.`
+                          : `Same offer / template repeat (14d): ${directImpact.sameTemplateRepeatCount} contact(s) already received this promotion.`}
+                      </li>
+                    )}
+                    {directImpact.overlappingCampaigns.slice(0, 3).map((ov) => (
+                      <li key={ov.campaignId}>
+                        {isTa
+                          ? `"${ov.campaignName}" (${ov.scheduleType}) கேம்பெயினில் ${ov.overlapCount} பொதுவானவர்கள் (${ov.totalEligible} → ${ov.projectedAfter}).`
+                          : `Competing "${ov.campaignName}" (${ov.scheduleType}): ${ov.overlapCount} overlapping (${ov.totalEligible} → ${ov.projectedAfter}).`}
+                      </li>
+                    ))}
+                  </ul>
+                  {directImpact.requiresReceiptAck && acceptedDirectImpactHash === directImpact.impactHash && (
+                    <p className="flex items-center gap-1 text-2xs font-semibold text-emerald-700 dark:text-emerald-400">
+                      <CheckCircle2 aria-hidden className="size-3.5 shrink-0" />
+                      {isTa ? "தாக்க உறுதிப்படுத்தல் பதிவானது." : "Impact receipt acknowledged for this plan."}
+                    </p>
+                  )}
+                </div>
+              )}
+
+              {/* Persona B Level 3 Impact Receipt Modal */}
+              <Sheet
+                open={directModalOpen}
+                onClose={() => setDirectModalOpen(false)}
+                title={isTa ? RISK_MODAL_COPY.ta.directTitle : RISK_MODAL_COPY.en.directTitle}
+                className="sm:max-w-lg"
+                footer={
+                  <div className="flex w-full justify-end gap-2">
+                    <Button variant="secondary" onClick={() => setDirectModalOpen(false)}>
+                      {isTa ? "ரத்து செய்" : "Cancel"}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      disabled={!directChecked}
+                      onClick={() => {
+                        if (directImpact) setAcceptedDirectImpactHash(directImpact.impactHash);
+                        setDirectModalOpen(false);
+                      }}
+                    >
+                      {isTa ? "உறுதிப்படுத்தித் தொடர்" : "Acknowledge & Continue"}
+                    </Button>
+                  </div>
+                }
+              >
+                {directImpact && (
+                  <div className="space-y-3 text-xs">
+                    <Callout tone="warning">
+                      <p className="leading-relaxed">
+                        {isTa ? RISK_MODAL_COPY.ta.warning : RISK_MODAL_COPY.en.warning}
+                      </p>
+                    </Callout>
+                    {directImpact.recommendedScheduleAt && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-emerald-300/60 bg-emerald-50/40 p-2.5 dark:border-emerald-800/50 dark:bg-emerald-950/20">
+                        <span className="font-medium text-emerald-900 dark:text-emerald-200">
+                          {isTa ? "பாதுகாப்பான மாற்று வழி:" : "Safer option:"}
+                        </span>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => {
+                            applyUnlockSchedule(directImpact.recommendedScheduleAt!);
+                            setDirectModalOpen(false);
+                          }}
+                        >
+                          <CalendarIcon aria-hidden className="size-3.5 shrink-0" />
+                          {isTa
+                            ? `அன்லாக் நேரத்தில் திட்டமிடு (${formatUnlockIST(directImpact.recommendedScheduleAt, true)})`
+                            : `Schedule at unlock (${formatUnlockIST(directImpact.recommendedScheduleAt, false)})`}
+                        </Button>
+                      </div>
+                    )}
+                    <dl className="divide-y divide-line rounded-control border border-line bg-panel p-3">
+                      <div className="flex justify-between py-1.5">
+                        <dt className="text-muted">{isTa ? "ஒரே சலுகை திரும்ப (14 நாட்கள்):" : "Same offer repeat (14d):"}</dt>
+                        <dd className="tabular font-bold text-amber-700 dark:text-amber-400">
+                          {directImpact.sameTemplateRepeatCount.toLocaleString("en-IN")}
+                        </dd>
+                      </div>
+                      <div className="flex justify-between py-1.5">
+                        <dt className="text-muted">{isTa ? "1/24h–3/7d பாதுகாப்பில்:" : "Protected by 1/24h–3/7d cap:"}</dt>
+                        <dd className="tabular font-semibold text-ink">
+                          {directImpact.tenantFrequencyProtected.toLocaleString("en-IN")}
+                        </dd>
+                      </div>
+                      {directImpact.overlappingCampaigns.length > 0 && (
+                        <div className="py-1.5 space-y-1">
+                          <dt className="text-muted">{isTa ? "பிற கேம்பெயின்களில் தாக்கம்:" : "Ripple on scheduled campaigns:"}</dt>
+                          <dd className="space-y-0.5 font-medium text-ink">
+                            {directImpact.overlappingCampaigns.slice(0, 4).map((ov) => (
+                              <div key={ov.campaignId} className="flex justify-between gap-2">
+                                <span className="truncate">{ov.campaignName}</span>
+                                <span className="tabular shrink-0 text-amber-700 dark:text-amber-400">
+                                  {ov.totalEligible} → {ov.projectedAfter} (-{ov.overlapCount})
+                                </span>
+                              </div>
+                            ))}
+                          </dd>
+                        </div>
+                      )}
+                    </dl>
+                    <label className="flex items-start gap-2.5 rounded-control border border-amber-400/60 bg-amber-50/40 p-3 cursor-pointer dark:bg-amber-950/20">
+                      <input
+                        type="checkbox"
+                        checked={directChecked}
+                        onChange={(e) => setDirectChecked(e.target.checked)}
+                        className="mt-0.5 text-brand focus:ring-brand"
+                      />
+                      <span className="leading-relaxed text-ink">
+                        {isTa ? RISK_MODAL_COPY.ta.checkbox : RISK_MODAL_COPY.en.checkbox}
+                      </span>
+                    </label>
+                  </div>
+                )}
+              </Sheet>
 
               {/* Pre-Flight Audience Health & Safety Card */}
               <div className="space-y-3.5 rounded-panel border border-brand/25 bg-brand-soft/20 p-4 sm:p-5" data-testid="campaign-preflight-card">
