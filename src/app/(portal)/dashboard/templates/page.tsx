@@ -1,4 +1,4 @@
-import { CheckCircle2, Clock, FileText, Megaphone, Plus, RefreshCw, Search } from "@/components/icons";
+import { CheckCircle2, Clock, FileText, Megaphone, Phone, Plus, RefreshCw, Search } from "@/components/icons";
 import { StaggerGroup, StaggerItem } from "@/components/motion";
 import type { Metadata } from "next";
 import Link from "@/components/intent-link";
@@ -6,6 +6,7 @@ import { Stat } from "@/components/ui";
 import { WhatsAppBubble } from "@/components/whatsapp-preview";
 
 import { TemplatePreview } from "./template-preview";
+import { WabaFilterBar } from "./waba-filter-bar";
 import { db } from "@/lib/db";
 import { fmtNumber } from "@/lib/format";
 import { templateLabel } from "@/lib/plain-error";
@@ -153,25 +154,24 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
       </p>
 
       {showWabaUi && (
-        <div className="chips" style={{ marginBottom: 10, alignItems: "center" }} aria-label="Filter by WhatsApp number">
-          <span className="muted small" style={{ marginRight: 4 }}>
-            <T ta="WhatsApp எண்:">WhatsApp number:</T>
-          </span>
-          <Link className="chip" href={qsFor({ waba: undefined })} aria-current={!activeWaba ? "true" : undefined} scroll={false}>
-            <T ta="அனைத்து எண்கள்">All numbers</T> <small>{allWabaTotal}</small>
-          </Link>
-          {accounts.map((a) => (
-            <Link
-              key={a.businessAccountId}
-              className="chip"
-              href={qsFor({ waba: a.businessAccountId })}
-              aria-current={activeWaba === a.businessAccountId ? "true" : undefined}
-              scroll={false}
-            >
-              {a.displayLabels.join(", ")} <small>{wabaCountById.get(a.businessAccountId) ?? 0}</small>
-            </Link>
-          ))}
-        </div>
+        <WabaFilterBar
+          accounts={accounts.map((a) => ({
+            businessAccountId: a.businessAccountId,
+            label: a.displayLabels.join(", "),
+            count: wabaCountById.get(a.businessAccountId) ?? 0,
+          }))}
+          allTotal={allWabaTotal}
+          activeWaba={activeWaba}
+          preserveParams={{
+            category: active,
+            q: query || undefined,
+            sort: sort !== "latest" ? sort : undefined,
+            st: st || undefined,
+            lg: lg || undefined,
+            fm: fm || undefined,
+          }}
+          canCreate={Boolean(canCreate)}
+        />
       )}
 
       <div className="chips" style={{ marginBottom: 12, alignItems: "center" }}>
@@ -199,9 +199,11 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
             <PAction action={syncTemplates} title="Fetch the latest templates and statuses from Meta">
               <RefreshCw aria-hidden className="ic shrink-0" style={{ width: 15, height: 15 }} /> <T ta="Meta-வுடன் ஒத்திசை">Sync with Meta</T>
             </PAction>
-            <Link className="btn primary sm" href={activeWaba ? `/dashboard/templates/new?waba=${encodeURIComponent(activeWaba)}` : "/dashboard/templates/new"}>
-              <Plus aria-hidden className="ic shrink-0" style={{ width: 15, height: 15 }} /> New template
-            </Link>
+            {!showWabaUi && (
+              <Link className="btn primary sm" href={activeWaba ? `/dashboard/templates/new?waba=${encodeURIComponent(activeWaba)}` : "/dashboard/templates/new"}>
+                <Plus aria-hidden className="ic shrink-0" style={{ width: 15, height: 15 }} /> New template
+              </Link>
+            )}
           </div>
         )}
       </form>
@@ -218,12 +220,25 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
             const otherAcc = showWabaUi ? otherAccountFor(t.businessAccountId) : null;
             return (
               <StaggerItem key={t.id} index={idx} className="card h-full" style={{ display: "flex", flexDirection: "column" }}>
-                <div className="hd" style={{ marginBottom: 10, flexWrap: "nowrap" }}>
+                <div className="hd" style={{ marginBottom: 8, flexWrap: "nowrap" }}>
                   <Link href={`/dashboard/templates/${t.id}`} title={t.name} style={{ fontWeight: 700, textDecoration: "none", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {templateLabel(t.name)}
                   </Link>
                   <span className={`pill ${sp2.tone}`}>{sp2.label}</span>
                 </div>
+                {showWabaUi && (
+                  <div style={{ marginBottom: 8 }}>
+                    <span
+                      className="inline-flex max-w-full items-center gap-1.5 rounded-full border border-brand/45 bg-brand-soft px-2.5 py-0.5 text-[11.5px] font-bold text-brand-deep"
+                      title={t.businessAccountId ? `WhatsApp account ${t.businessAccountId}` : "Shared / default account"}
+                    >
+                      <Phone aria-hidden className="size-3 shrink-0" />
+                      <span className="truncate">
+                        {accInfo ? accInfo.displayLabels.join(", ") : t.businessAccountId ? `WABA ${t.businessAccountId.slice(-4)}` : "Default account"}
+                      </span>
+                    </span>
+                  </div>
+                )}
                 <div className="phone" style={{ maxHeight: 240, overflow: "hidden" }}>
                   <WhatsAppBubble
                     header={r.header}
@@ -236,15 +251,6 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
                 </div>
                 <p className="muted small" style={{ marginTop: 10 }}>
                   <span className={`pill ${kindTone[t.category as Category]}`}>{CATEGORY_INFO[t.category as Category].label}</span>{" "}
-                  {showWabaUi && (
-                    <span
-                      className="pill info"
-                      style={{ marginLeft: 4 }}
-                      title={t.businessAccountId ? `WhatsApp account ${t.businessAccountId}` : "Shared / default account"}
-                    >
-                      {accInfo ? accInfo.displayLabels.join(", ") : t.businessAccountId ? `WABA ${t.businessAccountId.slice(-4)}` : "Default account"}
-                    </span>
-                  )}{" "}
                   {!scope.clientId && `${t.client.name} · `}
                   {t.language} · {formatOf(t)} · {t._count.campaigns ? `used in ${t._count.campaigns} campaign${t._count.campaigns > 1 ? "s" : ""}` : "not in a campaign yet"}
                   {t.qualityScore && t.qualityScore !== "UNKNOWN" && ` · quality ${t.qualityScore.toLowerCase()}`}
