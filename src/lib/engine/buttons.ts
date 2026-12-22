@@ -16,6 +16,9 @@ import { fillReply, PAYLOAD_PREFIX, quickReplies, type ActionKind } from "./keys
 // The tap is matched by our payload ("tb:<key>") or by the template message it answers (Meta's context.id), never by
 // the label alone, and only for the business that owns the receiving number, on a signed webhook.
 
+export const AUTO_REPLY_OFF_MODE = "off";
+export const isAutoReplyOff = (m: string | null | undefined) => m === AUTO_REPLY_OFF_MODE;
+
 export type Mode = "legacy" | "shadow" | "engine";
 export const MODES: Mode[] = ["legacy", "shadow", "engine"];
 export const asMode = (m: string | null | undefined): Mode => (MODES.includes(m as Mode) ? (m as Mode) : "legacy");
@@ -85,6 +88,7 @@ async function run(c: Cust, action: ActionKind, value: string | null, replyText:
 export async function handleButtonTap(c: Cust, m: TapMessage, opts: { inboundId: string; phoneNumberId?: string; signed: boolean }): Promise<boolean> {
   if (!opts.signed || !opts.inboundId || m.type !== "button") return false;
   const client = await db.client.findUnique({ where: { id: c.clientId }, select: { name: true, automationMode: true } });
+  if (isAutoReplyOff(client?.automationMode)) return false;
   const mode = asMode(client?.automationMode);
   if (mode === "legacy") return false;
   // Only for the business that owns the number the customer wrote to (never a guess between businesses).

@@ -34,7 +34,7 @@ import { markAiInFlight, reclaimAllExpiredAiLeases, reserveAiQuota, settleAiQuot
 import { resolveOutboundDecision } from "../workspace-guard";
 import { resolveEffectiveSender } from "../senders";
 import { retrieveTenantKnowledgeChunks } from "./knowledge-chunks";
-import { asMode } from "./buttons";
+import { asMode, isAutoReplyOff } from "./buttons";
 import {
   buildBotExecutionContext,
   hashBotGraph,
@@ -821,6 +821,8 @@ export async function runBotEngine(
     },
   });
   if (!client) return false;
+  // Global Chats master switch: when Auto-reply is OFF for this workspace, stop all bot/AI auto-replies across all numbers.
+  if (isAutoReplyOff(client.automationMode)) return false;
   const mode = asMode(client.automationMode);
   if (mode === "legacy") return false;
   const tenantCustomFields = readFields(client.customFields, "customer");
