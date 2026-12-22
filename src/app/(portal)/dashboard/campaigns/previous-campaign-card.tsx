@@ -31,6 +31,26 @@ export type ActiveRecoveryPlan = {
   preview: CombinedSplitPreview;
 };
 
+function toISTInputValue(iso: string | null | undefined): string {
+  if (!iso) return "";
+  try {
+    const parts = new Intl.DateTimeFormat("en-GB", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(new Date(iso));
+    const g = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
+    const hh = g("hour") === "24" ? "00" : g("hour");
+    return `${g("year")}-${g("month")}-${g("day")}T${hh}:${g("minute")}`;
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
+
 function formatIST(iso: string | null | undefined): string {
   if (!iso) return "—";
   try {
@@ -151,7 +171,7 @@ export function PreviousCampaignCard({
       }
       setPreview(res);
       if (!splitSecondRunAt && res.unlocks.recommendedPart2At) {
-        setSplitSecondRunAt(res.unlocks.recommendedPart2At.slice(0, 16));
+        setSplitSecondRunAt(toISTInputValue(res.unlocks.recommendedPart2At));
       }
       // Automatically invalidate acceptance if fingerprint changed!
       const isAckValid =
@@ -344,10 +364,10 @@ export function PreviousCampaignCard({
               </p>
               <div className="flex flex-wrap gap-x-3 gap-y-1 text-2xs text-muted">
                 {preview.unlocks.earliestMetaRetryAt && counts.metaDetail.held131049 > 0 && (
-                  <span className="inline-flex items-center gap-1">
-                    <Clock aria-hidden className="size-3 text-purple-600" />
-                    {isTa ? "131049 ஆரம்ப மறுமுயற்சி:" : "131049 earliest retry:"}{" "}
-                    <b>{formatHonestCountdown(preview.unlocks.earliestMetaRetryAt, Date.now(), isTa)}</b>{" "}
+                  <span className="flex flex-wrap items-center gap-x-1 gap-y-0.5 leading-snug">
+                    <Clock aria-hidden className="size-3 shrink-0 text-purple-600" />
+                    <span>{isTa ? "131049 ஆரம்ப மறுமுயற்சி:" : "131049 earliest retry:"}</span>
+                    <b className="text-ink">{formatHonestCountdown(preview.unlocks.earliestMetaRetryAt, Date.now(), isTa)}</b>
                     <Link href={`/dashboard/campaigns/${preview.sourceCampaign.id}`} className="underline text-brand-deep">
                       ({isTa ? "மூல கேம்பெயினில்" : "on original campaign"})
                     </Link>
