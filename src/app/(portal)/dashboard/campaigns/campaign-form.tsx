@@ -388,15 +388,23 @@ export function CampaignForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [directImpactKey]);
 
-  // Real send reach: respects active previous-campaign recovery plan or chosen cooldown strategy
+  // Real send reach: respects active previous-campaign recovery plan or canonical disjoint decision counts
   const gapHours = partition?.marketingGap.gapHours ?? 72;
+  const canonical = isMarketing ? partition?.canonicalSummary : undefined;
+  const canonicalEligibleNow = canonical ? canonical.eligibleToSendNow : (partition?.eligibleNow ?? 0);
+  const canonicalDeferredFreq = canonical ? canonical.deferredByFrequency : 0;
+  const canonicalDeferredCooldown = canonical ? canonical.deferredByCooldown : (partition?.marketingGap.count ?? 0);
+  const canonicalMeta = canonical ? canonical.metaProtected : (partition?.metaHoldback.count ?? 0);
+  const canonicalExcluded = canonical ? canonical.permanentlyExcluded + canonical.unreadSuppressed : (partition?.excluded.total ?? 0);
+  const canonicalTotal = canonical ? canonical.audienceMatches : (partition?.total ?? 0);
+
   const size =
     recoveryPlan && isMarketing
       ? recoveryPlan.preview.counts.sendableNow
       : partition && isMarketing
         ? cohortStrategy === "DEFER_ALL"
-          ? partition.eligibleNow + partition.marketingGap.count
-          : partition.eligibleNow
+          ? canonicalEligibleNow + canonicalDeferredFreq + canonicalDeferredCooldown
+          : canonicalEligibleNow
         : rawSize;
   // While the server is counting (or couldn't), the summary shows that instead of 0.
   const sizeKnown = !serverSize || (!counting && (counted?.n ?? -1) >= 0);
@@ -859,41 +867,106 @@ export function CampaignForm({
                 </div>
               )}
 
-              {/* Persona B Level 3 Impact Receipt Modal */}
+              {/* Persona B Level 3 Impact Receipt Modal (Upgraded Visual Design + Sticky Footer Ack) */}
               <Sheet
                 open={directModalOpen}
                 onClose={() => setDirectModalOpen(false)}
                 title={isTa ? RISK_MODAL_COPY.ta.directTitle : RISK_MODAL_COPY.en.directTitle}
-                className="sm:max-w-lg"
+                className="sm:max-w-xl"
                 footer={
-                  <div className="flex w-full justify-end gap-2">
-                    <Button variant="secondary" onClick={() => setDirectModalOpen(false)}>
-                      {isTa ? "ரத்து செய்" : "Cancel"}
-                    </Button>
-                    <Button
-                      variant="primary"
-                      disabled={!directChecked}
-                      onClick={() => {
-                        if (directImpact) setAcceptedDirectImpactHash(directImpact.impactHash);
-                        setDirectModalOpen(false);
-                      }}
+                  <div className="w-full space-y-2.5" data-testid="direct-impact-sticky-footer">
+                    <label
+                      htmlFor="persona-b-impact-ack"
+                      className="flex items-start gap-2.5 rounded-control border-2 border-amber-400/75 bg-amber-50/60 px-3 py-2 text-xs cursor-pointer dark:bg-amber-950/30"
                     >
-                      {isTa ? "உறுதிப்படுத்தித் தொடர்" : "Acknowledge & Continue"}
-                    </Button>
+                      <input
+                        id="persona-b-impact-ack"
+                        type="checkbox"
+                        checked={directChecked}
+                        onChange={(e) => setDirectChecked(e.target.checked)}
+                        className="mt-0.5 shrink-0 text-brand focus:ring-brand"
+                      />
+                      <span className="leading-snug font-medium text-ink">
+                        {isTa ? RISK_MODAL_COPY.ta.checkbox : RISK_MODAL_COPY.en.checkbox}
+                      </span>
+                    </label>
+                    <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                      <span className="text-2xs text-muted">
+                        {isTa ? "அனைத்து பாதுகாப்பு வரம்புகளும் பதிவாகும்" : "Audit-logged · Zero raw phone numbers stored"}
+                      </span>
+                      <div className="flex flex-wrap gap-2">
+                        <Button variant="secondary" onClick={() => setDirectModalOpen(false)}>
+                          {isTa ? "ரத்து செய்" : "Cancel"}
+                        </Button>
+                        <Button
+                          variant="primary"
+                          disabled={!directChecked}
+                          onClick={() => {
+                            if (directImpact) setAcceptedDirectImpactHash(directImpact.impactHash);
+                            setDirectModalOpen(false);
+                          }}
+                        >
+                          {isTa ? "உறுதிப்படுத்தித் தொடர்" : "Acknowledge & Continue"}
+                        </Button>
+                      </div>
+                    </div>
                   </div>
                 }
               >
                 {directImpact && (
-                  <div className="space-y-3 text-xs">
+                  <div className="space-y-3 text-xs" data-testid="direct-impact-modal-body">
+                    <div className="grid grid-cols-3 gap-2 text-center">
+                      <div className="rounded-control border border-emerald-300/60 bg-emerald-50/70 px-2 py-2 dark:border-emerald-800/60 dark:bg-emerald-950/25">
+                        <p className="text-[11px] font-medium text-emerald-800 dark:text-emerald-300">
+                          {isTa ? "இப்போது அனுப்பத் தகுதி" : "Eligible to send now"}
+                        </p>
+                        <p className="tabular mt-0.5 text-lg font-extrabold text-emerald-700 dark:text-emerald-400">
+                          {directImpact.sendableNowAfterFreq.toLocaleString("en-IN")}
+                        </p>
+                        <p className="text-[10px] leading-tight text-emerald-800/80 dark:text-emerald-300/80">
+                          {isTa ? "நேரடி WhatsApp விநியோகம்" : "Live WhatsApp delivery"}
+                        </p>
+                      </div>
+                      <div className="rounded-control border border-amber-300/70 bg-amber-50/70 px-2 py-2 dark:border-amber-800/60 dark:bg-amber-950/25">
+                        <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                          {isTa ? "ஒரே சலுகை (14d)" : "Same Offer (14d)"}
+                        </p>
+                        <p className="tabular mt-0.5 text-lg font-extrabold text-amber-800 dark:text-amber-300">
+                          {directImpact.sameTemplateRepeatCount.toLocaleString("en-IN")}
+                        </p>
+                        <p className="text-[10px] leading-tight text-amber-800/80 dark:text-amber-300/80">
+                          {isTa ? "அனைத்து WABA-க்களிலும்" : "Across all WABAs"}
+                        </p>
+                      </div>
+                      <div className="rounded-control border border-indigo-300/60 bg-indigo-50/70 px-2 py-2 dark:border-indigo-800/60 dark:bg-indigo-950/25">
+                        <p className="text-[11px] font-medium text-indigo-800 dark:text-indigo-300">
+                          {isTa ? "1/24h–3/7d பாதுகாப்பு" : "Freq Protected"}
+                        </p>
+                        <p className="tabular mt-0.5 text-lg font-extrabold text-indigo-700 dark:text-indigo-400">
+                          {directImpact.tenantFrequencyProtected.toLocaleString("en-IN")}
+                        </p>
+                        <p className="text-[10px] leading-tight text-indigo-800/80 dark:text-indigo-300/80">
+                          {isTa ? "மீற முடியாது" : "Non-bypassable"}
+                        </p>
+                      </div>
+                    </div>
+
                     <Callout tone="warning">
-                      <p className="leading-relaxed">
-                        {isTa ? RISK_MODAL_COPY.ta.warning : RISK_MODAL_COPY.en.warning}
-                      </p>
+                      <div className="flex items-start gap-2">
+                        <ShieldAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
+                        <div className="space-y-1 leading-relaxed">
+                          <p className="font-semibold text-ink">
+                            {isTa ? "இதை அனுப்பினால் என்ன நடக்கும்?" : "What happens if you proceed now?"}
+                          </p>
+                          <p>{isTa ? RISK_MODAL_COPY.ta.warning : RISK_MODAL_COPY.en.warning}</p>
+                        </div>
+                      </div>
                     </Callout>
+
                     {directImpact.recommendedScheduleAt && (
-                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-emerald-300/60 bg-emerald-50/40 p-2.5 dark:border-emerald-800/50 dark:bg-emerald-950/20">
-                        <span className="font-medium text-emerald-900 dark:text-emerald-200">
-                          {isTa ? "பாதுகாப்பான மாற்று வழி:" : "Safer option:"}
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-emerald-300/70 bg-gradient-to-r from-emerald-50/70 to-sky-50/50 p-2.5 dark:border-emerald-800/60 dark:from-emerald-950/25 dark:to-sky-950/20">
+                        <span className="font-bold text-emerald-900 dark:text-emerald-200">
+                          {isTa ? "பாதுகாப்பான மாற்று வழி (பரிந்துரை):" : "Safer alternative (Recommended):"}
                         </span>
                         <Button
                           type="button"
@@ -911,51 +984,70 @@ export function CampaignForm({
                         </Button>
                       </div>
                     )}
-                    <dl className="divide-y divide-line rounded-control border border-line bg-panel p-3">
-                      <div className="flex justify-between py-1.5">
-                        <dt className="text-muted">{isTa ? "ஒரே சலுகை திரும்ப (14 நாட்கள்):" : "Same offer repeat (14d):"}</dt>
-                        <dd className="tabular font-bold text-amber-700 dark:text-amber-400">
-                          {directImpact.sameTemplateRepeatCount.toLocaleString("en-IN")}
-                        </dd>
+
+                    <div className="rounded-control border border-line bg-panel overflow-hidden">
+                      <div className="border-b border-line bg-sunken/50 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-muted">
+                        {isTa ? "விரிவான தாக்க ரசீது (Impact Receipt)" : "Detailed Impact Receipt"}
                       </div>
-                      <div className="flex justify-between py-1.5">
-                        <dt className="text-muted">{isTa ? "1/24h–3/7d பாதுகாப்பில்:" : "Protected by 1/24h–3/7d cap:"}</dt>
-                        <dd className="tabular font-semibold text-ink">
-                          {directImpact.tenantFrequencyProtected.toLocaleString("en-IN")}
-                        </dd>
-                      </div>
-                      {directImpact.overlappingCampaigns.length > 0 && (
-                        <div className="py-1.5 space-y-1">
-                          <dt className="text-muted">{isTa ? "பிற கேம்பெயின்களில் தாக்கம்:" : "Ripple on scheduled campaigns:"}</dt>
-                          <dd className="space-y-0.5 font-medium text-ink">
-                            {directImpact.overlappingCampaigns.slice(0, 4).map((ov) => (
-                              <div key={ov.campaignId} className="flex justify-between gap-2">
-                                <span className="truncate">{ov.campaignName}</span>
-                                <span className="tabular shrink-0 text-amber-700 dark:text-amber-400">
-                                  {ov.totalEligible} → {ov.projectedAfter} (-{ov.overlapCount})
-                                </span>
-                              </div>
-                            ))}
-                          </dd>
+                      <div className="divide-y divide-line px-3">
+                        <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 py-2 sm:grid-cols-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-muted">{isTa ? "ஒரே சலுகை (14 நாட்கள்):" : "Same offer repeat (14d):"}</span>
+                            <span className="tabular font-bold text-amber-700 dark:text-amber-400">
+                              {directImpact.sameTemplateRepeatCount.toLocaleString("en-IN")}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-muted">{isTa ? "1/24h–3/7d பாதுகாப்பில்:" : "Protected by 1/24h–3/7d cap:"}</span>
+                            <span className="tabular font-semibold text-indigo-700 dark:text-indigo-400">
+                              {directImpact.tenantFrequencyProtected.toLocaleString("en-IN")}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-muted">{isTa ? "Meta பாதுகாப்பு / விலக்கு:" : "Meta held / Excluded:"}</span>
+                            <span className="tabular font-semibold text-ink">
+                              {directImpact.canonicalSummary.metaProtected} / {directImpact.canonicalSummary.permanentlyExcluded}
+                            </span>
+                          </div>
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-muted">{isTa ? "மொத்தப் பார்வையாளர்கள்:" : "Audience matches:"}</span>
+                            <span className="tabular font-semibold text-ink">
+                              {directImpact.canonicalSummary.audienceMatches.toLocaleString("en-IN")}
+                            </span>
+                          </div>
                         </div>
-                      )}
-                    </dl>
-                    <label className="flex items-start gap-2.5 rounded-control border border-amber-400/60 bg-amber-50/40 p-3 cursor-pointer dark:bg-amber-950/20">
-                      <input
-                        type="checkbox"
-                        checked={directChecked}
-                        onChange={(e) => setDirectChecked(e.target.checked)}
-                        className="mt-0.5 text-brand focus:ring-brand"
-                      />
-                      <span className="leading-relaxed text-ink">
-                        {isTa ? RISK_MODAL_COPY.ta.checkbox : RISK_MODAL_COPY.en.checkbox}
+                        {directImpact.overlappingCampaigns.length > 0 && (
+                          <div className="py-2 space-y-1">
+                            <div className="font-medium text-ink">{isTa ? "பிற திட்டமிட்ட கேம்பெயின்களில் லைவ் தாக்கம்:" : "Live ripple on scheduled campaigns:"}</div>
+                            <div className="space-y-1 text-2xs font-medium text-ink">
+                              {directImpact.overlappingCampaigns.slice(0, 4).map((ov) => (
+                                <div key={ov.campaignId} className="flex items-center justify-between gap-2 rounded bg-sunken/60 px-2 py-1">
+                                  <span className="truncate">{ov.campaignName}</span>
+                                  <span className="tabular shrink-0 font-bold text-amber-700 dark:text-amber-400">
+                                    {ov.totalEligible} → {ov.projectedAfter} (-{ov.overlapCount})
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-1.5 rounded-control border border-line bg-sunken/40 px-3 py-2 text-[11px] text-muted">
+                      <span className="font-semibold text-ink">
+                        {isTa ? "எப்போதும் பூட்டப்பட்ட பாதுகாப்புகள்:" : "Always enforced (cannot bypass):"}
                       </span>
-                    </label>
+                      <span className="pill mute">STOP / Opt-in</span>
+                      <span className="pill mute">1/24h &amp; 3/7d</span>
+                      <span className="pill mute">Meta 131049 / 130472</span>
+                      <span className="pill mute">GREEN Health</span>
+                    </div>
                   </div>
                 )}
               </Sheet>
 
-              {/* Pre-Flight Audience Health & Safety Card */}
+              {/* Pre-Flight Audience Health & Safety Card (Canonical Disjoint Decision Counts) */}
               <div className="space-y-3.5 rounded-panel border border-brand/25 bg-brand-soft/20 p-4 sm:p-5" data-testid="campaign-preflight-card">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -967,87 +1059,120 @@ export function CampaignForm({
                   <span className="rounded-full bg-brand/10 px-2.5 py-0.5 text-xs font-medium text-brand-deep">
                     {partition
                       ? isTa
-                        ? `மொத்தம் ${partition.total.toLocaleString("en-IN")} நபர்கள்`
-                        : `${partition.total.toLocaleString("en-IN")} Total Matching`
+                        ? `மொத்தம் ${canonicalTotal.toLocaleString("en-IN")} நபர்கள்`
+                        : `${canonicalTotal.toLocaleString("en-IN")} Total Matching`
                       : isTa
                         ? "கணக்கிடப்படுகிறது…"
                         : "Calculating…"}
                   </span>
                 </div>
 
-                {partition && partition.total > 0 && (
+                {recoveryPlan && isMarketing && partition && (
+                  <div
+                    data-testid="strategy-reconciliation-banner"
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-sky-300/70 bg-sky-50/70 px-3 py-2 text-xs text-sky-900 dark:border-sky-800/60 dark:bg-sky-950/25 dark:text-sky-200"
+                  >
+                    <span>
+                      {isTa
+                        ? `மேலே தேர்ந்தெடுத்த உத்தி இப்போது ${recoveryPlan.preview.counts.sendableNow.toLocaleString("en-IN")} பேருக்கு அனுப்பும் (நேரடி கொள்கையின் கீழ் ${canonicalEligibleNow.toLocaleString("en-IN")} பேர் தகுதி).`
+                        : `Selected strategy above sends to ${recoveryPlan.preview.counts.sendableNow.toLocaleString("en-IN")} now (${canonicalEligibleNow.toLocaleString("en-IN")} eligible under direct policy before strategy split).`}
+                    </span>
+                  </div>
+                )}
+
+                {partition && canonicalTotal > 0 && (
                   <div className="space-y-1.5">
                     <div className="h-2.5 w-full overflow-hidden rounded-full bg-line flex">
-                      {partition.eligibleNow > 0 && (
+                      {canonicalEligibleNow > 0 && (
                         <div
-                          style={{ width: `${(partition.eligibleNow / partition.total) * 100}%` }}
+                          style={{ width: `${(canonicalEligibleNow / canonicalTotal) * 100}%` }}
                           className="h-full bg-emerald-500 transition-all duration-300"
-                          title={`${isTa ? "இப்போது தயார்" : "Eligible Now"}: ${partition.eligibleNow}`}
+                          title={`${isTa ? "இப்போது அனுப்பத் தகுதி" : "Eligible to send now"}: ${canonicalEligibleNow}`}
                         />
                       )}
-                      {partition.marketingGap.count > 0 && (
+                      {canonicalDeferredFreq > 0 && (
                         <div
-                          style={{ width: `${(partition.marketingGap.count / partition.total) * 100}%` }}
+                          style={{ width: `${(canonicalDeferredFreq / canonicalTotal) * 100}%` }}
+                          className="h-full bg-indigo-500 transition-all duration-300"
+                          title={`${isTa ? "1/24h–3/7d வரம்பு" : "1/24h–3/7d Freq Cap"}: ${canonicalDeferredFreq}`}
+                        />
+                      )}
+                      {canonicalDeferredCooldown > 0 && (
+                        <div
+                          style={{ width: `${(canonicalDeferredCooldown / canonicalTotal) * 100}%` }}
                           className="h-full bg-amber-500 transition-all duration-300"
-                          title={`${isTa ? `${gapHours}h கூல்டவுன்` : `${gapHours}h Cooldown`}: ${partition.marketingGap.count}`}
+                          title={`${isTa ? `${gapHours}h கூல்டவுன்` : `${gapHours}h Cooldown`}: ${canonicalDeferredCooldown}`}
                         />
                       )}
-                      {partition.metaHoldback.count > 0 && (
+                      {canonicalMeta > 0 && (
                         <div
-                          style={{ width: `${(partition.metaHoldback.count / partition.total) * 100}%` }}
+                          style={{ width: `${(canonicalMeta / canonicalTotal) * 100}%` }}
                           className="h-full bg-purple-500 transition-all duration-300"
-                          title={`${isTa ? "Meta நிறுத்தியவை" : "Meta Holdback"}: ${partition.metaHoldback.count}`}
+                          title={`${isTa ? "Meta நிறுத்தியவை" : "Meta Holdback"}: ${canonicalMeta}`}
                         />
                       )}
-                      {partition.excluded.total > 0 && (
+                      {canonicalExcluded > 0 && (
                         <div
-                          style={{ width: `${(partition.excluded.total / partition.total) * 100}%` }}
+                          style={{ width: `${(canonicalExcluded / canonicalTotal) * 100}%` }}
                           className="h-full bg-rose-500 transition-all duration-300"
-                          title={`${isTa ? "விலக்கப்பட்டவை" : "Excluded"}: ${partition.excluded.total}`}
+                          title={`${isTa ? "விலக்கப்பட்டவை" : "Excluded"}: ${canonicalExcluded}`}
                         />
                       )}
                     </div>
                     <div className="flex flex-wrap items-center justify-between gap-1 text-2xs text-muted">
                       <span className="flex items-center gap-1">
                         <span className="size-2 rounded-full bg-emerald-500" />
-                        {isTa ? "உடனே தயார்" : "Ready"} ({partition.eligibleNow.toLocaleString("en-IN")})
+                        {isTa ? "உடனே தயார்" : "Ready"} ({canonicalEligibleNow.toLocaleString("en-IN")})
                       </span>
+                      {canonicalDeferredFreq > 0 && (
+                        <span className="flex items-center gap-1">
+                          <span className="size-2 rounded-full bg-indigo-500" />
+                          {isTa ? "1/24h–3/7d வரம்பு" : "1/24h–3/7d Cap"} ({canonicalDeferredFreq.toLocaleString("en-IN")})
+                        </span>
+                      )}
                       <span className="flex items-center gap-1">
                         <span className="size-2 rounded-full bg-amber-500" />
-                        {isTa ? `${gapHours}h கேப்` : `${gapHours}h Gap`} ({partition.marketingGap.count.toLocaleString("en-IN")})
+                        {isTa ? `${gapHours}h கேப்` : `${gapHours}h Gap`} ({canonicalDeferredCooldown.toLocaleString("en-IN")})
                       </span>
                       <span className="flex items-center gap-1">
                         <span className="size-2 rounded-full bg-purple-500" />
-                        {isTa ? "Meta நிறுத்தியவை" : "Meta Hold"} ({partition.metaHoldback.count.toLocaleString("en-IN")})
+                        {isTa ? "Meta நிறுத்தியவை" : "Meta Hold"} ({canonicalMeta.toLocaleString("en-IN")})
                       </span>
                       <span className="flex items-center gap-1">
                         <span className="size-2 rounded-full bg-rose-500" />
-                        {isTa ? "விலக்கு" : "Excluded"} ({partition.excluded.total.toLocaleString("en-IN")})
+                        {isTa ? "விலக்கு" : "Excluded"} ({canonicalExcluded.toLocaleString("en-IN")})
                       </span>
                     </div>
                   </div>
                 )}
 
                 {partition && (
-                  <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                  <div className={cn("grid grid-cols-2 gap-2", canonicalDeferredFreq > 0 ? "sm:grid-cols-5" : "sm:grid-cols-4")}>
                     <div className="rounded-control border border-emerald-200 bg-emerald-50/70 p-2.5 dark:border-emerald-900/50 dark:bg-emerald-950/20">
-                      <p className="text-2xs font-medium text-emerald-800 dark:text-emerald-300">{isTa ? "உடனே தயார்" : "Eligible Now"}</p>
-                      <p className="tabular mt-0.5 text-lg font-bold text-emerald-700 dark:text-emerald-400">{partition.eligibleNow.toLocaleString("en-IN")}</p>
-                      <p className="text-2xs text-emerald-800 dark:text-emerald-300">{isTa ? "உடனடி அனுப்புதல்" : "Immediate send"}</p>
+                      <p className="text-2xs font-medium text-emerald-800 dark:text-emerald-300">{isTa ? "இப்போது அனுப்பத் தகுதி" : "Eligible to Send"}</p>
+                      <p className="tabular mt-0.5 text-lg font-bold text-emerald-700 dark:text-emerald-400">{canonicalEligibleNow.toLocaleString("en-IN")}</p>
+                      <p className="text-2xs text-emerald-800 dark:text-emerald-300">{isTa ? "அனைத்து வரம்புகளும் சரி" : "Ready for this send"}</p>
                     </div>
+                    {canonicalDeferredFreq > 0 && (
+                      <div className="rounded-control border border-indigo-200 bg-indigo-50/70 p-2.5 dark:border-indigo-900/50 dark:bg-indigo-950/20">
+                        <p className="text-2xs font-medium text-indigo-800 dark:text-indigo-300">{isTa ? "1/24h–3/7d வரம்பு" : "Freq Protected"}</p>
+                        <p className="tabular mt-0.5 text-lg font-bold text-indigo-700 dark:text-indigo-400">{canonicalDeferredFreq.toLocaleString("en-IN")}</p>
+                        <p className="text-2xs text-indigo-800 dark:text-indigo-300">{isTa ? "மீற முடியாத பாதுகாப்பு" : "1/24h & 3/7d cap"}</p>
+                      </div>
+                    )}
                     <div className="rounded-control border border-amber-200 bg-amber-50/70 p-2.5 dark:border-amber-900/50 dark:bg-amber-950/20">
                       <p className="text-2xs font-medium text-amber-800 dark:text-amber-300">{isTa ? `${gapHours}h கூல்டவுன்` : `${gapHours}h Cooldown`}</p>
-                      <p className="tabular mt-0.5 text-lg font-bold text-amber-700 dark:text-amber-400">{partition.marketingGap.count.toLocaleString("en-IN")}</p>
-                      <p className="text-2xs text-amber-800 dark:text-amber-300">{isTa ? "சமீபத்தில் அனுப்பியவை" : "Recent marketing"}</p>
+                      <p className="tabular mt-0.5 text-lg font-bold text-amber-700 dark:text-amber-400">{canonicalDeferredCooldown.toLocaleString("en-IN")}</p>
+                      <p className="text-2xs text-amber-800 dark:text-amber-300">{isTa ? "இந்த எண் இடைவெளி" : "Sender cooldown"}</p>
                     </div>
                     <div className="rounded-control border border-purple-200 bg-purple-50/70 p-2.5 dark:border-purple-900/50 dark:bg-purple-950/20">
                       <p className="text-2xs font-medium text-purple-800 dark:text-purple-300">{isTa ? "Meta நிறுத்தியவை" : "Meta Holdback"}</p>
-                      <p className="tabular mt-0.5 text-lg font-bold text-purple-700 dark:text-purple-400">{partition.metaHoldback.count.toLocaleString("en-IN")}</p>
+                      <p className="tabular mt-0.5 text-lg font-bold text-purple-700 dark:text-purple-400">{canonicalMeta.toLocaleString("en-IN")}</p>
                       <p className="text-2xs text-purple-800 dark:text-purple-300">{isTa ? "பிழை 131049" : "Error 131049"}</p>
                     </div>
                     <div className="rounded-control border border-rose-200 bg-rose-50/70 p-2.5 dark:border-rose-900/50 dark:bg-rose-950/20">
                       <p className="text-2xs font-medium text-rose-800 dark:text-rose-300">{isTa ? "விலக்கப்பட்டவை" : "Excluded"}</p>
-                      <p className="tabular mt-0.5 text-lg font-bold text-rose-700 dark:text-rose-400">{partition.excluded.total.toLocaleString("en-IN")}</p>
+                      <p className="tabular mt-0.5 text-lg font-bold text-rose-700 dark:text-rose-400">{canonicalExcluded.toLocaleString("en-IN")}</p>
                       <p className="text-2xs text-rose-800 dark:text-rose-300">{isTa ? "STOP / பிழைகள்" : "Opt-out / Blocked"}</p>
                     </div>
                   </div>
@@ -1120,8 +1245,8 @@ export function CampaignForm({
                   )}
                 </div>
 
-                {/* Mixed Audience Strategy Selector */}
-                {partition && partition.marketingGap.count > 0 && partition.eligibleNow > 0 && isMarketing && (
+                {/* Mixed Audience Strategy Selector (only when canonical disjoint sender-cooldown contacts > 0) */}
+                {partition && !recoveryPlan && canonicalDeferredCooldown > 0 && canonicalEligibleNow > 0 && isMarketing && (
                   <div className="mt-3 space-y-2.5 rounded-control border border-amber-300/80 bg-amber-50/60 p-3.5 dark:border-amber-800/60 dark:bg-amber-950/30">
                     <div className="flex items-center gap-2">
                       <AlertCircle className="size-4 text-amber-600 shrink-0" />
@@ -1131,8 +1256,8 @@ export function CampaignForm({
                     </div>
                     <p className="text-2xs text-muted leading-relaxed">
                       {isTa
-                        ? `${partition.marketingGap.count} வாடிக்கையாளர்கள் கடந்த ${gapHours} மணி நேரத்திற்குள் சலுகை பெற்றுள்ளனர். உங்கள் எண்ணின் தரத்தைப் பாதுகாக்க தகுந்த வழியைத் தேர்வு செய்யவும்:`
-                        : `${partition.marketingGap.count} contacts received an offer in the last ${gapHours} hours. Choose how to handle them to protect your sender score:`}
+                        ? `${canonicalDeferredCooldown} வாடிக்கையாளர்கள் கடந்த ${gapHours} மணி நேரத்திற்குள் சலுகை பெற்றுள்ளனர். உங்கள் எண்ணின் தரத்தைப் பாதுகாக்க தகுந்த வழியைத் தேர்வு செய்யவும்:`
+                        : `${canonicalDeferredCooldown} contacts received an offer in the last ${gapHours} hours. Choose how to handle them to protect your sender score:`}
                     </p>
                     <div className="space-y-2">
                       <label className="flex items-start gap-2.5 p-2 rounded-control border border-line bg-panel cursor-pointer hover:border-brand transition">
@@ -1146,13 +1271,13 @@ export function CampaignForm({
                         <div className="text-xs leading-tight">
                           <span className="font-semibold text-ink">
                             {isTa
-                              ? `விருப்பம் 1: தயாராக உள்ள ${partition.eligibleNow} நபர்களுக்கு மட்டும் உடனே அனுப்பவும் (பரிந்துரைக்கப்பட்டது)`
-                              : `Option A: Send to ${partition.eligibleNow} Eligible Now only (Recommended)`}
+                              ? `விருப்பம் 1: தயாராக உள்ள ${canonicalEligibleNow} நபர்களுக்கு மட்டும் உடனே அனுப்பவும் (பரிந்துரைக்கப்பட்டது)`
+                              : `Option A: Send to ${canonicalEligibleNow} Eligible Now only (Recommended)`}
                           </span>
                           <p className="text-2xs text-muted mt-0.5">
                             {isTa
-                              ? `கூல்டவுனில் உள்ள ${partition.marketingGap.count} பேர் தவிர்க்கப்படுவார்கள்; எண் தரம் முழுமையாகப் பாதுகாக்கப்படும்.`
-                              : `${partition.marketingGap.count} contacts in cooldown will be safely skipped to protect quality.`}
+                              ? `கூல்டவுனில் உள்ள ${canonicalDeferredCooldown} பேர் தவிர்க்கப்படுவார்கள்; எண் தரம் முழுமையாகப் பாதுகாக்கப்படும்.`
+                              : `${canonicalDeferredCooldown} contacts in cooldown will be safely skipped to protect quality.`}
                           </p>
                         </div>
                       </label>
@@ -1168,8 +1293,8 @@ export function CampaignForm({
                         <div className="text-xs leading-tight">
                           <span className="font-semibold text-ink">
                             {isTa
-                              ? `விருப்பம் 2: ${partition.eligibleNow} பேருக்கு உடனே அனுப்பவும் + மீதி ${partition.marketingGap.count} பேருக்கு அன்லாக் ஆனதும் தானாக செல்ல Part 2 டிராஃப்ட் அமைக்கவும்`
-                              : `Option B: Send ${partition.eligibleNow} Now + Auto-schedule Part 2 Draft for ${partition.marketingGap.count} at unlock`}
+                              ? `விருப்பம் 2: ${canonicalEligibleNow} பேருக்கு உடனே அனுப்பவும் + மீதி ${canonicalDeferredCooldown} பேருக்கு அன்லாக் ஆனதும் தானாக செல்ல Part 2 டிராஃப்ட் அமைக்கவும்`
+                              : `Option B: Send ${canonicalEligibleNow} Now + Auto-schedule Part 2 Draft for ${canonicalDeferredCooldown} at unlock`}
                           </span>
                           <p className="text-2xs text-muted mt-0.5">
                             {isTa
@@ -1195,8 +1320,8 @@ export function CampaignForm({
                           </span>
                           <p className="text-2xs text-muted mt-0.5">
                             {isTa
-                              ? `அனைத்து ${partition.eligibleNow + partition.marketingGap.count} வாடிக்கையாளர்களும் அன்லாக் ஆனதும் ஒரே நேரத்தில் பெறுவார்கள்.`
-                              : `All ${partition.eligibleNow + partition.marketingGap.count} customers will receive the broadcast together when unlocked.`}
+                              ? `அனைத்து ${canonicalEligibleNow + canonicalDeferredCooldown} வாடிக்கையாளர்களும் அன்லாக் ஆனதும் ஒரே நேரத்தில் பெறுவார்கள்.`
+                              : `All ${canonicalEligibleNow + canonicalDeferredCooldown} customers will receive the broadcast together when unlocked.`}
                           </p>
                         </div>
                       </label>
@@ -1914,10 +2039,17 @@ export function CampaignForm({
                   : `Est. Meta charge: ₹${recoveryPlan.preview.estimates.costNowInr.toLocaleString("en-IN")} (incl. GST)`}
               </p>
             )}
-            {!recoveryPlan && partition && isMarketing && partition.marketingGap.count > 0 && cohortStrategy !== "DEFER_ALL" && (
+            {!recoveryPlan && partition && isMarketing && (canonicalDeferredCooldown > 0 || canonicalDeferredFreq > 0) && cohortStrategy !== "DEFER_ALL" && (
               <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-full bg-amber-400/20 px-2.5 py-0.5 text-xs font-medium text-amber-200">
-                <span>+ {partition.marketingGap.count.toLocaleString("en-IN")} {isTa ? `${gapHours}h கூல்டவுன்` : `in ${gapHours}h cooldown`}</span>
-                <span className="opacity-75">({cohortStrategy === "SPLIT_CHILD_DRAFT" ? (isTa ? "Part 2 டிராஃப்ட்" : "Part 2 draft") : (isTa ? "தவிர்க்கப்பட்டது" : "skipped")})</span>
+                <span>
+                  + {(canonicalDeferredCooldown + canonicalDeferredFreq).toLocaleString("en-IN")}{" "}
+                  {canonicalDeferredFreq > 0 && canonicalDeferredCooldown === 0
+                    ? isTa ? "1/24h–3/7d பாதுகாப்பில்" : "in 1/24h–3/7d cap"
+                    : isTa ? `${gapHours}h கூல்டவுன் / வரம்பில்` : `in ${gapHours}h cooldown / cap`}
+                </span>
+                <span className="opacity-75">
+                  ({cohortStrategy === "SPLIT_CHILD_DRAFT" && canonicalDeferredCooldown > 0 ? (isTa ? "Part 2 டிராஃப்ட்" : "Part 2 draft") : (isTa ? "தவிர்க்கப்பட்டது" : "protected")})
+                </span>
               </p>
             )}
             <p className="mt-1 text-sm text-white/80">

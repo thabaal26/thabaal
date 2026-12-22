@@ -53,7 +53,7 @@ export async function loadTenantMarketingTouchTimestamps(
           customerId: { in: slice },
           customer: { clientId },
           status: { in: ["SENT", "DELIVERED", "READ"] },
-          sentAt: { gt: cutoff },
+          sentAt: { gt: cutoff, lte: now },
           template: { category: "MARKETING" },
           ...(excludeId ? { id: { not: excludeId } } : {}),
         },
@@ -63,7 +63,7 @@ export async function loadTenantMarketingTouchTimestamps(
         where: {
           clientId,
           status: { in: ["SUBMITTING", "UNKNOWN", "ACCEPTED"] },
-          createdAt: { gt: cutoff },
+          createdAt: { gt: cutoff, lte: now },
           message: {
             customerId: { in: slice },
             template: { category: "MARKETING" },
@@ -91,8 +91,10 @@ export async function loadTenantMarketingTouchTimestamps(
       });
     }
 
+    const nowMs = now.getTime();
     for (const r of rows) {
       const tsMs = r.ts.getTime();
+      if (tsMs > nowMs) continue;
       const prev = seenLogical.get(r.messageId);
       // Prefer the earliest authoritative timestamp for this logical message
       if (!prev || tsMs < prev.tsMs) {

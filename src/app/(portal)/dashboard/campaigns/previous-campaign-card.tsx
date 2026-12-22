@@ -634,7 +634,7 @@ export function PreviousCampaignCard({
             </p>
           )}
 
-          {/* Guided 3-Choice Impact Receipt & Risk Confirmation Modal */}
+          {/* Guided 3-Choice Impact Receipt & Risk Confirmation Modal (Upgraded Visual Design) */}
           <Sheet
             open={riskModalOpen}
             onClose={() => setRiskModalOpen(false)}
@@ -643,43 +643,106 @@ export function PreviousCampaignCard({
                 ? isTa ? RISK_MODAL_COPY.ta.title : RISK_MODAL_COPY.en.title
                 : isTa ? RISK_MODAL_COPY.ta.directTitle : RISK_MODAL_COPY.en.directTitle
             }
-            className="sm:max-w-lg"
+            className="sm:max-w-xl"
             footer={
-              <div className="flex w-full flex-wrap justify-end gap-2">
-                <Button variant="secondary" onClick={() => setRiskModalOpen(false)}>
-                  {isTa ? "ரத்து செய்" : "Cancel"}
-                </Button>
-                <Button
-                  variant="primary"
-                  disabled={!riskChecked}
-                  onClick={() => {
-                    if (preview) {
-                      setAcceptedFingerprint(preview.audienceFingerprint);
-                      setAcceptedImpactHash(preview.impactHash);
-                    }
-                    setRiskModalOpen(false);
-                  }}
+              <div className="w-full space-y-2.5" data-testid="impact-receipt-sticky-footer">
+                <label
+                  htmlFor="persona-a-impact-ack"
+                  className="flex items-start gap-2.5 rounded-control border-2 border-amber-400/75 bg-amber-50/60 px-3 py-2 text-xs cursor-pointer dark:bg-amber-950/30"
                 >
-                  {isTa ? "உறுதிப்படுத்தித் தொடர்" : "Acknowledge & Continue"}
-                </Button>
+                  <input
+                    id="persona-a-impact-ack"
+                    type="checkbox"
+                    checked={riskChecked}
+                    onChange={(e) => setRiskChecked(e.target.checked)}
+                    className="mt-0.5 shrink-0 text-brand focus:ring-brand"
+                  />
+                  <span className="leading-snug font-medium text-ink">
+                    {isTa ? RISK_MODAL_COPY.ta.checkbox : RISK_MODAL_COPY.en.checkbox}
+                  </span>
+                </label>
+                <div className="flex w-full flex-wrap items-center justify-between gap-2">
+                  <span className="text-2xs text-muted">
+                    {isTa ? "அனைத்து பாதுகாப்பு வரம்புகளும் பதிவாகும்" : "Audit-logged · Zero raw phone numbers stored"}
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <Button variant="secondary" onClick={() => setRiskModalOpen(false)}>
+                      {isTa ? "ரத்து செய்" : "Cancel"}
+                    </Button>
+                    <Button
+                      variant="primary"
+                      disabled={!riskChecked}
+                      onClick={() => {
+                        if (preview) {
+                          setAcceptedFingerprint(preview.audienceFingerprint);
+                          setAcceptedImpactHash(preview.impactHash);
+                        }
+                        setRiskModalOpen(false);
+                      }}
+                    >
+                      {isTa ? "உறுதிப்படுத்தித் தொடர்" : "Acknowledge & Continue"}
+                    </Button>
+                  </div>
+                </div>
               </div>
             }
           >
-            <div className="space-y-3 text-sm">
+            <div className="space-y-3 text-sm" data-testid="impact-receipt-modal-body">
+              {/* Visual 3-KPI Snapshot Header */}
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="rounded-control border border-emerald-300/60 bg-emerald-50/70 px-2 py-2 dark:border-emerald-800/60 dark:bg-emerald-950/25">
+                  <p className="text-[11px] font-medium text-emerald-800 dark:text-emerald-300">
+                    {isTa ? "இப்போது அனுப்பத் தகுதி" : "Eligible to send now"}
+                  </p>
+                  <p className="tabular mt-0.5 text-lg font-extrabold text-emerald-700 dark:text-emerald-400">
+                    {counts.sendableNow.toLocaleString("en-IN")}
+                  </p>
+                  <p className="text-[10px] leading-tight text-emerald-800/80 dark:text-emerald-300/80">
+                    {isTa ? "நேரடி WhatsApp விநியோகம்" : "Live WhatsApp delivery"}
+                  </p>
+                </div>
+                <div className="rounded-control border border-indigo-300/60 bg-indigo-50/70 px-2 py-2 dark:border-indigo-800/60 dark:bg-indigo-950/25">
+                  <p className="text-[11px] font-medium text-indigo-800 dark:text-indigo-300">
+                    {isTa ? "தானாகப் பாதுகாப்பு" : "Auto-Protected"}
+                  </p>
+                  <p className="tabular mt-0.5 text-lg font-extrabold text-indigo-700 dark:text-indigo-400">
+                    {(counts.tenantFrequencyProtected + counts.metaProtected + counts.permanentlyExcluded).toLocaleString("en-IN")}
+                  </p>
+                  <p className="text-[10px] leading-tight text-indigo-800/80 dark:text-indigo-300/80">
+                    {isTa ? "1/24h–3/7d · Meta · STOP" : "1/24h–3/7d · Meta · STOP"}
+                  </p>
+                </div>
+                <div className="rounded-control border border-amber-300/70 bg-amber-50/70 px-2 py-2 dark:border-amber-800/60 dark:bg-amber-950/25">
+                  <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                    {isTa ? "மதிப்பீட்டு செலவு" : "Est. Spend"}
+                  </p>
+                  <p className="tabular mt-0.5 text-lg font-extrabold text-amber-800 dark:text-amber-300">
+                    ₹{preview.estimates.costNowInr.toLocaleString("en-IN")}
+                  </p>
+                  <p className="text-[10px] leading-tight text-amber-800/80 dark:text-amber-300/80">
+                    {isTa ? "18% GST உட்பட" : "Incl. 18% GST"}
+                  </p>
+                </div>
+              </div>
+
+              {/* Why We Are Warning */}
               <Callout tone="warning">
                 <div className="flex items-start gap-2">
                   <ShieldAlert aria-hidden className="mt-0.5 size-4 shrink-0" />
-                  <p className="text-xs leading-relaxed">
-                    {isTa ? RISK_MODAL_COPY.ta.warning : RISK_MODAL_COPY.en.warning}
-                  </p>
+                  <div className="space-y-1 text-xs leading-relaxed">
+                    <p className="font-semibold text-ink">
+                      {isTa ? "இதை அனுப்பினால் என்ன நடக்கும்?" : "What happens if you proceed now?"}
+                    </p>
+                    <p>{isTa ? RISK_MODAL_COPY.ta.warning : RISK_MODAL_COPY.en.warning}</p>
+                  </div>
                 </div>
               </Callout>
 
               {/* Guided Safer Alternatives inside the Modal (A: Schedule at unlock, B: Split waves) */}
               {(onApplySchedule && bestNextUnlockIso) || preview.strategyCounts.splitPart2 > 0 ? (
-                <div className="space-y-1.5 rounded-control border border-emerald-300/60 bg-emerald-50/40 p-2.5 text-xs dark:border-emerald-800/50 dark:bg-emerald-950/20">
-                  <p className="font-semibold text-emerald-900 dark:text-emerald-200">
-                    {isTa ? "பாதுகாப்பான மாற்று வழிகள் (பரிந்துரைக்கப்பட்டது):" : "Safer alternatives (Recommended):"}
+                <div className="space-y-2 rounded-control border border-emerald-300/70 bg-gradient-to-r from-emerald-50/70 to-sky-50/50 p-2.5 text-xs dark:border-emerald-800/60 dark:from-emerald-950/25 dark:to-sky-950/20">
+                  <p className="font-bold text-emerald-900 dark:text-emerald-200">
+                    {isTa ? "பாதுகாப்பான மாற்று வழிகள் (பரிந்துரைக்கப்பட்டது)" : "Safer alternatives (Recommended)"}
                   </p>
                   <div className="flex flex-wrap gap-2">
                     {onApplySchedule && bestNextUnlockIso && (
@@ -718,76 +781,70 @@ export function PreviousCampaignCard({
                 </div>
               ) : null}
 
-              {/* Exact Impact Receipt Breakdown */}
-              <dl className="divide-y divide-line rounded-control border border-line bg-panel p-3 text-xs">
-                <div className="flex justify-between py-1.5">
-                  <dt className="text-muted">{isTa ? "இப்போது அனுப்பப்படுபவர்கள்:" : "Will send now:"}</dt>
-                  <dd className="tabular font-bold text-ink">{counts.sendableNow.toLocaleString("en-IN")}</dd>
+              {/* Exact Impact Receipt Breakdown (2-Column Grid on sm+ for compactness) */}
+              <div className="rounded-control border border-line bg-panel overflow-hidden text-xs">
+                <div className="border-b border-line bg-sunken/50 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider text-muted">
+                  {isTa ? "விரிவான தாக்க ரசீது (Impact Receipt)" : "Detailed Impact Receipt"}
                 </div>
-                <div className="flex justify-between py-1.5">
-                  <dt className="text-muted">{isTa ? "முந்தைய கேம்பெயின்:" : "Previous campaign:"}</dt>
-                  <dd className="font-semibold text-ink">{preview.sourceCampaign.name}</dd>
-                </div>
-                <div className="flex justify-between py-1.5">
-                  <dt className="text-muted">{isTa ? "முன்பு அனுப்பிய எண்:" : "Previous sender:"}</dt>
-                  <dd className="font-semibold text-ink">{preview.sourceCampaign.senderLabel}</dd>
-                </div>
-                <div className="flex justify-between py-1.5">
-                  <dt className="text-muted">{isTa ? "பாதிக்கப்படும் பல-எண் நபர்கள்:" : "Cross-number contacts:"}</dt>
-                  <dd className="tabular font-bold text-amber-700 dark:text-amber-400">
-                    {counts.crossNumberRecent.toLocaleString("en-IN")}
-                  </dd>
-                </div>
-                {preview.sameTemplateRepeatCount > 0 && (
-                  <div className="flex justify-between py-1.5">
-                    <dt className="text-muted">{isTa ? "ஒரே சலுகை திரும்ப (14 நாட்கள்):" : "Same offer repeat (14d):"}</dt>
-                    <dd className="tabular font-bold text-amber-700 dark:text-amber-400">
-                      {preview.sameTemplateRepeatCount.toLocaleString("en-IN")}
-                    </dd>
+                <div className="divide-y divide-line px-3">
+                  <div className="flex justify-between gap-2 py-1.5">
+                    <span className="text-muted">{isTa ? "மூல கேம்பெயின் & எண்:" : "Previous campaign & sender:"}</span>
+                    <span className="text-right font-semibold text-ink">
+                      {preview.sourceCampaign.name} · <span className="text-muted">{preview.sourceCampaign.senderLabel}</span>
+                    </span>
                   </div>
-                )}
-                {preview.overlappingCampaigns.length > 0 && (
-                  <div className="py-1.5 space-y-1">
-                    <dt className="text-muted">{isTa ? "பிற கேம்பெயின்களில் தாக்கம்:" : "Ripple on other scheduled campaigns:"}</dt>
-                    <dd className="space-y-0.5 text-2xs font-medium text-ink">
-                      {preview.overlappingCampaigns.slice(0, 3).map((ov) => (
-                        <div key={ov.campaignId} className="flex justify-between gap-2">
-                          <span className="truncate">{ov.campaignName}</span>
-                          <span className="tabular shrink-0 text-amber-700 dark:text-amber-400">
-                            {ov.totalEligible} → {ov.projectedAfter} (-{ov.overlapCount})
-                          </span>
-                        </div>
-                      ))}
-                    </dd>
+                  <div className="grid grid-cols-1 gap-x-4 gap-y-1.5 py-2 sm:grid-cols-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted">{isTa ? "பல-எண் சமீபத்தியோர்:" : "Cross-number recent:"}</span>
+                      <span className="tabular font-bold text-amber-700 dark:text-amber-400">
+                        {counts.crossNumberRecent.toLocaleString("en-IN")}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted">{isTa ? "ஒரே சலுகை (14d):" : "Same offer repeat (14d):"}</span>
+                      <span className={cn("tabular font-bold", preview.sameTemplateRepeatCount > 0 ? "text-amber-700 dark:text-amber-400" : "text-ink")}>
+                        {preview.sameTemplateRepeatCount.toLocaleString("en-IN")}
+                      </span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted">{isTa ? "7-நாள் எச்சரிக்கை (2–3):" : "7-day caution (2–3):"}</span>
+                      <span className="tabular font-semibold text-ink">{counts.frequencyCautionCount.toLocaleString("en-IN")}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-muted">{isTa ? "கணக்குத் திறன் (மதிப்பீடு):" : "Est. portfolio cap left:"}</span>
+                      <span className="tabular font-semibold text-ink">
+                        {preview.effectiveSender.portfolioLeft === null ? "Unlimited (est.)" : preview.effectiveSender.portfolioLeft.toLocaleString("en-IN")}
+                      </span>
+                    </div>
                   </div>
-                )}
-                <div className="flex justify-between py-1.5">
-                  <dt className="text-muted">{isTa ? "7-நாள் எச்சரிக்கை (2–3 செய்திகள்):" : "7-day caution (2–3 touches):"}</dt>
-                  <dd className="tabular font-semibold text-ink">{counts.frequencyCautionCount.toLocaleString("en-IN")}</dd>
+                  {preview.overlappingCampaigns.length > 0 && (
+                    <div className="py-2 space-y-1">
+                      <div className="font-medium text-ink">{isTa ? "பிற திட்டமிட்ட கேம்பெயின்களில் லைவ் தாக்கம்:" : "Live ripple on other scheduled campaigns:"}</div>
+                      <div className="space-y-1 text-2xs font-medium text-ink">
+                        {preview.overlappingCampaigns.slice(0, 3).map((ov) => (
+                          <div key={ov.campaignId} className="flex items-center justify-between gap-2 rounded bg-sunken/60 px-2 py-1">
+                            <span className="truncate">{ov.campaignName}</span>
+                            <span className="tabular shrink-0 font-bold text-amber-700 dark:text-amber-400">
+                              {ov.totalEligible} → {ov.projectedAfter} (-{ov.overlapCount})
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
                 </div>
-                <div className="flex justify-between py-1.5">
-                  <dt className="text-muted">{isTa ? "மதிப்பிடப்பட்ட Meta செலவு:" : "Est. Meta charge (incl. GST):"}</dt>
-                  <dd className="tabular font-semibold text-ink">₹{preview.estimates.costNowInr.toLocaleString("en-IN")}</dd>
-                </div>
-                <div className="flex justify-between py-1.5">
-                  <dt className="text-muted">{isTa ? "கணக்குத் திறன் (Portfolio · மதிப்பீடு):" : "Est. portfolio cap left:"}</dt>
-                  <dd className="tabular font-semibold text-ink">
-                    {preview.effectiveSender.portfolioLeft === null ? "Unlimited (est.)" : preview.effectiveSender.portfolioLeft.toLocaleString("en-IN")}
-                  </dd>
-                </div>
-              </dl>
+              </div>
 
-              <label className="flex items-start gap-2.5 rounded-control border border-amber-400/60 bg-amber-50/40 p-3 text-xs cursor-pointer dark:bg-amber-950/20">
-                <input
-                  type="checkbox"
-                  checked={riskChecked}
-                  onChange={(e) => setRiskChecked(e.target.checked)}
-                  className="mt-0.5 text-brand focus:ring-brand"
-                />
-                <span className="leading-relaxed text-ink">
-                  {isTa ? RISK_MODAL_COPY.ta.checkbox : RISK_MODAL_COPY.en.checkbox}
+              {/* Always-Locked Safety Invariants Strip */}
+              <div className="flex flex-wrap items-center gap-1.5 rounded-control border border-line bg-sunken/40 px-3 py-2 text-[11px] text-muted">
+                <span className="font-semibold text-ink">
+                  {isTa ? "எப்போதும் பூட்டப்பட்ட பாதுகாப்புகள்:" : "Always enforced (cannot bypass):"}
                 </span>
-              </label>
+                <span className="pill mute">STOP / Opt-in</span>
+                <span className="pill mute">1/24h &amp; 3/7d</span>
+                <span className="pill mute">Meta 131049 / 130472</span>
+                <span className="pill mute">GREEN Health</span>
+              </div>
             </div>
           </Sheet>
         </>

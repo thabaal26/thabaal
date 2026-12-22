@@ -16,6 +16,7 @@ import { SKIP_CODES, SKIP_DAYS } from "./held";
 import { INACTIVE_TAG, TEST_TAG } from "./schedule";
 import { notOpeningOffers } from "./engagement";
 import { withCampaignEligibleCustomer } from "./chat-archive";
+import { classifyCanonicalRecipients, type CanonicalAudienceSummary } from "./previous-campaign-planner-shared";
 
 export type CampaignPreflightStatus = "READY_FOR_MANUAL_LAUNCH" | "CONDITIONAL_GO" | "NO_GO";
 
@@ -204,7 +205,7 @@ export async function validateCampaignPreflight(campaignId: string): Promise<Cam
           customer: { clientId },
           status: { in: ["SENT", "DELIVERED", "READ"] },
           // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > gapCutoff
-          sentAt: { gt: gapCutoff },
+          sentAt: { gt: gapCutoff, lte: now },
           template: { category: "MARKETING" },
           ...marketingGapMessageSenderWhere(gapPolicy),
         },
@@ -478,6 +479,8 @@ export type AudienceDetailedPartition = {
   tenantFrequencyProtectedCount?: number;
   /** Advisory count of marketing candidates missing attributable opt-in evidence (skipped by dispatcher). */
   consentUnverifiedCount?: number;
+  /** Authoritative disjoint per-customer recipient decision summary (zero double-subtraction, zero overcount). */
+  canonicalSummary?: CanonicalAudienceSummary;
   metaHoldback: {
     count: number;
     explanation: string;
@@ -648,6 +651,15 @@ export async function partitionAudienceDetailed(
       },
       metaHoldback: { count: 0, explanation: "No customers held back by Meta." },
       excluded: { total: excludedTotal, optedOut: optedOutCount, unreachable: unreachableCount, invalidPhone: invalidPhoneCount, dormant: dormantCount },
+      canonicalSummary: {
+        audienceMatches: total,
+        eligibleToSendNow: 0,
+        deferredByFrequency: 0,
+        deferredByCooldown: 0,
+        metaProtected: 0,
+        unreadSuppressed: 0,
+        permanentlyExcluded: excludedTotal,
+      },
       unread: 0,
       testIds: [],
     };
@@ -681,11 +693,17 @@ export async function partitionAudienceDetailed(
   const tenantFrequencyProtectedCount = isMarketing
     ? validCandidateIds.filter((cid) => freqMap.get(cid)?.blocked).length
     : 0;
-  const consentUnverifiedCount = isMarketing
-    ? consentCandidates.filter(
-        (c) => !c.optInAt || !c.optInSource || !c.optInSource.trim() || c.optInSource.includes("(WhatsApp: Yes)"),
-      ).length
-    : 0;
+  const consentUnverifiedSet = new Set(
+    isMarketing
+      ? consentCandidates
+          .filter((c) => !c.optInAt || !c.optInSource || !c.optInSource.trim() || c.optInSource.includes("(WhatsApp: Yes)"))
+          .map((c) => c.id)
+      : [],
+  );
+  const consentUnverifiedCount = consentUnverifiedSet.size;
+  let canonicalBlockingGapMap = new Map<string, Date>();
+  const canonicalMeta131049Set = new Set<string>();
+  const canonicalMeta130472Set = new Set<string>();
 
   if (isMarketing) {
     const recentGapMessages = await db.message.findMany({
@@ -693,7 +711,7 @@ export async function partitionAudienceDetailed(
         customerId: { in: validCandidateIds },
         status: { in: ["SENT", "DELIVERED", "READ"] },
         // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > gapCutoff
-        sentAt: { gt: gapCutoff },
+        sentAt: { gt: gapCutoff, lte: now },
         template: { category: "MARKETING" },
       },
       select: { customerId: true, sentAt: true, senderId: true },
@@ -724,6 +742,7 @@ export async function partitionAudienceDetailed(
     }
 
     const blockingGapMap = latestActiveGapMap;
+    canonicalBlockingGapMap = blockingGapMap;
     gapCount = blockingGapMap.size;
 
     if (gapCount > 0) {
@@ -754,13 +773,13 @@ export async function partitionAudienceDetailed(
     // Meta holdback (131049 / 130472) is ALWAYS customer-wide across all numbers (NEVER filtered by senderId)
     const nonGapCandidateIds = validCandidateIds.filter((id) => !blockingGapMap.has(id));
     if (nonGapCandidateIds.length > 0) {
-      const [held131049, held130472] = await Promise.all([
+      const [held131049, held130472, allHeldCanonical] = await Promise.all([
         db.message.findMany({
           where: {
             customerId: { in: nonGapCandidateIds },
             status: "FAILED",
             errorCode: 131049,
-            failedAt: { gt: skipCutoff },
+            failedAt: { gt: skipCutoff, lte: now },
           },
           select: { customerId: true },
           distinct: ["customerId"],
@@ -770,16 +789,59 @@ export async function partitionAudienceDetailed(
             customerId: { in: nonGapCandidateIds },
             status: "FAILED",
             errorCode: 130472,
-            failedAt: { gt: skipCutoff },
+            failedAt: { gt: skipCutoff, lte: now },
           },
           select: { customerId: true },
           distinct: ["customerId"],
         }),
+        db.message.findMany({
+          where: {
+            customerId: { in: validCandidateIds },
+            status: "FAILED",
+            errorCode: { in: SKIP_CODES },
+            failedAt: { gt: skipCutoff, lte: now },
+          },
+          select: { customerId: true, errorCode: true },
+          distinct: ["customerId", "errorCode"],
+        }),
       ]);
       meta131049Count = held131049.length;
       meta130472Count = held130472.length;
+      for (const h of allHeldCanonical) {
+        if (h.errorCode === 130472) canonicalMeta130472Set.add(h.customerId);
+        else if (h.errorCode === 131049) canonicalMeta131049Set.add(h.customerId);
+      }
+    } else if (validCandidateIds.length > 0) {
+      const allHeldCanonical = await db.message.findMany({
+        where: {
+          customerId: { in: validCandidateIds },
+          status: "FAILED",
+          errorCode: { in: SKIP_CODES },
+          failedAt: { gt: skipCutoff, lte: now },
+        },
+        select: { customerId: true, errorCode: true },
+        distinct: ["customerId", "errorCode"],
+      });
+      for (const h of allHeldCanonical) {
+        if (h.errorCode === 130472) canonicalMeta130472Set.add(h.customerId);
+        else if (h.errorCode === 131049) canonicalMeta131049Set.add(h.customerId);
+      }
     }
   }
+
+  // Canonical disjoint per-customer recipient decision summary (shared across preflight, direct impact & UI)
+  const canonical = classifyCanonicalRecipients({
+    candidateIds: validCandidateIds,
+    preExcludedCount: excludedTotal,
+    permanentlyExcludedIds: consentUnverifiedSet,
+    meta130472Ids: canonicalMeta130472Set,
+    meta131049Ids: canonicalMeta131049Set,
+    frequencyBlockedMap: freqMap,
+    cooldownUnlockMap: canonicalBlockingGapMap,
+    unreadSuppressedIds: people.skipUnread ? unreadSet : undefined,
+    gapHours,
+    isMarketing,
+  });
 
   // Check unread suppression if skipUnread requested
   const heldIds = new Set<string>();
@@ -820,6 +882,7 @@ export async function partitionAudienceDetailed(
     },
     tenantFrequencyProtectedCount,
     consentUnverifiedCount,
+    canonicalSummary: canonical.summary,
     metaHoldback: {
       count: meta131049Count + meta130472Count,
       explanation: "Held by Meta frequency protection across all businesses. Re-evaluated at dispatch time.",

@@ -1,5 +1,5 @@
 import "server-only";
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { db } from "./db";
 import type { DbClient } from "./meta-payment";
@@ -25,6 +25,7 @@ import { INACTIVE_TAG } from "./schedule";
 import { clientNumbers, numberLabel, resolveEffectiveSender } from "./senders";
 import { INDIA_GST_RATE, RATES } from "./spend";
 import {
+  classifyCanonicalRecipients,
   classifySkipErrorForRecovery,
   rankSendersByAffinityPure,
   type CampaignOverlapItem,
@@ -54,6 +55,13 @@ export * from "./previous-campaign-planner-shared";
 export const MAX_COHORT_IDS = 5000;
 const CHUNK_SIZE = 2000;
 const STALE_HEALTH_MS = 24 * HOUR_MS;
+const FINGERPRINT_KEY_VERSION = "v1";
+
+function hmacFingerprint(payload: unknown): string {
+  const secret = process.env.AUTH_SECRET || process.env.DATA_ENC_KEY || "thabaal-fp-v1-fallback";
+  const digest = createHmac("sha256", secret).update(JSON.stringify(payload)).digest("hex").slice(0, 32);
+  return `${FINGERPRINT_KEY_VERSION}:${digest}`;
+}
 
 function isHealthyMarketingSender(
   n: {
@@ -192,6 +200,7 @@ export async function getConservativePortfolioCapacity(
     FROM "Message" m
     WHERE m."senderId" IN (SELECT w.id FROM "WhatsAppNumber" w WHERE w."clientId" = ${clientId})
       AND m."sentAt" >= ${dayAgo}
+      AND m."sentAt" <= ${now}
       AND m.status IN ('SENT', 'DELIVERED', 'READ')
       AND NOT EXISTS (
         SELECT 1 FROM "Reply" r
@@ -244,7 +253,7 @@ export async function getRecentCampaignSuggestions(
     resolveEffectiveSender(clientId, opts.currentSenderId || null),
     db.campaignRun.findMany({
       where: {
-        startedAt: { gte: since },
+        startedAt: { gte: since, lte: now },
         campaign: {
           clientId,
           template: { category: "MARKETING" },
@@ -653,25 +662,25 @@ export async function countSameOfferRepeatRecipients(
     },
   });
 
-  const matchingTplIds = new Set<string>();
-  let strongestSignal: "EXACT_REPEAT" | "SAME_OFFER_VARIANT" | "CREATIVE_SIMILAR_DIFF_OFFER" | "DISTINCT" = "DISTINCT";
-  const signalRank = (s: typeof strongestSignal) =>
+  const signalByTplId = new Map<string, "EXACT_REPEAT" | "SAME_OFFER_VARIANT" | "CREATIVE_SIMILAR_DIFF_OFFER">();
+  const signalRank = (s: "EXACT_REPEAT" | "SAME_OFFER_VARIANT" | "CREATIVE_SIMILAR_DIFF_OFFER" | "DISTINCT") =>
     s === "EXACT_REPEAT" ? 3 : s === "SAME_OFFER_VARIANT" ? 2 : s === "CREATIVE_SIMILAR_DIFF_OFFER" ? 1 : 0;
 
   for (const t of allClientTemplates) {
     const cmp = compareTemplateOfferRepetition(currentTpl, t);
-    if (cmp.signal === "EXACT_REPEAT" || cmp.signal === "SAME_OFFER_VARIANT") {
-      matchingTplIds.add(t.id);
-      if (signalRank(cmp.signal) > signalRank(strongestSignal)) strongestSignal = cmp.signal;
-    } else if (cmp.signal === "CREATIVE_SIMILAR_DIFF_OFFER" && signalRank(cmp.signal) > signalRank(strongestSignal)) {
-      strongestSignal = cmp.signal;
+    if (
+      cmp.signal === "EXACT_REPEAT" ||
+      cmp.signal === "SAME_OFFER_VARIANT" ||
+      cmp.signal === "CREATIVE_SIMILAR_DIFF_OFFER"
+    ) {
+      signalByTplId.set(t.id, cmp.signal);
     }
   }
 
-  if (!matchingTplIds.size) {
+  if (!signalByTplId.size) {
     return {
       count: 0,
-      signal: strongestSignal,
+      signal: "DISTINCT",
       templateDefinitionHash: currentFp.templateDefinitionHash,
       offerFingerprint: currentFp.offerFingerprint,
     };
@@ -679,7 +688,8 @@ export async function countSameOfferRepeatRecipients(
 
   const since = new Date(now.getTime() - OFFER_REPEAT_WINDOW_DAYS * DAY_MS);
   const matchedCustomerIds = new Set<string>();
-  const tplIdList = [...matchingTplIds];
+  let strongestSignal: "EXACT_REPEAT" | "SAME_OFFER_VARIANT" | "CREATIVE_SIMILAR_DIFF_OFFER" | "DISTINCT" = "DISTINCT";
+  const tplIdList = [...signalByTplId.keys()];
   for (let i = 0; i < customerIds.length; i += CHUNK_SIZE) {
     const slice = customerIds.slice(i, i + CHUNK_SIZE);
     const rows = await db.message.findMany({
@@ -687,17 +697,25 @@ export async function countSameOfferRepeatRecipients(
         customerId: { in: slice },
         templateId: { in: tplIdList },
         status: { in: ["SENT", "DELIVERED", "READ"] },
-        sentAt: { gt: since },
+        sentAt: { gt: since, lte: now },
       },
-      select: { customerId: true },
-      distinct: ["customerId"],
+      select: { customerId: true, templateId: true },
+      distinct: ["customerId", "templateId"],
     });
-    for (const r of rows) matchedCustomerIds.add(r.customerId);
+    for (const r of rows) {
+      if (!r.templateId) continue;
+      const sig = signalByTplId.get(r.templateId);
+      if (!sig) continue;
+      if (signalRank(sig) > signalRank(strongestSignal)) strongestSignal = sig;
+      if (sig === "EXACT_REPEAT" || sig === "SAME_OFFER_VARIANT") {
+        matchedCustomerIds.add(r.customerId);
+      }
+    }
   }
 
   return {
     count: matchedCustomerIds.size,
-    signal: matchedCustomerIds.size > 0 ? strongestSignal : "DISTINCT",
+    signal: strongestSignal,
     templateDefinitionHash: currentFp.templateDefinitionHash,
     offerFingerprint: currentFp.offerFingerprint,
   };
@@ -851,7 +869,7 @@ async function computeResolvedBuckets(
     resolveEffectiveSender(clientId, opts.currentSenderId || null),
     db.campaign.findFirst({
       where: { id: opts.sourceCampaignId, clientId },
-      include: { runs: { orderBy: { startedAt: "desc" }, take: 1 } },
+      include: { runs: { where: { startedAt: { lte: now } }, orderBy: { startedAt: "desc" }, take: 1 } },
     }),
   ]);
 
@@ -998,7 +1016,7 @@ async function computeResolvedBuckets(
               customerId: { in: slice },
               status: { in: ["SENT", "DELIVERED", "READ"] },
               // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > gapCutoff
-              sentAt: { gt: gapCutoff },
+              sentAt: { gt: gapCutoff, lte: now },
               template: { category: "MARKETING" },
             },
             select: { customerId: true, sentAt: true, senderId: true },
@@ -1009,7 +1027,7 @@ async function computeResolvedBuckets(
           customerId: { in: slice },
           status: "FAILED",
           errorCode: { in: SKIP_CODES },
-          failedAt: { gt: skipCutoff },
+          failedAt: { gt: skipCutoff, lte: now },
         },
         select: { customerId: true, errorCode: true, failedAt: true },
       }),
@@ -1172,7 +1190,7 @@ async function computeResolvedBuckets(
       ? "RETRY_131049_ONLY"
       : "EXPIRED";
 
-  const fingerprintPayload = JSON.stringify({
+  const audienceFingerprint = hmacFingerprint({
     v: RISK_POLICY_VERSION,
     clientId,
     sourceCampaignId: sourceCampaign.id,
@@ -1182,7 +1200,6 @@ async function computeResolvedBuckets(
     scheduleKey: opts.scheduleKey ?? "",
     ids: [...idsByBucket.crossNumberRecent].sort(),
   });
-  const audienceFingerprint = createHash("sha256").update(fingerprintPayload).digest("hex").slice(0, 32);
 
   return {
     ok: true,
@@ -1343,20 +1360,15 @@ export async function computeSevenWaySplitPreview(
     sameTemplateSignal: offerRepeat.signal,
   });
 
-  const impactHash = createHash("sha256")
-    .update(
-      JSON.stringify({
-        v: RISK_POLICY_VERSION,
-        audienceFingerprint: d.audienceFingerprint,
-        strategy: opts.strategy,
-        templateDefinitionHash: offerRepeat.templateDefinitionHash,
-        offerFingerprint: offerRepeat.offerFingerprint,
-        sameTemplateRepeatCount: offerRepeat.count,
-        overlaps: overlappingCampaigns.map((o) => `${o.campaignId}:${o.overlapCount}`),
-      }),
-    )
-    .digest("hex")
-    .slice(0, 32);
+  const impactHash = hmacFingerprint({
+    v: RISK_POLICY_VERSION,
+    audienceFingerprint: d.audienceFingerprint,
+    strategy: opts.strategy,
+    templateDefinitionHash: offerRepeat.templateDefinitionHash,
+    offerFingerprint: offerRepeat.offerFingerprint,
+    sameTemplateRepeatCount: offerRepeat.count,
+    overlaps: overlappingCampaigns.map((o) => `${o.campaignId}:${o.overlapCount}`),
+  });
 
   const perMsg = RATES.marketing * (1 + INDIA_GST_RATE);
   const requiresRiskAck =
@@ -1507,17 +1519,18 @@ export async function resolveRecoveryPlanServerSide(
   } | null = null;
 
   if (opts.strategy === "SPLIT_TWO_BATCHES" && secondaryIds.length > 0) {
+    const now = opts.now ?? new Date();
     const client = await db.client.findUnique({
       where: { id: clientId },
       select: { quietFrom: true, quietTo: true },
     });
     const parsed = opts.splitSecondRunAt ? new Date(opts.splitSecondRunAt) : null;
     const rawDate =
-      parsed && !isNaN(parsed.getTime()) && parsed > new Date()
+      parsed && !isNaN(parsed.getTime()) && parsed > now
         ? parsed
         : d.unlocks.recommendedPart2At
           ? new Date(d.unlocks.recommendedPart2At)
-          : new Date(Date.now() + Math.max(24, d.gapHours) * HOUR_MS);
+          : new Date(now.getTime() + Math.max(24, d.gapHours) * HOUR_MS);
     const runAt = snapOutsideQuietHours(rawDate, client ?? { quietFrom: "21:00", quietTo: "09:00" }, "10:00");
     const sendTime = formatInTimeZone(runAt, APP_TZ, "HH:mm");
     secondary = {
@@ -1586,7 +1599,7 @@ export async function rankSendersByAffinity(
     by: ["senderId"],
     where: {
       senderId: { in: numbers.map((n) => n.id) },
-      sentAt: { gte: dayAgo },
+      sentAt: { gte: dayAgo, lte: now },
       status: { in: ["SENT", "DELIVERED", "READ"] },
     },
     _count: true,
@@ -1599,7 +1612,7 @@ export async function rankSendersByAffinity(
     const sampleIds = opts.audienceCustomerIds.slice(0, 1000);
     const replySenders = await db.reply.groupBy({
       by: ["senderId"],
-      where: { customerId: { in: sampleIds }, senderId: { not: null } },
+      where: { customerId: { in: sampleIds }, senderId: { not: null }, receivedAt: { lte: now } },
       _count: true,
     });
     for (const r of replySenders) {
@@ -1677,7 +1690,7 @@ export async function resolveCooldownCustomerIds(
         customerId: { in: slice },
         status: { in: ["SENT", "DELIVERED", "READ"] },
         // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > cutoff
-        sentAt: { gt: cutoff },
+        sentAt: { gt: cutoff, lte: now },
         template: { category: "MARKETING" },
         ...(scope === "PER_NUMBER" && effectiveSenderId
           ? { OR: [{ senderId: effectiveSenderId }, { senderId: null }] }
@@ -1720,38 +1733,148 @@ export async function computeDirectCampaignImpact(
   },
 ): Promise<DirectCampaignImpactPreview> {
   const now = opts.now ?? new Date();
-  const [client, audWhere] = await Promise.all([
-    db.client.findUnique({ where: { id: clientId }, select: { quietFrom: true, quietTo: true } }),
+  const [client, senderRes, audWhere] = await Promise.all([
+    db.client.findUnique({
+      where: { id: clientId },
+      select: { quietFrom: true, quietTo: true, marketingGapHours: true, marketingGapScope: true },
+    }),
+    resolveEffectiveSender(clientId, opts.currentSenderId || null),
     campaignAudienceWhere(
       clientId,
       opts.currentAudienceTag?.trim() || null,
       { includeIds: opts.includeIds, excludeIds: opts.excludeIds, segments: opts.segments },
-      { requirePositiveConsent: true },
+      { requirePositiveConsent: false },
     ),
   ]);
-  const custIds = (await db.customer.findMany({ where: audWhere, select: { id: true } })).map((c) => c.id);
-  const [touchMap, offerRepeat, overlappingCampaigns] = await Promise.all([
-    loadTenantMarketingTouchTimestamps(clientId, custIds, now),
-    countSameOfferRepeatRecipients(clientId, opts.templateId, custIds, now),
-    computeCrossCampaignOverlapPreview(clientId, custIds, opts.excludeCampaignId ?? null, now),
-  ]);
+  const gapHours = Math.max(0, Math.round(client?.marketingGapHours ?? 72));
+  const scope = normalizeMarketingGapScope(client?.marketingGapScope);
+  const effSenderId = senderRes.status === "resolved" ? senderRes.number.id : null;
+  const gapCutoff = new Date(now.getTime() - gapHours * HOUR_MS);
+  const skipCutoff = new Date(now.getTime() - SKIP_DAYS * DAY_MS);
 
-  let tenantFrequencyProtected = 0;
+  const rawCustomers = await db.customer.findMany({
+    where: audWhere,
+    select: {
+      id: true,
+      phone: true,
+      optedOut: true,
+      unreachable: true,
+      deletedAt: true,
+      chatArchivedAt: true,
+      chatArchiveExcludeCampaigns: true,
+      optInAt: true,
+      optInSource: true,
+      tags: true,
+    },
+  });
+
+  // Deduplicate by normalized E.164 phone (same canonical phone rule as computeResolvedBuckets)
+  const seenPhones = new Set<string>();
+  const uniqueCustomers: typeof rawCustomers = [];
+  for (const c of rawCustomers) {
+    const norm = normalizePhone(c.phone || "") || c.phone;
+    if (norm && seenPhones.has(norm)) continue;
+    if (norm) seenPhones.add(norm);
+    uniqueCustomers.push(c);
+  }
+
+  const allIds = uniqueCustomers.map((c) => c.id);
+  const permExcludedIds = new Set<string>();
+  for (const c of uniqueCustomers) {
+    const archivedOut = Boolean(c.chatArchivedAt && c.chatArchiveExcludeCampaigns);
+    const invalidPhone = !normalizePhone(c.phone || "");
+    const dormant = c.tags.includes(INACTIVE_TAG);
+    if (c.deletedAt || archivedOut || c.optedOut || c.unreachable || invalidPhone || dormant || !hasPositiveMarketingConsent(c)) {
+      permExcludedIds.add(c.id);
+    }
+  }
+
+  const [touchMap, heldRows, recentGapRows] = allIds.length
+    ? await Promise.all([
+        loadTenantMarketingTouchTimestamps(clientId, allIds, now),
+        db.message.findMany({
+          where: {
+            customerId: { in: allIds },
+            status: "FAILED",
+            errorCode: { in: SKIP_CODES },
+            failedAt: { gt: skipCutoff, lte: now },
+          },
+          select: { customerId: true, errorCode: true },
+          distinct: ["customerId", "errorCode"],
+        }),
+        gapHours > 0
+          ? db.message.findMany({
+              where: {
+                customerId: { in: allIds },
+                status: { in: ["SENT", "DELIVERED", "READ"] },
+                sentAt: { gt: gapCutoff, lte: now },
+                template: { category: "MARKETING" },
+                ...(scope === "PER_NUMBER" && effSenderId
+                  ? { OR: [{ senderId: effSenderId }, { senderId: null }] }
+                  : {}),
+              },
+              select: { customerId: true, sentAt: true },
+            })
+          : [],
+      ])
+    : [new Map<string, number[]>(), [], []];
+
+  const meta130472Ids = new Set<string>();
+  const meta131049Ids = new Set<string>();
+  for (const h of heldRows) {
+    if (h.errorCode === 130472) meta130472Ids.add(h.customerId);
+    else if (h.errorCode === 131049) meta131049Ids.add(h.customerId);
+  }
+  const cooldownMap = new Map<string, Date>();
+  for (const m of recentGapRows) {
+    if (!m.sentAt) continue;
+    const prev = cooldownMap.get(m.customerId);
+    if (!prev || m.sentAt > prev) cooldownMap.set(m.customerId, m.sentAt);
+  }
+
+  const freqEvalMap = new Map<string, ReturnType<typeof evaluateCustomerFrequency>>();
+  for (const cid of allIds) {
+    freqEvalMap.set(cid, evaluateCustomerFrequency(touchMap.get(cid) ?? [], now.getTime()));
+  }
+
+  // Canonical disjoint recipient decision (each customer assigned EXACTLY ONE primary status!)
+  const canonical = classifyCanonicalRecipients({
+    candidateIds: allIds,
+    permanentlyExcludedIds: permExcludedIds,
+    meta130472Ids,
+    meta131049Ids,
+    frequencyBlockedMap: freqEvalMap,
+    cooldownUnlockMap: cooldownMap,
+    gapHours,
+    isMarketing: true,
+  });
+
   let earliestFreqMs: number | null = null;
   const rawWaves: Array<{ ms: number; reason: UnlockWave["reason"] }> = [];
-  for (const cid of custIds) {
-    const freq = evaluateCustomerFrequency(touchMap.get(cid) ?? [], now.getTime());
-    if (freq.blocked) {
-      tenantFrequencyProtected++;
-      if (freq.nextEligibleAt) {
+  for (const d of canonical.decisions) {
+    if (d.status === "SCHEDULE_AT" && d.reason === "FREQUENCY_CAP") {
+      const freq = freqEvalMap.get(d.customerId);
+      if (freq?.nextEligibleAt) {
         const uMs = Date.parse(freq.nextEligibleAt);
         if (Number.isFinite(uMs)) {
           if (earliestFreqMs === null || uMs < earliestFreqMs) earliestFreqMs = uMs;
           rawWaves.push({ ms: uMs, reason: freq.blockedReason === "ROLLING_7D_CAP" ? "ROLLING_7D" : "ROLLING_24H" });
         }
       }
+    } else if (d.status === "SCHEDULE_AT" && d.reason === "SENDER_COOLDOWN" && d.eligibleAt) {
+      const uMs = Date.parse(d.eligibleAt);
+      if (Number.isFinite(uMs)) rawWaves.push({ ms: uMs, reason: "SENDER_GAP" });
     }
   }
+
+  const tenantFrequencyProtected = canonical.summary.deferredByFrequency;
+  const sendableNowAfterFreq = canonical.summary.eligibleToSendNow;
+
+  // Evaluate same-offer repetition & live competing-campaign ripple strictly on ACTUAL ready recipients!
+  const [offerRepeat, overlappingCampaigns] = await Promise.all([
+    countSameOfferRepeatRecipients(clientId, opts.templateId, canonical.readyIds, now),
+    computeCrossCampaignOverlapPreview(clientId, canonical.readyIds, opts.excludeCampaignId ?? null, now),
+  ]);
 
   const quiet = client ?? { quietFrom: "21:00", quietTo: "09:00" };
   const unlockWaves = groupUnlockWaves(rawWaves, quiet, now.getTime());
@@ -1763,27 +1886,22 @@ export async function computeDirectCampaignImpact(
     crossNumberSendCount: 0,
     sameTemplateRepeatCount: offerRepeat.count,
     maxOverlapCount,
-    deferredCount: tenantFrequencyProtected,
+    deferredCount: tenantFrequencyProtected + canonical.summary.deferredByCooldown,
     sameTemplateSignal: offerRepeat.signal,
   });
 
-  const impactHash = createHash("sha256")
-    .update(
-      JSON.stringify({
-        v: RISK_POLICY_VERSION,
-        mode: "DIRECT",
-        clientId,
-        senderId: opts.currentSenderId ?? "",
-        templateDefinitionHash: offerRepeat.templateDefinitionHash,
-        offerFingerprint: offerRepeat.offerFingerprint,
-        sameTemplateRepeatCount: offerRepeat.count,
-        audienceCount: custIds.length,
-        scheduleKey: opts.scheduleKey ?? "",
-        overlaps: overlappingCampaigns.map((o) => `${o.campaignId}:${o.overlapCount}`),
-      }),
-    )
-    .digest("hex")
-    .slice(0, 32);
+  const impactHash = hmacFingerprint({
+    v: RISK_POLICY_VERSION,
+    mode: "DIRECT",
+    clientId,
+    senderId: effSenderId ?? "",
+    templateDefinitionHash: offerRepeat.templateDefinitionHash,
+    offerFingerprint: offerRepeat.offerFingerprint,
+    sameTemplateRepeatCount: offerRepeat.count,
+    readyIds: [...canonical.readyIds].sort(),
+    scheduleKey: opts.scheduleKey ?? "",
+    overlaps: overlappingCampaigns.map((o) => `${o.campaignId}:${o.overlapCount}`),
+  });
 
   return {
     ok: true,
@@ -1793,9 +1911,11 @@ export async function computeDirectCampaignImpact(
     sameTemplateSignal: offerRepeat.signal,
     overlappingCampaigns,
     tenantFrequencyProtected,
+    sendableNowAfterFreq,
+    canonicalSummary: canonical.summary,
     earliestFreqUnlockAt,
     unlockWaves,
-    recommendedScheduleAt: earliestFreqUnlockAt,
+    recommendedScheduleAt: earliestFreqUnlockAt ?? unlockWaves[0]?.unlockAt ?? null,
     impactHash,
     requiresReceiptAck: impact.tier === "LEVEL_3_MODAL",
   };
@@ -1845,14 +1965,14 @@ export async function evaluateDraftDrift(
   if (camp.originCampaignId) {
     const parent = await db.campaign.findFirst({
       where: { id: fam.rootId, clientId },
-      include: { runs: { orderBy: { startedAt: "desc" }, take: 1 } },
+      include: { runs: { where: { startedAt: { lte: now } }, orderBy: { startedAt: "desc" }, take: 1 } },
     });
     if (parent) {
       originCampaignName = parent.name;
       const pRun = parent.runs[0];
       if (pRun && gapHours > 0) {
         const lastSent = await db.message.findFirst({
-          where: { runId: pRun.id, status: { in: ["SENT", "DELIVERED", "READ"] }, sentAt: { not: null } },
+          where: { runId: pRun.id, status: { in: ["SENT", "DELIVERED", "READ"] }, sentAt: { not: null, lte: now } },
           orderBy: { sentAt: "desc" },
           select: { sentAt: true },
         });
@@ -1903,7 +2023,7 @@ export async function evaluateDraftDrift(
   const [heldRows, familySentRows, recentElsewhereRows] = originalCount
     ? await Promise.all([
         db.message.findMany({
-          where: { customerId: { in: targetIds }, status: "FAILED", errorCode: { in: SKIP_CODES }, failedAt: { gt: skipCutoff } },
+          where: { customerId: { in: targetIds }, status: "FAILED", errorCode: { in: SKIP_CODES }, failedAt: { gt: skipCutoff, lte: now } },
           select: { customerId: true, errorCode: true },
         }),
         camp.originCampaignId
@@ -1911,6 +2031,7 @@ export async function evaluateDraftDrift(
               where: {
                 customerId: { in: targetIds },
                 status: { in: ["SENT", "DELIVERED", "READ"] },
+                sentAt: { lte: now },
                 run: { campaignId: { in: fam.familyIds } },
               },
               select: { customerId: true },
@@ -1922,7 +2043,7 @@ export async function evaluateDraftDrift(
               where: {
                 customerId: { in: targetIds },
                 status: { in: ["SENT", "DELIVERED", "READ"] },
-                sentAt: { gt: gapCutoff },
+                sentAt: { gt: gapCutoff, lte: now },
                 template: { category: "MARKETING" },
               },
               select: { customerId: true, senderId: true, sentAt: true },

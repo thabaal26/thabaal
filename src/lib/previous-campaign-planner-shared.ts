@@ -25,6 +25,129 @@ export type SevenWayBucketKey =
 
 export type ContactDecision = "READY_NOW" | "SCHEDULE_AT" | "NEEDS_REVIEW" | "BLOCKED";
 
+export type CanonicalRecipientDecision =
+  | { status: "READY_NOW"; customerId: string }
+  | { status: "SCHEDULE_AT"; customerId: string; reason: "FREQUENCY_CAP" | "SENDER_COOLDOWN"; eligibleAt: string | null }
+  | { status: "NEEDS_REVIEW"; customerId: string; reason: "META_130472" | "META_131049" | "UNREAD_SUPPRESSED" }
+  | { status: "BLOCKED"; customerId: string; reason: "PERMANENTLY_EXCLUDED" };
+
+export type CanonicalAudienceSummary = {
+  audienceMatches: number;
+  eligibleToSendNow: number;
+  deferredByFrequency: number;
+  deferredByCooldown: number;
+  metaProtected: number;
+  unreadSuppressed: number;
+  permanentlyExcluded: number;
+};
+
+/**
+ * Authoritative disjoint per-customer recipient classification shared across
+ * `partitionAudienceDetailed()`, `computeDirectCampaignImpact()`, Impact Receipt,
+ * and `Audience Eligibility & Safety Inspection`.
+ *
+ * Every customer receives EXACTLY ONE primary status (zero double-subtraction, zero overcount):
+ * 1. BLOCKED (`permanentlyExcluded`: opt-out, unreachable, invalid phone, dormant, archived, unverified consent)
+ * 2. NEEDS_REVIEW (`metaProtected`: Meta 130472 / 131049 globally across all numbers)
+ * 3. SCHEDULE_AT (`deferredByFrequency`: Layer 1 non-bypassable 1/24h & 3/7d cap across all numbers)
+ * 4. SCHEDULE_AT (`deferredByCooldown`: Thabaal sender/portfolio cooldown gap)
+ * 5. NEEDS_REVIEW (`unreadSuppressed`: optional skipUnread filter)
+ * 6. READY_NOW (`eligibleToSendNow`: passes all hard, Meta, frequency, and cooldown rules)
+ */
+export function classifyCanonicalRecipients(input: {
+  candidateIds: readonly string[];
+  preExcludedCount?: number;
+  permanentlyExcludedIds?: ReadonlySet<string>;
+  meta130472Ids?: ReadonlySet<string>;
+  meta131049Ids?: ReadonlySet<string>;
+  frequencyBlockedMap?: ReadonlyMap<string, { blocked: boolean; nextEligibleAt?: string | null }>;
+  cooldownUnlockMap?: ReadonlyMap<string, Date>;
+  unreadSuppressedIds?: ReadonlySet<string>;
+  gapHours?: number;
+  isMarketing: boolean;
+}): {
+  decisions: CanonicalRecipientDecision[];
+  readyIds: string[];
+  summary: CanonicalAudienceSummary;
+} {
+  const preExcluded = Math.max(0, input.preExcludedCount ?? 0);
+  const decisions: CanonicalRecipientDecision[] = [];
+  const readyIds: string[] = [];
+  let permanentlyExcluded = preExcluded;
+  let metaProtected = 0;
+  let deferredByFrequency = 0;
+  let deferredByCooldown = 0;
+  let unreadSuppressed = 0;
+  const gapMs = Math.max(0, input.gapHours ?? 72) * 3_600_000;
+
+  for (const cid of input.candidateIds) {
+    if (input.permanentlyExcludedIds?.has(cid)) {
+      permanentlyExcluded++;
+      decisions.push({ status: "BLOCKED", customerId: cid, reason: "PERMANENTLY_EXCLUDED" });
+      continue;
+    }
+    if (input.isMarketing) {
+      if (input.meta130472Ids?.has(cid)) {
+        metaProtected++;
+        decisions.push({ status: "NEEDS_REVIEW", customerId: cid, reason: "META_130472" });
+        continue;
+      }
+      if (input.meta131049Ids?.has(cid)) {
+        metaProtected++;
+        decisions.push({ status: "NEEDS_REVIEW", customerId: cid, reason: "META_131049" });
+        continue;
+      }
+      const freq = input.frequencyBlockedMap?.get(cid);
+      if (freq?.blocked) {
+        deferredByFrequency++;
+        decisions.push({
+          status: "SCHEDULE_AT",
+          customerId: cid,
+          reason: "FREQUENCY_CAP",
+          eligibleAt: freq.nextEligibleAt ?? null,
+        });
+        continue;
+      }
+      const cooldownSentAt = input.cooldownUnlockMap?.get(cid);
+      if (cooldownSentAt) {
+        deferredByCooldown++;
+        decisions.push({
+          status: "SCHEDULE_AT",
+          customerId: cid,
+          reason: "SENDER_COOLDOWN",
+          eligibleAt: gapMs > 0 ? new Date(cooldownSentAt.getTime() + gapMs).toISOString() : null,
+        });
+        continue;
+      }
+    }
+    if (input.unreadSuppressedIds?.has(cid)) {
+      unreadSuppressed++;
+      decisions.push({ status: "NEEDS_REVIEW", customerId: cid, reason: "UNREAD_SUPPRESSED" });
+      continue;
+    }
+    readyIds.push(cid);
+    decisions.push({ status: "READY_NOW", customerId: cid });
+  }
+
+  const eligibleToSendNow = readyIds.length;
+  const audienceMatches =
+    eligibleToSendNow + deferredByFrequency + deferredByCooldown + metaProtected + unreadSuppressed + permanentlyExcluded;
+
+  return {
+    decisions,
+    readyIds,
+    summary: {
+      audienceMatches,
+      eligibleToSendNow,
+      deferredByFrequency,
+      deferredByCooldown,
+      metaProtected,
+      unreadSuppressed,
+      permanentlyExcluded,
+    },
+  };
+}
+
 export type SuggestionState = "ACTIVE_COOLDOWN" | "RETRY_131049_ONLY" | "EXPIRED";
 
 export type OpportunityStatus = "OPEN" | "DRAFTED" | "SCHEDULED" | "RESOLVED";
@@ -239,6 +362,9 @@ export type DirectCampaignImpactPreview = {
   sameTemplateSignal: "EXACT_REPEAT" | "SAME_OFFER_VARIANT" | "CREATIVE_SIMILAR_DIFF_OFFER" | "DISTINCT";
   overlappingCampaigns: CampaignOverlapItem[];
   tenantFrequencyProtected: number;
+  /** Authoritative disjoint count of recipients eligible to send now after hard, Meta, 1/24h–3/7d, and sender cooldown rules. */
+  sendableNowAfterFreq: number;
+  canonicalSummary: CanonicalAudienceSummary;
   earliestFreqUnlockAt: string | null;
   unlockWaves: UnlockWave[];
   recommendedScheduleAt: string | null;
@@ -357,7 +483,7 @@ export const RISK_MODAL_COPY = {
     warning:
       "Sending promotional messages frequently across multiple numbers or repeating the same offer can make the business appear repetitive or unwanted. This may increase blocks/reports and risk WhatsApp restrictions. Changing numbers never bypasses Meta's limits or Thabaal's 1/24h & 3/7d customer frequency caps.",
     checkbox:
-      "I have reviewed the impact above and confirm proceeding (STOP, unreachable, consent, Meta 131049/130472, and non-bypassable 1/24h & 3/7d frequency caps remain enforced).",
+      "I have reviewed this campaign impact receipt and understand that mandatory safety restrictions (STOP, opt-in consent, Meta 131049/130472, and 1/24h & 3/7d frequency caps) remain enforced and are not overridden.",
   },
   ta: {
     title: "மற்றொரு எண்ணிலிருந்து மார்க்கெட்டிங் அனுப்புவதை உறுதிப்படுத்தவும்",
@@ -365,7 +491,7 @@ export const RISK_MODAL_COPY = {
     warning:
       "பல எண்களில் இருந்து அடிக்கடி விளம்பரச் செய்திகள் அல்லது ஒரே சலுகையை மீண்டும் அனுப்பினால், வணிகம் தேவையற்றதாகத் தோன்றலாம். இதனால் block / report அதிகரித்து WhatsApp கட்டுப்பாடுகள் ஏற்படலாம். எண்ணை மாற்றுவதால் Meta கட்டுப்பாடுகளையோ 1/24h & 3/7d வரம்புகளையோ தவிர்க்க முடியாது.",
     checkbox:
-      "மேலே உள்ள தாக்கத்தை நான் சரிபார்த்துவிட்டேன், தொடர உறுதிப்படுத்துகிறேன் (STOP, unreachable, opt-in, Meta 131049/130472, மற்றும் 1/24h & 3/7d வரம்புகள் எப்போதும் பாதுகாப்பாகச் செயல்படும்).",
+      "இந்தப் பிரச்சாரத் தாக்க ரசீதை நான் சரிபார்த்துவிட்டேன்; கட்டாயப் பாதுகாப்பு வரம்புகள் (STOP, opt-in, Meta 131049/130472, மற்றும் 1/24h & 3/7d) தொடர்ந்து செயல்படும், அவை மீறப்படாது என்பதைப் புரிந்துகொண்டேன்.",
   },
 } as const;
 

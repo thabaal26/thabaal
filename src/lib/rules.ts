@@ -52,7 +52,7 @@ export async function recentlyMarketed(
     where: {
       customerId: { in: customerIds },
       // Exact boundary: cooldownActive = (now - sentAt) < gapHours => sentAt > now - gapHours
-      sentAt: { gt: new Date(nowMs - gapHours * 3_600_000) },
+      sentAt: { gt: new Date(nowMs - gapHours * 3_600_000), lte: new Date(nowMs) },
       status: { in: ["SENT", "DELIVERED", "READ"] },
       template: { category: "MARKETING" },
       ...marketingGapMessageSenderWhere(policy),
