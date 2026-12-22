@@ -23,7 +23,9 @@ import { cancelRun, deleteCampaign, resendCampaignNow, resumeMetaPaymentCampaign
 import { getMetaAccountInfo } from "@/lib/meta-balance";
 import { META_PAYMENT_PAUSE_REASON } from "@/lib/meta-payment";
 import { CampaignForm } from "../campaign-form";
+import { CampaignRecoveryPanel } from "../campaign-recovery-panel";
 import { FailureSummary, SkippedSummary } from "../failure-summary";
+import { getRecentCampaignSuggestions, rankSendersByAffinity } from "@/lib/previous-campaign-planner";
 import { campaignFormData } from "../form-data";
 import { templateLabel } from "@/lib/plain-error";
 import { STOP_CONFIRM } from "@/lib/held";
@@ -119,6 +121,18 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
       "Have you resolved the Meta WhatsApp billing or business eligibility issue in Meta Business Manager?\n\nMeta பில்லிங் / பேமெண்ட் பிரச்சனையை சரிசெய்துவிட்டீர்களா? ஆம் எனில், 1 சோதனை மெசேஜ் அனுப்பி சரிபார்த்த பின் மீதமுள்ள மற்றும் ஃபெயில் ஆன வாடிக்கையாளர்களுக்கு கேம்பெயின் தொடரும்.",
     confirmLabel: "Yes, verify & resume",
   };
+
+  // Multi-number recovery summary for Surface 2 (marketing campaigns that have run before).
+  const [recoverySuggestions, rankedSenders] =
+    runIds.length && c.template.category === "MARKETING"
+      ? await Promise.all([
+          getRecentCampaignSuggestions(c.clientId, { lookbackDays: 30 }).then((rows) =>
+            rows.filter((r) => r.campaignId === c.id),
+          ).catch(() => []),
+          rankSendersByAffinity(c.clientId, { templateId: c.templateId }).catch(() => []),
+        ])
+      : [[], []];
+  const recoverySummary = recoverySuggestions[0] ?? null;
 
   return (
     <>
@@ -511,6 +525,16 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
           )}
         </Card>
       </ScrollReveal>
+
+      {/* Surface 2: Multi-Number Recovery & Ranked Sender Affinity */}
+      {recoverySummary && (
+        <CampaignRecoveryPanel
+          campaignId={c.id}
+          summary={recoverySummary}
+          senders={rankedSenders}
+          canManage={scope.canManage}
+        />
+      )}
 
       {/* Failure details stream in after the rest of the campaign. */}
       <Suspense fallback={null}>

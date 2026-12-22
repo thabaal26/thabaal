@@ -363,7 +363,16 @@ async function healthRound(clientId: string) {
     usage(clientId),
   ]);
   const due = dueForRefresh(read, LIMIT_FRESH_MS).filter((n) => Boolean((n.token ?? n.client.waToken)?.trim()));
-  const refreshed = await Promise.all(due.map((n) => refreshNumberStatus(n, n.client.waToken).catch(() => null)));
+  // Bound Meta Graph API refresh fan-out to max 5 concurrent calls (safe for 20-number tenants).
+  const refreshed: (WhatsAppNumber | null)[] = new Array(due.length).fill(null);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(5, due.length) }, async () => {
+    while (cursor < due.length) {
+      const idx = cursor++;
+      refreshed[idx] = await refreshNumberStatus(due[idx], due[idx].client.waToken).catch(() => null);
+    }
+  });
+  await Promise.all(workers);
   const fresh = new Map(refreshed.flatMap((r) => (r ? [[r.id, r] as const] : [])));
   // eslint-disable-next-line @typescript-eslint/no-unused-vars -- the token stays out of the result
   const numbers = read.map(({ client, ...n }) => fresh.get(n.id) ?? n);

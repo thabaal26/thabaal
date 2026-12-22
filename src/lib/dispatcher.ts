@@ -16,7 +16,7 @@ import { syncDueSheets } from "./sheets";
 import { syncAllSheets } from "./gsheet/sync";
 import { processOwnerMessages, queueAutoReminders } from "./owner-messages";
 import { planCapacityBlock } from "./subscription";
-import { alreadyReachedWhere, campaignAudienceWhere } from "./audiences";
+import { campaignAudienceWhere } from "./audiences";
 import { maybeAutoUnarchiveOnActivity } from "./chat-archive";
 import { refreshLifecycleTags, sendWinbacks } from "./lifecycle";
 import { backfillOrderNames } from "./orders";
@@ -25,6 +25,8 @@ import { expireUnfinishedOrders, nudgeUnfinishedOrders } from "./cart-followups"
 import { busyForOffers } from "./order-assistant";
 import { assertSenderHealthy, resolveEffectiveSender, SenderHealthError } from "./senders";
 import { buildMarketingGapPolicy, normalizeMarketingGapScope } from "./marketing-gap";
+import { evaluateSingleCustomerFrequencyInTx, getCustomerFrequencyMap } from "./marketing-frequency";
+import { getCampaignFamilyIds } from "./previous-campaign-planner";
 import { WahaError } from "./waha";
 import { MetaError, waConfig } from "./whatsapp";
 import { normalizePhone } from "./phone";
@@ -142,10 +144,26 @@ export async function startRun(
       }
 
       // 2. Resolve audience
-      // A one-time campaign sent again soon (resumed after a stop) skips who it (or its split-child origin family) already reached.
-      const familyId = campaign.originCampaignId?.trim() || campaign.id;
-      const where = campaign.scheduleType === "ONCE" && !options.allowResend
-        ? { AND: [audience, { NOT: alreadyReachedWhere(campaign.id, scheduledFor, campaign.originCampaignId) }] }
+      // A one-time campaign sent again soon (resumed after a stop) skips anyone its canonical root family
+      // (parent + split children + grandchildren) already reached.
+      const { familyIds } = await getCampaignFamilyIds(campaign.clientId, campaign.id, tx);
+      const where: import("@prisma/client").Prisma.CustomerWhereInput = campaign.scheduleType === "ONCE" && !options.allowResend
+        ? {
+            AND: [
+              audience,
+              {
+                NOT: {
+                  messages: {
+                    some: {
+                      status: { in: ["SENT", "DELIVERED", "READ"] },
+                      sentAt: { gte: new Date(scheduledFor.getTime() - 7 * 86_400_000) },
+                      run: { campaignId: { in: familyIds } },
+                    },
+                  },
+                },
+              },
+            ],
+          }
         : audience;
       const customers = await tx.customer.findMany({ where, select: { id: true, phone: true } });
 
@@ -162,17 +180,13 @@ export async function startRun(
         }
       }
 
-      // 3. Deduplication guard for ONCE campaigns across parent + split children
+      // 3. Deduplication guard for ONCE campaigns across canonical parent + split children + grandchildren
       let finalCustomers = uniqueCustomers;
       if (campaign.scheduleType === "ONCE" && !options.allowResend) {
         const checkDate = options.permanentDedupe ? null : new Date(scheduledFor.getTime() - 7 * 86_400_000);
         const priorMessaged = await tx.message.findMany({
           where: {
-            run: {
-              campaign: {
-                OR: [{ id: familyId }, { originCampaignId: familyId }, { id: campaign.id }],
-              },
-            },
+            run: { campaignId: { in: familyIds } },
             OR: [
               { status: "QUEUED" },
               {
@@ -467,7 +481,7 @@ export async function processRun(
 
   const ids = batch.map((m) => m.customerId);
   // Who to leave out of this batch, read together (each is only read):
-  const [recent, paused, busy, unread] = await Promise.all([
+  const [recent, paused, busy, unread, freqMap] = await Promise.all([
     // customers who got any qualifying marketing message recently (respecting run's frozen PORTFOLIO/PER_NUMBER snapshot);
     marketing ? recentlyMarketed(ids, gapPolicy.gapHours, gapPolicy) : new Map<string, Date>(),
     // Meta recently held marketing back from them (another offer now would only be held again);
@@ -476,6 +490,8 @@ export async function processRun(
     marketing ? busyForOffers(ids) : new Map<string, string>(),
     // didn't open their last offers (lib/engagement.ts), when the campaign says so.
     marketing && campaign.skipUnread ? notOpeningOffers(campaign.clientId, ids) : new Set<string>(),
+    // Layer 1: tenant-wide rolling 24h (max 1) / 7d (max 3) marketing frequency governor across ALL numbers.
+    marketing ? getCustomerFrequencyMap(campaign.clientId, ids, now) : new Map(),
   ]);
 
   // The local session sends one by one with human-like gaps; Meta can take parallel sends.
@@ -590,6 +606,20 @@ export async function processRun(
       await db.message.update({ where: { id: m.id }, data: { status: "SKIPPED", error: why } });
       return;
     }
+    const freqPre = marketing ? freqMap.get(m.customerId) : null;
+    if (freqPre?.blocked) {
+      await db.message.update({
+        where: { id: m.id },
+        data: {
+          status: "SKIPPED",
+          error:
+            freqPre.blockedReason === "ROLLING_24H_CAP"
+              ? "Protected by rolling 24-hour marketing frequency limit (1 per 24h across all numbers)"
+              : "Protected by rolling 7-day marketing frequency limit (3 per 7 days across all numbers)",
+        },
+      });
+      return;
+    }
     const last = recent.get(m.customerId);
     if (last) {
       await db.message.update({
@@ -603,9 +633,22 @@ export async function processRun(
       });
       return;
     }
-    // Shared atomic claim protocol: serialize per (clientId, wabaId), verify run/WABA pause state, lock Customer FOR UPDATE, and record MessageDeliveryAttempt
+    // Shared atomic claim protocol with fixed global lock order (prevents deadlocks & same-second N1/N2 races):
+    // 1. Portfolio capacity lock (clientId)
+    // 2. WABA payment lock (clientId, wabaId)
+    // 3. Sender capacity lock (senderId)
+    // 4. Tenant-recipient lock (clientId, customerId) + Customer row FOR UPDATE
+    // 5. Re-check Layer 1 rolling frequency governor & record durable MessageDeliveryAttempt reservation
     const claim = await db.$transaction(async (tx) => {
+      const portfolioLockKey = `portfolio_cap:${campaign.clientId}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${portfolioLockKey})::bigint)`;
       await acquireWabaPaymentLock(tx, campaign.clientId, wabaScope.wabaId);
+      if (number?.id) {
+        const senderLockKey = `sender_cap:${number.id}`;
+        await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${senderLockKey})::bigint)`;
+      }
+      const customerLockKey = `cust_mkt:${campaign.clientId}:${m.customerId}`;
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${customerLockKey})::bigint)`;
 
       const latestRun = await tx.campaignRun.findUnique({
         where: { id: run.id },
@@ -652,6 +695,26 @@ export async function processRun(
           },
         });
         return { ok: false as const, reason: "OPTED_OUT_OR_INELIGIBLE" as const };
+      }
+
+      // 1b. Re-check Layer 1 rolling 24h/7d marketing frequency governor under the (clientId, customerId) lock
+      // so concurrent campaigns on N1 and N2 can NEVER both claim the same customer.
+      if (marketing) {
+        const lockedFreq = await evaluateSingleCustomerFrequencyInTx(tx, campaign.clientId, m.customerId, new Date(), m.id);
+        if (lockedFreq.blocked) {
+          await tx.message.updateMany({
+            where: { id: m.id, status: "QUEUED" },
+            data: {
+              status: "SKIPPED",
+              error:
+                lockedFreq.blockedReason === "ROLLING_24H_CAP"
+                  ? "Protected by rolling 24-hour marketing frequency limit (1 per 24h across all numbers)"
+                  : "Protected by rolling 7-day marketing frequency limit (3 per 7 days across all numbers)",
+              errorCode: null,
+            },
+          });
+          return { ok: false as const, reason: "FREQUENCY_PROTECTED" as const };
+        }
       }
 
       // 2. Atomically claim message and mark SUBMITTING in-flight state
@@ -767,21 +830,45 @@ export async function processRun(
       const rawError = e instanceof Error ? e.message : String(e);
       const explained = explainError(code, rawError);
 
+      if (sessionDown(e)) {
+        disconnected = true;
+        await db.messageDeliveryAttempt.update({
+          where: { id: claim.attemptId },
+          data: { status: "FAILED", errorCode: code, error: explained, fbtraceId, completedAt: new Date() },
+        }).catch(() => {});
+        await db.message.updateMany({ where: { id: m.id, status: "QUEUED" }, data: { error: null } }).catch(() => {});
+        return false;
+      }
+
+      const isAmbiguousOutcome =
+        !(e instanceof MetaError) &&
+        /timeout|aborted|abort|econnreset|socket hang up|network|fetch failed|und_err/i.test(rawError);
+
       await db.messageDeliveryAttempt.update({
         where: { id: claim.attemptId },
         data: {
-          status: "FAILED",
+          status: isAmbiguousOutcome ? "UNKNOWN" : "FAILED",
           errorCode: code,
-          error: explained,
+          error: isAmbiguousOutcome
+            ? `Ambiguous provider outcome (slot kept reserved to avoid duplicate send): ${rawError.slice(0, 200)}`
+            : explained,
           fbtraceId,
-          completedAt: new Date(),
+          completedAt: isAmbiguousOutcome ? null : new Date(),
         },
       }).catch(() => {});
 
-      if (sessionDown(e)) {
-        disconnected = true;
-        await db.message.updateMany({ where: { id: m.id, status: "QUEUED" }, data: { error: null } }).catch(() => {});
-        return false;
+      if (isAmbiguousOutcome) {
+        // Keep attempt UNKNOWN so neither another campaign nor blind retry sends a duplicate!
+        await db.message.update({
+          where: { id: m.id },
+          data: {
+            status: "SKIPPED",
+            provider: settings.provider,
+            errorCode: null,
+            error: "Delivery outcome unknown (network/timeout) — awaiting webhook reconciliation; no automatic resend",
+          },
+        }).catch(() => {});
+        return;
       }
       if (isMetaPaymentDeliveryError(code)) {
         await db.message.update({

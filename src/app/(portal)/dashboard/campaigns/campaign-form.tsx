@@ -18,6 +18,8 @@ import { dayName, DAYS, describeScheduleSummary, effectiveInterval, estimateDura
 import { AUDIENCE_PREFIX, decodeTags, describeTags, encodeTags, TAGS_PREFIX, type TagPick } from "@/lib/audience-tags";
 import { countCampaignAudience, countCampaignAudienceDetailed, saveCampaign, searchCampaignCustomers, type AudienceDetailedPartition, type CampaignInput } from "../actions/campaigns";
 import { SegmentPicker, type Capacity, type SegmentSummaryProps } from "./segment-picker";
+import { PreviousCampaignCard, type ActiveRecoveryPlan } from "./previous-campaign-card";
+import type { PreviousCampaignStrategy } from "@/lib/previous-campaign-planner-shared";
 
 type SendTo = "all" | "tags" | "saved";
 type ScheduleMode = "DATE" | "WEEKLY_1" | "WEEKLY_2" | "WEEKDAYS" | "DAILY" | "CUSTOM";
@@ -64,6 +66,7 @@ export function CampaignForm({
   numbers,
   segments,
   people = [],
+  initialRecovery,
 }: {
   id: string | null;
   initial: CampaignInput;
@@ -74,6 +77,7 @@ export function CampaignForm({
   numbers: { id: string; label: string; businessAccountId: string; isDefault: boolean; dailyLimit: number | null; quality: string | null; capacity?: Capacity }[];
   /** Live engagement groups and who is left out (lib/engagement-segments.ts). */
   segments: SegmentSummaryProps;
+  initialRecovery?: { fromCampaignId: string; strategy: PreviousCampaignStrategy };
 }) {
   const { tr, isTa } = useTr();
   const [c, setC] = useState(initial);
@@ -155,6 +159,7 @@ export function CampaignForm({
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [activeTab, setActiveTab] = useState<"eligible" | "gap" | "meta" | "excluded">("eligible");
   const [cohortStrategy, setCohortStrategy] = useState<"ALL_ELIGIBLE" | "SPLIT_CHILD_DRAFT" | "DEFER_ALL">("ALL_ELIGIBLE");
+  const [recoveryPlan, setRecoveryPlan] = useState<ActiveRecoveryPlan | null>(null);
 
   useEffect(() => {
     const t = setTimeout(async () => {
@@ -212,13 +217,16 @@ export function CampaignForm({
   const isBlockedByQuality = isSenderRed && isMarketing;
   const hasApprovedMarketingForSender = usable.some((t) => t.category === "MARKETING" && t.status === "APPROVED");
 
-  // Real send reach: respects the chosen cohort strategy when in 72h marketing cooldown
+  // Real send reach: respects active previous-campaign recovery plan or chosen cooldown strategy
+  const gapHours = partition?.marketingGap.gapHours ?? 72;
   const size =
-    partition && isMarketing
-      ? cohortStrategy === "DEFER_ALL"
-        ? partition.eligibleNow + partition.marketingGap.count
-        : partition.eligibleNow
-      : rawSize;
+    recoveryPlan && isMarketing
+      ? recoveryPlan.preview.counts.sendableNow
+      : partition && isMarketing
+        ? cohortStrategy === "DEFER_ALL"
+          ? partition.eligibleNow + partition.marketingGap.count
+          : partition.eligibleNow
+        : rawSize;
   // While the server is counting (or couldn't), the summary shows that instead of 0.
   const sizeKnown = !serverSize || (!counting && (counted?.n ?? -1) >= 0);
 
@@ -242,8 +250,17 @@ export function CampaignForm({
       toast(false, isTa ? "எண் தரம் RED என்பதால் மார்க்கெட்டிங் பிரச்சாரத்தை சேமிக்க முடியாது." : "Cannot save active marketing campaign while sender quality is RED.");
       return;
     }
-    if (sendTo === "tags" && !pick.tags.length) {
+    if (sendTo === "tags" && !pick.tags.length && !recoveryPlan) {
       toast(false, isTa ? "குறைந்தது ஒரு குறிச்சொல்லைத் தேர்ந்தெடுக்கவும்" : "Pick at least one tag.");
+      return;
+    }
+    if (recoveryPlan?.preview.requiresRiskAck && !recoveryPlan.riskAck?.accepted) {
+      toast(
+        false,
+        isTa
+          ? "தொடர்வதற்கு முன் பல-எண் அபாய உறுதிப்படுத்தலை நிறைவு செய்யவும்."
+          : "Please review and confirm the cross-number risk modal before saving.",
+      );
       return;
     }
     start(async () => {
@@ -251,6 +268,16 @@ export function CampaignForm({
         ...c,
         cohortStrategy,
         childCohortRunAt: partition?.marketingGap.latestUnlockAt ?? undefined,
+        ...(recoveryPlan
+          ? {
+              previousCampaignPlan: {
+                sourceCampaignId: recoveryPlan.sourceCampaignId,
+                strategy: recoveryPlan.strategy,
+                splitSecondRunAt: recoveryPlan.splitSecondRunAt,
+                riskAck: recoveryPlan.riskAck,
+              },
+            }
+          : {}),
       };
       const r = await safeAction(() => saveCampaign(id, payload));
       toastResult(r);
@@ -481,6 +508,23 @@ export function CampaignForm({
                       : `${size.toLocaleString("en-IN")} customer${size === 1 ? "" : "s"}${sendTo === "tags" ? ` tagged ${describeTags(pick, tagLabel)}` : ""}.`}
               </p>
 
+              {/* Surface 3: Recent Campaign Recovery, 7-Way Split & Risk Modal (non-frozen marketing campaigns) */}
+              {c.audienceTag !== "cohort:frozen" && isMarketing && (
+                <PreviousCampaignCard
+                  campaignId={id}
+                  senderId={c.senderId}
+                  templateId={c.templateId}
+                  audienceTag={c.audienceTag}
+                  includeIds={c.includeIds}
+                  excludeIds={c.excludeIds}
+                  segments={picked}
+                  scheduleKey={`${c.scheduleType}:${c.runDate}:${c.sendTime}:${[...c.daysOfWeek].sort().join(",")}`}
+                  initialFromCampaignId={initialRecovery?.fromCampaignId}
+                  initialStrategy={initialRecovery?.strategy}
+                  onPlanChange={setRecoveryPlan}
+                />
+              )}
+
               {/* Pre-Flight Audience Health & Safety Card */}
               <div className="space-y-3.5 rounded-panel border border-brand/25 bg-brand-soft/20 p-4 sm:p-5" data-testid="campaign-preflight-card">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -515,7 +559,7 @@ export function CampaignForm({
                         <div
                           style={{ width: `${(partition.marketingGap.count / partition.total) * 100}%` }}
                           className="h-full bg-amber-500 transition-all duration-300"
-                          title={`${isTa ? "72h கூல்டவுன்" : "72h Cooldown"}: ${partition.marketingGap.count}`}
+                          title={`${isTa ? `${gapHours}h கூல்டவுன்` : `${gapHours}h Cooldown`}: ${partition.marketingGap.count}`}
                         />
                       )}
                       {partition.metaHoldback.count > 0 && (
@@ -540,7 +584,7 @@ export function CampaignForm({
                       </span>
                       <span className="flex items-center gap-1">
                         <span className="size-2 rounded-full bg-amber-500" />
-                        {isTa ? "72h கேப்" : "72h Gap"} ({partition.marketingGap.count.toLocaleString("en-IN")})
+                        {isTa ? `${gapHours}h கேப்` : `${gapHours}h Gap`} ({partition.marketingGap.count.toLocaleString("en-IN")})
                       </span>
                       <span className="flex items-center gap-1">
                         <span className="size-2 rounded-full bg-purple-500" />
@@ -562,7 +606,7 @@ export function CampaignForm({
                       <p className="text-2xs text-emerald-800 dark:text-emerald-300">{isTa ? "உடனடி அனுப்புதல்" : "Immediate send"}</p>
                     </div>
                     <div className="rounded-control border border-amber-200 bg-amber-50/70 p-2.5 dark:border-amber-900/50 dark:bg-amber-950/20">
-                      <p className="text-2xs font-medium text-amber-800 dark:text-amber-300">{isTa ? "72h கூல்டவுன்" : "72h Cooldown"}</p>
+                      <p className="text-2xs font-medium text-amber-800 dark:text-amber-300">{isTa ? `${gapHours}h கூல்டவுன்` : `${gapHours}h Cooldown`}</p>
                       <p className="tabular mt-0.5 text-lg font-bold text-amber-700 dark:text-amber-400">{partition.marketingGap.count.toLocaleString("en-IN")}</p>
                       <p className="text-2xs text-amber-800 dark:text-amber-300">{isTa ? "சமீபத்தில் அனுப்பியவை" : "Recent marketing"}</p>
                     </div>
@@ -657,8 +701,8 @@ export function CampaignForm({
                     </div>
                     <p className="text-2xs text-muted leading-relaxed">
                       {isTa
-                        ? `${partition.marketingGap.count} வாடிக்கையாளர்கள் கடந்த 72 மணி நேரத்திற்குள் சலுகை பெற்றுள்ளனர். உங்கள் எண்ணின் தரத்தைப் பாதுகாக்க தகுந்த வழியைத் தேர்வு செய்யவும்:`
-                        : `${partition.marketingGap.count} contacts received an offer in the last 72 hours. Choose how to handle them to protect your sender score:`}
+                        ? `${partition.marketingGap.count} வாடிக்கையாளர்கள் கடந்த ${gapHours} மணி நேரத்திற்குள் சலுகை பெற்றுள்ளனர். உங்கள் எண்ணின் தரத்தைப் பாதுகாக்க தகுந்த வழியைத் தேர்வு செய்யவும்:`
+                        : `${partition.marketingGap.count} contacts received an offer in the last ${gapHours} hours. Choose how to handle them to protect your sender score:`}
                     </p>
                     <div className="space-y-2">
                       <label className="flex items-start gap-2.5 p-2 rounded-control border border-line bg-panel cursor-pointer hover:border-brand transition">
@@ -1428,9 +1472,21 @@ export function CampaignForm({
             <p className="tabular mt-2 text-3xl font-semibold">
               {sizeKnown ? size.toLocaleString("en-IN") : "…"} <span className="text-base font-normal text-white/75">{tr(size === 1 ? "customer" : "customers")}</span>
             </p>
-            {partition && isMarketing && partition.marketingGap.count > 0 && cohortStrategy !== "DEFER_ALL" && (
+            {recoveryPlan && isMarketing && recoveryPlan.preview.counts.part2Count > 0 && (
+              <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-full bg-sky-400/20 px-2.5 py-0.5 text-xs font-medium text-sky-200">
+                <span>+ {recoveryPlan.preview.counts.part2Count.toLocaleString("en-IN")} {isTa ? "பகுதி 2 வரைவு" : "in Part 2 Draft"}</span>
+              </p>
+            )}
+            {recoveryPlan && isMarketing && recoveryPlan.preview.estimates.costNowInr > 0 && (
+              <p className="mt-1 text-xs text-white/75 tabular">
+                {isTa
+                  ? `மதிப்பிடப்பட்ட Meta செலவு: ₹${recoveryPlan.preview.estimates.costNowInr.toLocaleString("en-IN")} (GST உட்பட)`
+                  : `Est. Meta charge: ₹${recoveryPlan.preview.estimates.costNowInr.toLocaleString("en-IN")} (incl. GST)`}
+              </p>
+            )}
+            {!recoveryPlan && partition && isMarketing && partition.marketingGap.count > 0 && cohortStrategy !== "DEFER_ALL" && (
               <p className="mt-1.5 inline-flex items-center gap-1.5 rounded-full bg-amber-400/20 px-2.5 py-0.5 text-xs font-medium text-amber-200">
-                <span>+ {partition.marketingGap.count.toLocaleString("en-IN")} {isTa ? "72h கூல்டவுன்" : "in 72h cooldown"}</span>
+                <span>+ {partition.marketingGap.count.toLocaleString("en-IN")} {isTa ? `${gapHours}h கூல்டவுன்` : `in ${gapHours}h cooldown`}</span>
                 <span className="opacity-75">({cohortStrategy === "SPLIT_CHILD_DRAFT" ? (isTa ? "Part 2 டிராஃப்ட்" : "Part 2 draft") : (isTa ? "தவிர்க்கப்பட்டது" : "skipped")})</span>
               </p>
             )}

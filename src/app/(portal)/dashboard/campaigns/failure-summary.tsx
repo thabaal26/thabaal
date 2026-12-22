@@ -424,14 +424,21 @@ export function SkippedSummaryView({
               </div>
               {canManage && (
                 <div className="shrink-0 max-sm:w-full">
-                  <button
-                    type="button"
-                    disabled
-                    className="btn sm secondary opacity-60 cursor-not-allowed max-sm:w-full"
-                    title="Smart cohort scheduling will be enabled in the upcoming update"
-                  >
-                    Create Cohort Campaign
-                  </button>
+                  {cat.key === "MARKETING_GAP_ACTIVE" || cat.key === "UNREAD_OFFERS" ? (
+                    <Link
+                      href={`/dashboard/campaigns/new?fromCampaign=${encodeURIComponent(campaignId)}&bucket=${cat.key === "MARKETING_GAP_ACTIVE" ? "HELD_GAP" : "HELD_SOFT"}`}
+                      className="btn sm primary max-sm:w-full"
+                    >
+                      Create Cohort Campaign
+                    </Link>
+                  ) : (
+                    <Link
+                      href={`/dashboard/messages?campaign=${encodeURIComponent(campaignId)}&status=SKIPPED`}
+                      className="btn sm secondary max-sm:w-full"
+                    >
+                      Inspect skipped list
+                    </Link>
+                  )}
                 </div>
               )}
             </div>
