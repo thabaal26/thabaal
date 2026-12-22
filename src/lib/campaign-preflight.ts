@@ -461,6 +461,7 @@ export type AudienceDetailedPartition = {
   };
   marketingGap: {
     count: number;
+    gapHours: number;
     scope: MarketingGapScope;
     effectiveSenderId: string | null;
     effectiveSenderLabel: string | null;
@@ -472,6 +473,10 @@ export type AudienceDetailedPartition = {
     buckets: { label: string; count: number }[];
   };
   senderResolutionError?: string;
+  /** Advisory Layer 1 rolling 24h/7d protection count (does not disturb legacy 6-way partition tests). */
+  tenantFrequencyProtectedCount?: number;
+  /** Advisory count of marketing candidates missing attributable opt-in evidence (skipped by dispatcher). */
+  consentUnverifiedCount?: number;
   metaHoldback: {
     count: number;
     explanation: string;
@@ -520,6 +525,7 @@ export async function partitionAudienceDetailed(
       dispositions: { eligibleNow: 0, internalCooldown: 0, providerReassessment: 0, campaignSuppressed: 0, permanentlyExcluded: 0, needsReview: 0 },
       marketingGap: {
         count: 0,
+        gapHours,
         scope,
         effectiveSenderId: null,
         effectiveSenderLabel: null,
@@ -628,6 +634,7 @@ export async function partitionAudienceDetailed(
       },
       marketingGap: {
         count: 0,
+        gapHours,
         scope,
         effectiveSenderId,
         effectiveSenderLabel,
@@ -657,10 +664,27 @@ export async function partitionAudienceDetailed(
   let latestUnlockAt: string | null = null;
   const buckets: { label: string; count: number }[] = [];
 
-  const [tests, unreadSet] = await Promise.all([
+  const [tests, unreadSet, freqMap, consentCandidates] = await Promise.all([
     db.customer.findMany({ where: { AND: [rawWhere, { tags: { has: TEST_TAG } }] }, select: { id: true }, take: 50 }),
     notOpeningOffers(clientId),
+    isMarketing
+      ? import("./marketing-frequency").then((m) => m.getCustomerFrequencyMap(clientId, validCandidateIds, now))
+      : Promise.resolve(new Map<string, { blocked: boolean }>()),
+    isMarketing
+      ? db.customer.findMany({
+          where: { id: { in: validCandidateIds }, clientId },
+          select: { id: true, optInAt: true, optInSource: true },
+        })
+      : Promise.resolve([]),
   ]);
+  const tenantFrequencyProtectedCount = isMarketing
+    ? validCandidateIds.filter((cid) => freqMap.get(cid)?.blocked).length
+    : 0;
+  const consentUnverifiedCount = isMarketing
+    ? consentCandidates.filter(
+        (c) => !c.optInAt || !c.optInSource || !c.optInSource.trim() || c.optInSource.includes("(WhatsApp: Yes)"),
+      ).length
+    : 0;
 
   if (isMarketing) {
     const recentGapMessages = await db.message.findMany({
@@ -781,6 +805,7 @@ export async function partitionAudienceDetailed(
     },
     marketingGap: {
       count: gapCount,
+      gapHours,
       scope,
       effectiveSenderId,
       effectiveSenderLabel,
@@ -791,6 +816,8 @@ export async function partitionAudienceDetailed(
       latestUnlockAt,
       buckets,
     },
+    tenantFrequencyProtectedCount,
+    consentUnverifiedCount,
     metaHoldback: {
       count: meta131049Count + meta130472Count,
       explanation: "Held by Meta frequency protection across all businesses. Re-evaluated at dispatch time.",

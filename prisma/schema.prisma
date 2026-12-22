@@ -201,6 +201,7 @@ model Client {
   httpConnections       TenantHttpConnection[]
   botScheduledJobs      BotScheduledJob[]
   botActionOutboxes     BotActionOutbox[]
+  campaignPolicyAcks    CampaignPolicyAck[]
 }
 
 /// One sending number on Meta's Cloud API. Templates belong to its WhatsApp Business
@@ -509,6 +510,7 @@ model Campaign {
   createdAt       DateTime        @default(now())
   updatedAt       DateTime        @updatedAt
   runs            CampaignRun[]
+  policyAcks      CampaignPolicyAck[]
 }
 
 enum RunStatus {
@@ -1813,4 +1815,29 @@ model MetaConversionOutbox {
   @@unique([clientId, orderId, eventName])
   @@index([clientId, status])
   @@index([wabaId, datasetId])
+}
+
+/// Durable, append-only audit record for explicit cross-number marketing risk acknowledgments.
+/// Stores zero raw phone numbers; bound to exact audienceFingerprint, sender selection, template & schedule.
+model CampaignPolicyAck {
+  id                        String   @id @default(cuid())
+  clientId                  String
+  client                    Client   @relation(fields: [clientId], references: [id], onDelete: Cascade)
+  campaignId                String
+  campaign                  Campaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  campaignRunId             String?
+  actorUserId               String
+  riskPolicyVersion         String
+  strategy                  String
+  marketingGapScope         String
+  selectedSenderIds         String[] @default([])
+  sourceCampaignId          String?
+  crossNumberRecentCount    Int      @default(0)
+  frequencyWarningCount     Int      @default(0)
+  portfolioCapacitySnapshot Int?
+  audienceFingerprint       String
+  acceptedAt                DateTime @default(now())
+
+  @@index([clientId, campaignId, acceptedAt])
+  @@index([campaignRunId])
 }

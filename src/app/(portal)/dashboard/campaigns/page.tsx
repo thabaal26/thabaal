@@ -18,6 +18,8 @@ import { getMetaAccountInfo } from "@/lib/meta-balance";
 import { withAnalyticsEligibleCustomer, withCampaignEligibleCustomer } from "@/lib/chat-archive";
 import { countPaymentRecoverableMessages, META_PAYMENT_PAUSE_REASON } from "@/lib/meta-payment";
 import { MetaLimitCard } from "./meta-limit-card";
+import { MultiNumberOpportunities } from "./multi-number-opportunities";
+import { getMultiNumberOpportunities } from "@/lib/previous-campaign-planner";
 
 export const metadata: Metadata = { title: "Campaigns" };
 export const dynamic = "force-dynamic";
@@ -44,9 +46,12 @@ export default async function CampaignsPage() {
   const now = new Date();
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
-  // The Meta limit card's figures are read alongside the rest (awaited where the card is drawn).
+  // The Meta limit card's figures and actionable multi-number opportunities read alongside the rest.
   const limitRead = limitSummary(scope.clientId);
   limitRead.catch(() => {});
+  const opportunitiesRead = scope.clientId && scope.canManage
+    ? getMultiNumberOpportunities(scope.clientId).catch(() => [])
+    : Promise.resolve([]);
   const [campaigns, audiences, clientData, templates, lapsed, results, monthMsgs, spendInfo, sections] = await Promise.all([
     db.campaign.findMany({
       where: owned(scope),
@@ -261,6 +266,7 @@ export default async function CampaignsPage() {
       canManage={Boolean(canCreate)}
       showAutomations={ordersOn}
       limitCard={<MetaLimitCard initial={await limitRead} />}
+      opportunitiesCard={<MultiNumberOpportunities items={await opportunitiesRead} />}
     >
       {clientData ? (
         <Automations

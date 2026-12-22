@@ -16,7 +16,19 @@ import { isQuietTime } from "@/lib/rules";
 import { computeNextRun, INACTIVE_TAG, TEST_TAG } from "@/lib/schedule";
 import { INACTIVE_GROUPS, inactiveCandidates, moveToInactive, type InactiveGroup } from "@/lib/inactive";
 import { assertSenderHealthy, senderFor, SenderHealthError } from "@/lib/senders";
-import { mine, requireAdmin, requireManager } from "@/lib/session";
+import { RISK_POLICY_VERSION } from "@/lib/marketing-frequency-shared";
+import {
+  computeSevenWaySplitPreview,
+  getRecentCampaignSuggestions,
+  rankSendersByAffinity,
+  resolveCooldownCustomerIds,
+  resolveRecoveryPlanServerSide,
+  type CombinedSplitPreview,
+  type PreviousCampaignStrategy,
+  type RecentCampaignSuggestion,
+  type SenderAffinityCandidate,
+} from "@/lib/previous-campaign-planner";
+import { mine, readCurrentSessionUserId, requireAdmin, requireManager } from "@/lib/session";
 import { sendToCustomer } from "./send";
 import type { ActionResult } from "./templates";
 import { trackPress } from "@/lib/usage";
@@ -53,10 +65,21 @@ export type CampaignInput = {
   skipUnread: boolean;
   /** Engagement segments to send to, on top of "Send to" (lib/engagement-segments.ts); empty = no segment filter. */
   segments?: string[];
-  /** Strategy when audience contains contacts in 72h cooldown */
+  /** Strategy when audience contains contacts in marketing cooldown */
   cohortStrategy?: "ALL_ELIGIBLE" | "SPLIT_CHILD_DRAFT" | "DEFER_ALL";
   /** Latest unlock timestamp (ISO string) for the cooldown cohort */
   childCohortRunAt?: string;
+  /** Compact server-resolved plan for previous-campaign recovery / multi-number split (Zero browser ID dumping). */
+  previousCampaignPlan?: {
+    sourceCampaignId: string;
+    strategy: PreviousCampaignStrategy;
+    splitSecondRunAt?: string;
+    riskAck?: {
+      accepted: boolean;
+      audienceFingerprint: string;
+      riskPolicyVersion: string;
+    };
+  };
 };
 
 /** At most this many people added or left out by hand (each list). */
@@ -164,15 +187,57 @@ export async function saveCampaign(id: string | null, input: CampaignInput): Pro
   if (runAt && runAt <= new Date() && input.active) return { ok: false, errors: ["That date and time has already passed."] };
 
   const [includeIds, excludeIds] = await Promise.all([ownCustomers(clientId, input.includeIds), ownCustomers(clientId, input.excludeIds)]);
+  const cleanedSegs = cleanSegments(input.segments);
+
+  // If a compact previous-campaign recovery/split plan was provided, resolve exact IDs server-side
+  // (bypasses manual 500-contact cap safely up to MAX_COHORT_IDS = 5000, enforces lineage & risk-ack binding).
+  let resolvedPlan: Awaited<ReturnType<typeof resolveRecoveryPlanServerSide>> | null = null;
+  if (input.previousCampaignPlan && !existing?.audienceTag?.startsWith("cohort:")) {
+    const planInput = input.previousCampaignPlan;
+    const scheduleKey = `${scheduleType}:${runDate}:${sendTime}:${[...new Set(input.daysOfWeek)].sort().join(",")}`;
+    resolvedPlan = await resolveRecoveryPlanServerSide(clientId, {
+      sourceCampaignId: planInput.sourceCampaignId,
+      strategy: planInput.strategy,
+      currentSenderId: input.senderId || null,
+      currentAudienceTag: input.audienceTag.trim() || null,
+      includeIds,
+      excludeIds,
+      segments: cleanedSegs,
+      templateId: input.templateId,
+      scheduleKey,
+      splitSecondRunAt: planInput.splitSecondRunAt ?? null,
+    });
+    if (!resolvedPlan.ok) return { ok: false, errors: [resolvedPlan.error] };
+
+    // Verify durable Risk Modal acknowledgment when combining cross-number recent recipients
+    if (planInput.strategy === "COMBINE_ALL_ELIGIBLE" && resolvedPlan.crossNumberRecentCount > 0) {
+      const ack = planInput.riskAck;
+      if (
+        !ack ||
+        ack.accepted !== true ||
+        ack.riskPolicyVersion !== RISK_POLICY_VERSION ||
+        ack.audienceFingerprint !== resolvedPlan.audienceFingerprint
+      ) {
+        return {
+          ok: false,
+          errors: [
+            "Audience, sender, template, or schedule changed since risk confirmation. Please review and confirm the cross-number risk modal again.",
+          ],
+        };
+      }
+    }
+  }
+
   const data = {
-    includeIds: includeIds.filter((x) => !excludeIds.includes(x)),
-    excludeIds,
+    includeIds: resolvedPlan?.ok ? resolvedPlan.primary.includeIds : includeIds.filter((x) => !excludeIds.includes(x)),
+    excludeIds: resolvedPlan?.ok ? resolvedPlan.primary.excludeIds : excludeIds,
     skipUnread: input.skipUnread === true,
-    segments: cleanSegments(input.segments),
+    segments: resolvedPlan?.ok ? [] : cleanedSegs,
     name: input.name.trim(),
     templateId: input.templateId,
     senderId: input.senderId || null,
-    audienceTag: input.audienceTag.trim() || null,
+    audienceTag: resolvedPlan?.ok ? resolvedPlan.primary.audienceTag : input.audienceTag.trim() || null,
+    originCampaignId: resolvedPlan?.ok ? resolvedPlan.primary.originCampaignId : undefined,
     scheduleType,
     daysOfWeek: scheduleType === "WEEKLY" ? [...new Set(input.daysOfWeek)].sort() : [],
     sendTime,
@@ -184,31 +249,90 @@ export async function saveCampaign(id: string | null, input: CampaignInput): Pro
   };
   const nextRunAt = input.active ? computeNextRun(data) : null;
 
-  const saved = id
-    ? await db.campaign.update({ where: { id }, data: { ...data, nextRunAt } })
-    : await db.campaign.create({ data: { ...data, clientId, nextRunAt } });
+  // Fix legacy SPLIT_CHILD_DRAFT bug: resolve actual cooldown customer IDs server-side BEFORE tx!
+  const legacyCooldown =
+    !resolvedPlan && input.cohortStrategy === "SPLIT_CHILD_DRAFT"
+      ? await resolveCooldownCustomerIds(clientId, {
+          audienceTag: input.audienceTag.trim() || null,
+          includeIds: includeIds.filter((x) => !excludeIds.includes(x)),
+          excludeIds,
+          segments: cleanedSegs,
+          senderId: input.senderId || null,
+        })
+      : null;
 
-  // If SPLIT_CHILD_DRAFT was requested, create linked child cohort in DRAFT mode
-  if (input.cohortStrategy === "SPLIT_CHILD_DRAFT" && input.childCohortRunAt) {
-    const childRunAt = new Date(input.childCohortRunAt);
-    if (!isNaN(childRunAt.getTime())) {
-      const tFormatter = new Intl.DateTimeFormat("en-GB", {
+  const saved = await db.$transaction(async (tx) => {
+    const primary = id
+      ? await tx.campaign.update({ where: { id }, data: { ...data, nextRunAt } })
+      : await tx.campaign.create({ data: { ...data, clientId, nextRunAt } });
+
+    // Durable append-only Risk Modal audit record (zero raw phone numbers)
+    if (resolvedPlan?.ok && input.previousCampaignPlan?.strategy === "COMBINE_ALL_ELIGIBLE" && resolvedPlan.crossNumberRecentCount > 0) {
+      const actorUserId = (await readCurrentSessionUserId()) ?? "unknown";
+      await tx.campaignPolicyAck.create({
+        data: {
+          clientId,
+          campaignId: primary.id,
+          actorUserId,
+          riskPolicyVersion: RISK_POLICY_VERSION,
+          strategy: input.previousCampaignPlan.strategy,
+          marketingGapScope: resolvedPlan.marketingGapScope,
+          selectedSenderIds: sender ? [sender.id] : [],
+          sourceCampaignId: input.previousCampaignPlan.sourceCampaignId,
+          crossNumberRecentCount: resolvedPlan.crossNumberRecentCount,
+          frequencyWarningCount: resolvedPlan.frequencyWarningCount,
+          portfolioCapacitySnapshot: resolvedPlan.portfolioCapacitySnapshot,
+          audienceFingerprint: resolvedPlan.audienceFingerprint,
+        },
+      });
+    }
+
+    // Create linked Part 2 Draft for SPLIT_TWO_BATCHES (exact resolved cross-number cohort)
+    if (resolvedPlan?.ok && resolvedPlan.secondary && resolvedPlan.secondary.includeIds.length > 0) {
+      await tx.campaign.create({
+        data: {
+          clientId,
+          name: `${data.name} — Part 2 (After ${resolvedPlan.sourceCampaignName.slice(0, 40)})`,
+          templateId: data.templateId,
+          senderId: data.senderId,
+          originCampaignId: resolvedPlan.secondary.originCampaignId,
+          audienceTag: resolvedPlan.secondary.audienceTag,
+          includeIds: resolvedPlan.secondary.includeIds,
+          excludeIds: resolvedPlan.secondary.excludeIds,
+          skipUnread: data.skipUnread,
+          segments: [],
+          scheduleType: "ONCE",
+          sendTime: resolvedPlan.secondary.sendTime,
+          runAt: resolvedPlan.secondary.runAt,
+          timezone: APP_TZ,
+          batchSize: data.batchSize,
+          intervalMinutes: data.intervalMinutes,
+          active: false,
+          nextRunAt: null,
+        },
+      });
+    } else if (legacyCooldown && legacyCooldown.ids.length > 0) {
+      const childRunAt =
+        legacyCooldown.latestUnlockAt ??
+        (input.childCohortRunAt && !isNaN(new Date(input.childCohortRunAt).getTime())
+          ? new Date(input.childCohortRunAt)
+          : new Date(Date.now() + 72 * 3_600_000));
+      const childSendTime = new Intl.DateTimeFormat("en-GB", {
         timeZone: APP_TZ,
         hour: "2-digit",
         minute: "2-digit",
         hour12: false,
-      });
-      const childSendTime = tFormatter.format(childRunAt);
-      await db.campaign.create({
+      }).format(childRunAt);
+      await tx.campaign.create({
         data: {
           clientId,
           name: `${data.name} — Cooldown Cohort (Part 2)`,
           templateId: data.templateId,
           senderId: data.senderId,
-          originCampaignId: saved.originCampaignId ?? saved.id,
+          originCampaignId: primary.originCampaignId ?? primary.id,
           audienceTag: "cohort:frozen",
-          includeIds: data.includeIds,
-          excludeIds: data.excludeIds,
+          includeIds: legacyCooldown.ids,
+          excludeIds: [],
           skipUnread: data.skipUnread,
           segments: [],
           scheduleType: "ONCE",
@@ -217,27 +341,31 @@ export async function saveCampaign(id: string | null, input: CampaignInput): Pro
           timezone: APP_TZ,
           batchSize: data.batchSize,
           intervalMinutes: data.intervalMinutes,
-          active: false, // DRAFT status as required by Architect Turn 58
+          active: false,
           nextRunAt: null,
         },
       });
     }
-  }
+
+    return primary;
+  });
 
   // Batch size and interval apply to runs already in progress from their next batch.
   refresh(saved.id);
   const successMsg =
-    input.cohortStrategy === "SPLIT_CHILD_DRAFT"
-      ? id
-        ? "Campaign updated and Part 2 child cohort draft scheduled."
-        : "Campaign created and Part 2 child cohort draft scheduled."
-      : input.cohortStrategy === "DEFER_ALL"
+    resolvedPlan?.ok && resolvedPlan.secondary
+      ? `Campaign saved! Part 2 Draft created for ${resolvedPlan.secondary.includeIds.length.toLocaleString("en-IN")} contacts.`
+      : input.cohortStrategy === "SPLIT_CHILD_DRAFT"
         ? id
-          ? "Campaign updated and deferred until audience unlocks."
-          : "Campaign created and deferred until audience unlocks."
-        : id
-          ? "Campaign updated."
-          : "Campaign created.";
+          ? "Campaign updated and Part 2 cooldown draft created."
+          : "Campaign created and Part 2 cooldown draft created."
+        : input.cohortStrategy === "DEFER_ALL"
+          ? id
+            ? "Campaign updated and deferred until audience unlocks."
+            : "Campaign created and deferred until audience unlocks."
+          : id
+            ? "Campaign updated."
+            : "Campaign created.";
   return { ok: true, id: saved.id, message: successMsg };
 }
 
@@ -577,6 +705,7 @@ export async function countCampaignAudienceDetailed(
       },
       marketingGap: {
         count: 0,
+        gapHours: 72,
         scope: "PORTFOLIO",
         effectiveSenderId: null,
         effectiveSenderLabel: null,
@@ -965,5 +1094,66 @@ export async function getCampaignClassificationBreakdown(
   if (!clientId) return null;
   const { getAudienceClassificationSummary } = await import("@/lib/campaign-classification");
   return getAudienceClassificationSummary(clientId, { audienceTag, templateId });
+}
+
+export async function getPreviousCampaignSuggestionsAction(
+  campaignId: string | null,
+  opts: {
+    currentSenderId?: string | null;
+    currentAudienceTag?: string | null;
+    includeIds?: string[];
+    excludeIds?: string[];
+    segments?: string[];
+  } = {},
+): Promise<RecentCampaignSuggestion[]> {
+  const clientId = await formClient(campaignId);
+  if (!clientId) return [];
+  return getRecentCampaignSuggestions(clientId, {
+    excludeCampaignId: campaignId,
+    currentSenderId: opts.currentSenderId ?? null,
+    currentAudienceTag: opts.currentAudienceTag ?? null,
+    includeIds: opts.includeIds,
+    excludeIds: opts.excludeIds,
+    segments: cleanSegments(opts.segments),
+    lookbackDays: 7,
+  });
+}
+
+export async function previewPreviousCampaignSplitAction(
+  campaignId: string | null,
+  opts: {
+    sourceCampaignId: string;
+    strategy: PreviousCampaignStrategy;
+    currentSenderId?: string | null;
+    currentAudienceTag?: string | null;
+    includeIds?: string[];
+    excludeIds?: string[];
+    segments?: string[];
+    templateId?: string | null;
+    scheduleKey?: string;
+  },
+): Promise<CombinedSplitPreview | null> {
+  const clientId = await formClient(campaignId);
+  if (!clientId) return null;
+  return computeSevenWaySplitPreview(clientId, {
+    sourceCampaignId: opts.sourceCampaignId,
+    strategy: opts.strategy,
+    currentSenderId: opts.currentSenderId ?? null,
+    currentAudienceTag: opts.currentAudienceTag ?? null,
+    includeIds: opts.includeIds,
+    excludeIds: opts.excludeIds,
+    segments: cleanSegments(opts.segments),
+    templateId: opts.templateId ?? null,
+    scheduleKey: opts.scheduleKey,
+  });
+}
+
+export async function getRankedSendersAction(
+  campaignId: string | null,
+  templateId?: string | null,
+): Promise<SenderAffinityCandidate[]> {
+  const clientId = await formClient(campaignId);
+  if (!clientId) return [];
+  return rankSendersByAffinity(clientId, { templateId: templateId ?? null });
 }
 

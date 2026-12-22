@@ -6,6 +6,7 @@ import { getScope } from "@/lib/session";
 import { CampaignForm } from "../campaign-form";
 import { campaignFormData } from "../form-data";
 import { planGate } from "@/app/dashboard/plan-lock";
+import type { PreviousCampaignStrategy } from "@/lib/previous-campaign-planner-shared";
 
 export const metadata: Metadata = { title: "New campaign" };
 export const dynamic = "force-dynamic";
@@ -16,11 +17,21 @@ export default async function NewCampaignPage({ searchParams }: { searchParams: 
   // ?tag=… (from Customers › selected customers, or a group to reach) picks that audience.
   const sp = await searchParams;
   const tag = typeof sp.tag === "string" ? sp.tag.trim().slice(0, 80) : "";
+  const fromCampaign = typeof sp.fromCampaign === "string" ? sp.fromCampaign.trim().slice(0, 64) : "";
+  const bucketParam = typeof sp.bucket === "string" ? sp.bucket.trim().toUpperCase() : "";
+  const requestedSender = typeof sp.sender === "string" ? sp.sender.trim().slice(0, 64) : "";
   const scope = await getScope();
   if (!scope.canManage) redirect("/dashboard/campaigns");
   if (!scope.clientId) return <><PageHeader title="New campaign" back={{ href: "/dashboard/campaigns", label: "Campaigns" }} /><PickClientNotice what="campaign" /></>;
   const { templates, audience, numbers, segments } = await campaignFormData(scope.clientId);
-  const defaultAccount = numbers[0]?.businessAccountId;
+  const pickedSenderObj = requestedSender ? numbers.find((n) => n.id === requestedSender) : null;
+  const effectiveDefaultAccount = pickedSenderObj?.businessAccountId ?? numbers[0]?.businessAccountId;
+  const initialRecovery: { fromCampaignId: string; strategy: PreviousCampaignStrategy } | undefined = fromCampaign
+    ? {
+        fromCampaignId: fromCampaign,
+        strategy: bucketParam === "HELD_GAP" || bucketParam === "HELD_SOFT" ? "ONLY_UNREACHED" : "FRESH_AND_UNREACHED",
+      }
+    : undefined;
   const tomorrow = daysAgo(-1).toISOString().slice(0, 10);
   return (
     <>
@@ -30,16 +41,17 @@ export default async function NewCampaignPage({ searchParams }: { searchParams: 
         templates={templates}
         audience={audience}
         numbers={numbers}
-          segments={segments}
+        segments={segments}
+        initialRecovery={initialRecovery}
         initial={{
-          name: tag ? `For ${tag.replace(/^aud:/, "saved group ")}` : "",
+          name: fromCampaign ? "Follow-up campaign" : tag ? `For ${tag.replace(/^aud:/, "saved group ")}` : "",
           // Campaigns are promotions: start on the first approved Marketing template (not an order update such as
           // "order cancelled"), falling back to any approved one.
           templateId: (() => {
-            const forNumber = templates.filter((t) => t.status === "APPROVED" && (!defaultAccount || !t.businessAccountId || t.businessAccountId === defaultAccount));
+            const forNumber = templates.filter((t) => t.status === "APPROVED" && (!effectiveDefaultAccount || !t.businessAccountId || t.businessAccountId === effectiveDefaultAccount));
             return (forNumber.find((t) => t.category === "MARKETING") ?? forNumber[0])?.id ?? "";
           })(),
-          senderId: "",
+          senderId: pickedSenderObj ? pickedSenderObj.id : "",
           audienceTag: tag,
           scheduleType: "WEEKLY",
           daysOfWeek: [2, 5],
