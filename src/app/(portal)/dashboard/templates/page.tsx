@@ -10,6 +10,7 @@ import { db } from "@/lib/db";
 import { fmtNumber } from "@/lib/format";
 import { templateLabel } from "@/lib/plain-error";
 import { getScope, owned } from "@/lib/session";
+import { clientAccounts } from "@/lib/senders";
 import { previewCustomer } from "@/lib/preview-customer";
 import { CATEGORY_INFO, renderFor, type Category, type TemplateButton, type VarMap } from "@/lib/template";
 import { deleteTemplate, syncTemplates } from "../actions/templates";
@@ -29,11 +30,18 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
   const st = typeof sp.st === "string" ? sp.st : "";
   const lg = typeof sp.lg === "string" ? sp.lg : "";
   const fm = typeof sp.fm === "string" ? sp.fm : "";
+  const wabaParam = typeof sp.waba === "string" ? sp.waba.trim() : "";
   const active = (Object.keys(CATEGORY_INFO) as Category[]).find((c) => c === category);
   const query = typeof q === "string" ? q.trim() : "";
   const scope = await getScope();
   const canCreate = scope.canManage && scope.clientId;
-  const previewFor = await previewCustomer(scope.clientId);
+  const [previewFor, accounts] = await Promise.all([
+    previewCustomer(scope.clientId),
+    scope.clientId ? clientAccounts(scope.clientId) : Promise.resolve([]),
+  ]);
+  const accountById = new Map(accounts.map((a) => [a.businessAccountId, a]));
+  const activeWaba = wabaParam && accountById.has(wabaParam) ? wabaParam : "";
+  const showWabaUi = accounts.length > 1;
 
   const qFilter = query
     ? {
@@ -57,16 +65,22 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
       ? [{ updatedAt: "desc" as const }, { createdAt: "desc" as const }]
       : [{ createdAt: "desc" as const }, { id: "desc" as const }];
 
-  const [templatesAll, counts, statusCounts] = await Promise.all([
+  const wabaFilter = activeWaba ? { businessAccountId: activeWaba } : {};
+  const [templatesAll, counts, statusCounts, wabaCounts] = await Promise.all([
     db.template.findMany({
-      where: { ...owned(scope), ...(active ? { category: active } : {}), ...qFilter, ...stFilter, ...lgFilter, ...fmFilter },
+      where: { ...owned(scope), ...(active ? { category: active } : {}), ...qFilter, ...stFilter, ...lgFilter, ...fmFilter, ...wabaFilter },
       include: { _count: { select: { campaigns: true } }, client: { select: { name: true, defaultImageUrl: true, bannerUrl: true } } },
       orderBy,
     }),
-    db.template.groupBy({ by: ["category"], where: owned(scope), _count: true }),
-    // For the totals: every template's status, whatever the filters.
-    db.template.groupBy({ by: ["status"], where: owned(scope), _count: true }),
+    db.template.groupBy({ by: ["category"], where: { ...owned(scope), ...wabaFilter }, _count: true }),
+    // For the totals: every template's status across the selected scope.
+    db.template.groupBy({ by: ["status"], where: { ...owned(scope), ...wabaFilter }, _count: true }),
+    showWabaUi ? db.template.groupBy({ by: ["businessAccountId"], where: owned(scope), _count: true }) : Promise.resolve([]),
   ]);
+  const wabaCountById = new Map(wabaCounts.map((w) => [w.businessAccountId ?? "", w._count]));
+  const allWabaTotal = wabaCounts.reduce((a, w) => a + w._count, 0);
+  const otherAccountFor = (bId: string | null) =>
+    accounts.length === 2 ? accounts.find((a) => a.businessAccountId !== bId) ?? null : null;
   // Format "Text" / "Interactive" depends on the buttons, so it's applied here.
   const hasButtons = (t: { buttons: unknown }) => Array.isArray(t.buttons) && t.buttons.length > 0;
   const templates = fm === "interactive" ? templatesAll.filter(hasButtons) : fm === "text" ? templatesAll.filter((t) => t.headerType === "NONE" || t.headerType === "TEXT").filter((t) => !hasButtons(t)) : templatesAll;
@@ -78,7 +92,7 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
 
   const qsFor = (patch: Record<string, string | undefined>) => {
     const next = new URLSearchParams(
-      Object.entries({ category: active, q: query || undefined, sort: sort !== "latest" ? sort : undefined, st: st || undefined, lg: lg || undefined, fm: fm || undefined, ...patch }).filter(([, v]) => v) as [string, string][],
+      Object.entries({ category: active, q: query || undefined, sort: sort !== "latest" ? sort : undefined, st: st || undefined, lg: lg || undefined, fm: fm || undefined, waba: activeWaba || undefined, ...patch }).filter(([, v]) => v) as [string, string][],
     );
     return `/dashboard/templates${next.size ? `?${next}` : ""}`;
   };
@@ -138,6 +152,28 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
         </T>
       </p>
 
+      {showWabaUi && (
+        <div className="chips" style={{ marginBottom: 10, alignItems: "center" }} aria-label="Filter by WhatsApp number">
+          <span className="muted small" style={{ marginRight: 4 }}>
+            <T ta="WhatsApp எண்:">WhatsApp number:</T>
+          </span>
+          <Link className="chip" href={qsFor({ waba: undefined })} aria-current={!activeWaba ? "true" : undefined} scroll={false}>
+            <T ta="அனைத்து எண்கள்">All numbers</T> <small>{allWabaTotal}</small>
+          </Link>
+          {accounts.map((a) => (
+            <Link
+              key={a.businessAccountId}
+              className="chip"
+              href={qsFor({ waba: a.businessAccountId })}
+              aria-current={activeWaba === a.businessAccountId ? "true" : undefined}
+              scroll={false}
+            >
+              {a.displayLabels.join(", ")} <small>{wabaCountById.get(a.businessAccountId) ?? 0}</small>
+            </Link>
+          ))}
+        </div>
+      )}
+
       <div className="chips" style={{ marginBottom: 12, alignItems: "center" }}>
         {[{ key: "", label: "All", n: total }, ...(Object.keys(CATEGORY_INFO) as Category[]).map((c) => ({ key: c, label: CATEGORY_INFO[c].label, n: counts.find((x) => x.category === c)?._count ?? 0 }))].map((tab) => (
           <Link key={tab.key} className="chip" href={qsFor({ category: tab.key || undefined })} aria-current={(active ?? "") === tab.key ? "true" : undefined} scroll={false}>
@@ -149,6 +185,7 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
 
       <form className="toolbar" role="search">
         {active && <input type="hidden" name="category" value={active} />}
+        {activeWaba && <input type="hidden" name="waba" value={activeWaba} />}
         <div className="search">
           <Search aria-hidden className="shrink-0" />
           <input type="search" name="q" defaultValue={query} placeholder="Search template name or words inside" aria-label="Search templates" />
@@ -162,7 +199,7 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
             <PAction action={syncTemplates} title="Fetch the latest templates and statuses from Meta">
               <RefreshCw aria-hidden className="ic shrink-0" style={{ width: 15, height: 15 }} /> <T ta="Meta-வுடன் ஒத்திசை">Sync with Meta</T>
             </PAction>
-            <Link className="btn primary sm" href="/dashboard/templates/new">
+            <Link className="btn primary sm" href={activeWaba ? `/dashboard/templates/new?waba=${encodeURIComponent(activeWaba)}` : "/dashboard/templates/new"}>
               <Plus aria-hidden className="ic shrink-0" style={{ width: 15, height: 15 }} /> New template
             </Link>
           </div>
@@ -177,6 +214,8 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
             const r = renderFor({ ...t, headerText: t.headerText ?? "", footer: t.footer ?? "", variables: t.variables as VarMap }, previewFor);
             const sp2 = statusPill(t.status);
             const broken = ["REJECTED", "PAUSED", "DISABLED"].includes(t.status);
+            const accInfo = t.businessAccountId ? accountById.get(t.businessAccountId) : null;
+            const otherAcc = showWabaUi ? otherAccountFor(t.businessAccountId) : null;
             return (
               <StaggerItem key={t.id} index={idx} className="card h-full" style={{ display: "flex", flexDirection: "column" }}>
                 <div className="hd" style={{ marginBottom: 10, flexWrap: "nowrap" }}>
@@ -196,7 +235,17 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
                   />
                 </div>
                 <p className="muted small" style={{ marginTop: 10 }}>
-                  <span className={`pill ${kindTone[t.category as Category]}`}>{CATEGORY_INFO[t.category as Category].label}</span> {!scope.clientId && `${t.client.name} · `}
+                  <span className={`pill ${kindTone[t.category as Category]}`}>{CATEGORY_INFO[t.category as Category].label}</span>{" "}
+                  {showWabaUi && (
+                    <span
+                      className="pill info"
+                      style={{ marginLeft: 4 }}
+                      title={t.businessAccountId ? `WhatsApp account ${t.businessAccountId}` : "Shared / default account"}
+                    >
+                      {accInfo ? accInfo.displayLabels.join(", ") : t.businessAccountId ? `WABA ${t.businessAccountId.slice(-4)}` : "Default account"}
+                    </span>
+                  )}{" "}
+                  {!scope.clientId && `${t.client.name} · `}
                   {t.language} · {formatOf(t)} · {t._count.campaigns ? `used in ${t._count.campaigns} campaign${t._count.campaigns > 1 ? "s" : ""}` : "not in a campaign yet"}
                   {t.qualityScore && t.qualityScore !== "UNKNOWN" && ` · quality ${t.qualityScore.toLowerCase()}`}
                 </p>
@@ -241,6 +290,11 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
                       <T>{broken ? "Fix and resend" : "Edit"}</T>
                     </Link>
                   )}
+                  {canCreate && otherAcc && (
+                    <Link className="btn sm ghost" href={`/dashboard/templates/new?from=${t.id}&waba=${encodeURIComponent(otherAcc.businessAccountId)}`}>
+                      <T ta={`${otherAcc.displayLabels[0]}-க்கு நகல்`}>{`Copy to ${otherAcc.displayLabels[0]}`}</T>
+                    </Link>
+                  )}
                   {canCreate && (
                     <Link className="btn sm ghost" href={`/dashboard/templates/new?from=${t.id}`}>
                       <T ta="நகல்">Duplicate</T>
@@ -260,12 +314,23 @@ export default async function TemplatesPage({ searchParams }: PageProps<"/dashbo
         <section className="card">
           <h2>{query ? `No templates matching “${query}”` : "No templates match"}</h2>
           <p className="muted" style={{ marginTop: 6 }}>
-            {query || st || lg || fm || active
-              ? "Try another filter."
+            {query || st || lg || fm || active || activeWaba
+              ? "Try another filter, or create a template specifically for this WhatsApp number."
               : canCreate
                 ? "Create one here, or sync the templates you already made in WhatsApp Manager."
                 : "Message templates approved for your WhatsApp number will appear here."}
           </p>
+          {canCreate && activeWaba && (
+            <div className="tools" style={{ marginTop: 12 }}>
+              <Link className="btn primary sm" href={`/dashboard/templates/new?waba=${encodeURIComponent(activeWaba)}`}>
+                <Plus aria-hidden className="ic shrink-0" style={{ width: 15, height: 15 }} />{" "}
+                <T ta="இந்த எண்ணிற்கு டெம்ப்ளேட் உருவாக்கு">Create template for this number</T>
+              </Link>
+              <Link className="btn sm ghost" href="/dashboard/templates">
+                <T ta="அனைத்து எண்களின் டெம்ப்ளேட்களையும் பார்">View all numbers</T>
+              </Link>
+            </div>
+          )}
         </section>
       )}
     </PortalPage>

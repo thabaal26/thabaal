@@ -260,6 +260,11 @@ export function TemplateEditor({
                     onChange={(businessAccountId) => set({ businessAccountId })}
                     options={accounts.map((a) => ({ value: a.id, label: a.label }))}
                   />
+                  <p className="mt-1.5 text-xs text-muted">
+                    {isTa
+                      ? "Meta ஒவ்வொரு WhatsApp account (WABA)-க்கும் தனித்தனியே approval வழங்குகிறது. ஒரே account-க்குள் உள்ள எல்லா எண்களும் இந்த டெம்ப்ளேட்டைப் பகிரலாம்."
+                      : "Meta approves templates per WhatsApp account (WABA). All numbers inside the selected account automatically share this template."}
+                  </p>
                 </div>
               )}
               <div>

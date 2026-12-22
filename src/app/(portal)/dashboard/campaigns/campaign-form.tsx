@@ -206,7 +206,11 @@ export function CampaignForm({
   const chosen = usable.find((t) => t.id === c.templateId);
   const isMarketing = chosen?.category === "MARKETING";
   const isSenderRed = sender?.quality === "RED";
+  const isSenderWarning = Boolean(
+    sender && ["YELLOW", "UNKNOWN", "NA", "FLAGGED", "RESTRICTED", "BANNED", "DISABLED", "RATE_LIMITED"].includes((sender.quality ?? "").toUpperCase())
+  );
   const isBlockedByQuality = isSenderRed && isMarketing;
+  const hasApprovedMarketingForSender = usable.some((t) => t.category === "MARKETING" && t.status === "APPROVED");
 
   // Real send reach: respects the chosen cohort strategy when in 72h marketing cooldown
   const size =
@@ -263,6 +267,20 @@ export function CampaignForm({
         <Card className="card-3d">
           <CardHeader tone="brand" icon={<Send3D />} title="Message" />
           <div className="grid grid-cols-1 gap-4 p-4 sm:grid-cols-2 sm:p-5">
+            {!isBlockedByQuality && isSenderWarning && sender && (
+              <Callout tone="warning" className="sm:col-span-2">
+                <b>
+                  {isTa
+                    ? `${sender.label} — எண் தரம்: ${(sender.quality ?? "UNKNOWN").toUpperCase()}`
+                    : `${sender.label} — Number health: ${(sender.quality ?? "UNKNOWN").toUpperCase()}`}
+                </b>
+                <p className="mt-1 text-xs">
+                  {isTa
+                    ? "Meta மார்க்கெட்டிங் அனுப்புவதற்கு முன் எண் தரம் GREEN எனச் சரிபார்க்கப்படும். முதலில் Settings → WhatsApp பக்கத்தில் இந்த எண்ணின் நிலையை sync செய்யவும்."
+                    : "Marketing campaigns require a verified GREEN quality rating from Meta. Sync this number's status in Settings → WhatsApp before launching."}
+                </p>
+              </Callout>
+            )}
             {isBlockedByQuality && (
               <Callout tone="danger" className="sm:col-span-2">
                 <b>{isTa ? "எண் தரம்: RED (குறைவு) — மார்க்கெட்டிங் நிறுத்தி வைக்கப்பட்டுள்ளது" : "Number Quality: RED (Low) — Marketing Paused to Prevent Ban"}</b>
@@ -311,6 +329,30 @@ export function CampaignForm({
                 }))}
               />
               {chosen && chosen.status !== "APPROVED" && <p className="mt-1.5 text-xs text-warning">{tr("Sending waits until Meta approves this template.")}</p>}
+              {sender && numbers.length > 1 && (!usable.length || !hasApprovedMarketingForSender) && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-control border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-xs">
+                  <span className="text-ink">
+                    {!usable.length
+                      ? isTa
+                        ? `${sender.label} எண்ணிற்கு இன்னும் டெம்ப்ளேட்கள் இல்லை.`
+                        : `No templates are approved for ${sender.label} yet.`
+                      : isTa
+                        ? `${sender.label} எண்ணிற்கு இன்னும் அங்கீகரிக்கப்பட்ட Marketing டெம்ப்ளேட் இல்லை.`
+                        : `No approved Marketing template is available for ${sender.label} yet.`}
+                  </span>
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      className="btn sm primary"
+                      href={`/dashboard/templates/new?waba=${encodeURIComponent(sender.businessAccountId)}`}
+                    >
+                      {isTa ? "இந்த எண்ணிற்கு உருவாக்கு" : "Create for this number"}
+                    </a>
+                    <a className="btn sm ghost" href="/dashboard/templates">
+                      {isTa ? "மற்ற எண்ணிலிருந்து நகலெடு" : "Copy from another number"}
+                    </a>
+                  </div>
+                </div>
+              )}
             </div>
             <fieldset className="min-w-0 space-y-3 sm:col-span-2">
               <legend className="mb-1.5 text-sm font-medium text-ink-2">{tr("Send to")}</legend>

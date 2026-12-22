@@ -100,11 +100,26 @@ export async function clientAccounts(clientId: string) {
     db.client.findUnique({ where: { id: clientId }, select: { waToken: true } }),
     clientNumbers(clientId),
   ]);
-  const seen = new Map<string, { businessAccountId: string; labels: string[]; cfg: ReturnType<typeof waConfig> }>();
+  const seen = new Map<
+    string,
+    { businessAccountId: string; labels: string[]; phones: string[]; displayLabels: string[]; cfg: ReturnType<typeof waConfig> }
+  >();
   for (const n of numbers) {
+    const disp = numberLabel(n);
     const acc = seen.get(n.businessAccountId);
-    if (acc) acc.labels.push(n.label);
-    else seen.set(n.businessAccountId, { businessAccountId: n.businessAccountId, labels: [n.label], cfg: numberConfig(n, client?.waToken ?? null) });
+    if (acc) {
+      acc.labels.push(n.label);
+      if (n.displayPhone) acc.phones.push(n.displayPhone);
+      acc.displayLabels.push(disp);
+    } else {
+      seen.set(n.businessAccountId, {
+        businessAccountId: n.businessAccountId,
+        labels: [n.label],
+        phones: n.displayPhone ? [n.displayPhone] : [],
+        displayLabels: [disp],
+        cfg: numberConfig(n, client?.waToken ?? null),
+      });
+    }
   }
   return [...seen.values()];
 }

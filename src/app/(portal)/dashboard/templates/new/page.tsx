@@ -18,26 +18,45 @@ export default async function NewTemplatePage({ searchParams }: PageProps<"/dash
   const scope = await getScope();
   if (!scope.canManage) redirect("/dashboard/templates");
   if (!scope.clientId) return <><PageHeader title="New template" back={{ href: "/dashboard/templates", label: "Templates" }} /><PickClientNotice what="template" /></>;
-  const accounts = (await clientAccounts(scope.clientId)).map((a) => ({ id: a.businessAccountId, label: `${a.labels.join(", ")} · account ${a.businessAccountId}` }));
-  // "Duplicate" on a template card: start from a copy of that template, under a new name.
-  const from = (await searchParams).from;
+  const sp = await searchParams;
+  const rawAccounts = await clientAccounts(scope.clientId);
+  const accounts = rawAccounts.map((a) => ({
+    id: a.businessAccountId,
+    label: `${a.displayLabels.join(", ")} · account ${a.businessAccountId}`,
+    display: a.displayLabels.join(", "),
+  }));
+  const wabaParam = typeof sp.waba === "string" ? sp.waba.trim() : "";
+  const validWabaParam = wabaParam && accounts.some((a) => a.id === wabaParam) ? wabaParam : null;
+  // "Duplicate" on a template card: start from a copy of that template, optionally targeted at another WABA.
+  const from = sp.from;
   const src = typeof from === "string" ? await db.template.findFirst({ where: { id: from, ...owned(scope), clientId: scope.clientId } }) : null;
   const [previewFor, personalisationOptions] = await Promise.all([
     previewCustomer(scope.clientId),
     getTenantPersonalisationFields(scope.clientId, (src?.variables as VarMap | null | undefined) ?? null),
   ]);
   if (src) {
+    const targetAccountId = validWabaParam ?? src.businessAccountId ?? accounts[0]?.id ?? null;
+    const isCrossAccount = Boolean(validWabaParam && src.businessAccountId && validWabaParam !== src.businessAccountId);
+    const targetDisplay = accounts.find((a) => a.id === targetAccountId)?.display;
     return (
       <>
-        <PageHeader title="Duplicate template" back={{ href: "/dashboard/templates", label: "Templates" }} description={`A copy of ${src.name}. Give it a new name, change what you need and send it to Meta.`} />
+        <PageHeader
+          title={isCrossAccount && targetDisplay ? `Copy template to ${targetDisplay}` : "Duplicate template"}
+          back={{ href: "/dashboard/templates", label: "Templates" }}
+          description={
+            isCrossAccount && targetDisplay
+              ? `Copying "${src.name}" to ${targetDisplay} (account ${targetAccountId}). Meta approves templates per WhatsApp account — review and submit.`
+              : `A copy of ${src.name}. Give it a new name, change what you need and send it to Meta.`
+          }
+        />
         <TemplateEditor
           id={null}
           previewFor={previewFor}
           personalisationOptions={personalisationOptions}
           businessName={scope.clientName ?? process.env.BUSINESS_NAME ?? "Your Business"}
-          accounts={accounts}
+          accounts={accounts.map(({ id, label }) => ({ id, label }))}
           initial={{
-            name: `${src.name}_copy`.slice(0, 512),
+            name: isCrossAccount ? src.name.slice(0, 512) : `${src.name}_copy`.slice(0, 512),
             language: src.language,
             category: src.category,
             headerType: src.headerType,
@@ -49,21 +68,31 @@ export default async function NewTemplatePage({ searchParams }: PageProps<"/dash
             variables: src.variables as VarMap,
             codeExpiryMins: src.codeExpiryMins,
             securityNote: src.securityNote,
-            businessAccountId: src.businessAccountId ?? accounts[0]?.id ?? null,
+            businessAccountId: targetAccountId,
           }}
         />
       </>
     );
   }
+  const initialAccountId = validWabaParam ?? accounts[0]?.id ?? null;
+  const initialDisplay = accounts.find((a) => a.id === initialAccountId)?.display;
   return (
     <>
-      <PageHeader title="New template" back={{ href: "/dashboard/templates", label: "Templates" }} description="Pick a category, write the message and preview it exactly as customers will see it." />
+      <PageHeader
+        title="New template"
+        back={{ href: "/dashboard/templates", label: "Templates" }}
+        description={
+          accounts.length > 1 && initialDisplay
+            ? `Pick the WhatsApp account (${initialDisplay} selected), write the message and preview it exactly as customers will see it.`
+            : "Pick a category, write the message and preview it exactly as customers will see it."
+        }
+      />
       <TemplateEditor
         id={null}
         previewFor={previewFor}
         personalisationOptions={personalisationOptions}
         businessName={scope.clientName ?? process.env.BUSINESS_NAME ?? "Your Business"}
-        accounts={accounts}
+        accounts={accounts.map(({ id, label }) => ({ id, label }))}
         initial={{
           name: "",
           language: "en",
@@ -78,7 +107,7 @@ export default async function NewTemplatePage({ searchParams }: PageProps<"/dash
           variables: {},
           codeExpiryMins: 10,
           securityNote: true,
-          businessAccountId: accounts[0]?.id ?? null,
+          businessAccountId: initialAccountId,
         }}
       />
     </>

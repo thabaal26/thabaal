@@ -7,6 +7,7 @@ import { fmtDate, templateDateLabel } from "@/lib/format";
 import { previewCustomer } from "@/lib/preview-customer";
 import { getTenantPersonalisationFields } from "@/lib/personalisation-fields";
 import { getScope, owned } from "@/lib/session";
+import { clientAccounts } from "@/lib/senders";
 import { renderFor, type TemplateButton, type VarMap } from "@/lib/template";
 import { TemplateEditor } from "../template-editor";
 import { ButtonActions } from "./button-actions";
@@ -34,10 +35,14 @@ export default async function EditTemplatePage({ params }: PageProps<"/dashboard
         db.engineDecision.findMany({ where: { templateId: t.id, clientId: t.clientId }, orderBy: { createdAt: "desc" }, take: 5 }),
       ])
     : [[], null, []];
-  const [previewFor, personalisationOptions] = await Promise.all([
+  const [previewFor, personalisationOptions, accounts] = await Promise.all([
     previewCustomer(t.clientId),
     getTenantPersonalisationFields(t.clientId, t.variables as VarMap),
+    clientAccounts(t.clientId),
   ]);
+  const ownerAccount = t.businessAccountId ? accounts.find((a) => a.businessAccountId === t.businessAccountId) : null;
+  const accountText = accounts.length > 1 && ownerAccount ? ` · ${ownerAccount.displayLabels.join(", ")}` : "";
+  const otherAccount = accounts.length === 2 ? accounts.find((a) => a.businessAccountId !== t.businessAccountId) ?? null : null;
 
   if (!scope.canManage) {
     const r = renderFor({ ...t, headerText: t.headerText ?? "", footer: t.footer ?? "", variables: t.variables as VarMap }, previewFor);
@@ -72,7 +77,17 @@ export default async function EditTemplatePage({ params }: PageProps<"/dashboard
         title={t.name}
         titleIsData
         back={back}
-        meta={`${t.client.name} · ${templateDateLabel(t.createdAt, t.updatedAt)}${t.lastSyncedAt ? ` · synced with Meta ${fmtDate(t.lastSyncedAt)}` : ""}`}
+        meta={`${t.client.name}${accountText} · ${templateDateLabel(t.createdAt, t.updatedAt)}${t.lastSyncedAt ? ` · synced with Meta ${fmtDate(t.lastSyncedAt)}` : ""}`}
+        actions={
+          otherAccount ? (
+            <a
+              className="btn sm ghost"
+              href={`/dashboard/templates/new?from=${t.id}&waba=${encodeURIComponent(otherAccount.businessAccountId)}`}
+            >
+              Copy to {otherAccount.displayLabels[0]}
+            </a>
+          ) : undefined
+        }
       />
       <TemplateEditor
         id={t.id}

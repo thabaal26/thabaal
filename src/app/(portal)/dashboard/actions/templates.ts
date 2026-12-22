@@ -125,7 +125,7 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
       return { ok: true, id, message: "Saved. The local session sends the new version from the next batch." };
     }
     if (await nameTaken()) {
-      return { ok: false, errors: ["A template with this name and language already exists."] };
+      return { ok: false, errors: ["A template with this name and language already exists on this WhatsApp account."] };
     }
     const created = await db.template.create({
       data: { clientId, businessAccountId, name: draft.name, language: draft.language, category: draft.category, ...contentFields(draft), status: "DRAFT" },
@@ -193,7 +193,7 @@ export async function saveTemplate(id: string | null, draft: TemplateDraft): Pro
   }
 
   if (await nameTaken()) {
-    return { ok: false, errors: ["A template with this name and language already exists."] };
+    return { ok: false, errors: ["A template with this name and language already exists on this WhatsApp account."] };
   }
   const created = await db.template.create({
     data: { clientId, businessAccountId, name: draft.name, language: draft.language, category: draft.category, ...contentFields(draft), status: live ? "DRAFT" : "APPROVED" },
