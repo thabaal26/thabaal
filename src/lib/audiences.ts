@@ -263,6 +263,76 @@ async function sendToWhere(clientId: string, audienceTag: string | null, require
 }
 
 /**
+ * Raw audience matcher for preflight, recovery planning, and canonical disjoint counts:
+ * applies the exact same `Everyone` / single-tag / multi-tag (`any` vs `all`) / saved-audience /
+ * segments / `cohort:frozen` / `includeIds` / `excludeIds` scoping as `campaignAudienceWhere()`,
+ * WITHOUT pre-filtering `optedOut`, `unreachable`, `optInAt`, `chatArchivedAt`, or `INACTIVE_TAG`,
+ * so callers can classify and display every exclusion truthfully while strictly honoring tag boundaries.
+ */
+export async function campaignAudienceRawWhere(
+  clientId: string,
+  audienceTag: string | null,
+  people: CampaignPeople = {},
+): Promise<Prisma.CustomerWhereInput> {
+  const isCohortFrozen = Boolean(people.isCohortFrozen === true || audienceTag === "cohort:frozen");
+  const segments = isCohortFrozen ? [] : cleanSegments(people.segments);
+  const [segmentIds, include, exclude] = await Promise.all([
+    segments.length ? segmentCustomerIds(clientId, segments) : null,
+    withSamePerson(clientId, people.includeIds ?? []),
+    withSamePerson(clientId, people.excludeIds ?? []),
+  ]);
+
+  if (isCohortFrozen) {
+    const finalIds = exclude.length ? include.filter((id) => !exclude.includes(id)) : include;
+    return { clientId, deletedAt: null, id: { in: finalIds } };
+  }
+
+  const tag = audienceTag?.trim() || null;
+  let base: Prisma.CustomerWhereInput = { clientId, deletedAt: null };
+  if (tag) {
+    if (tag.startsWith(AUDIENCE_PREFIX)) {
+      const a = await db.audience.findFirst({ where: { id: tag.slice(AUDIENCE_PREFIX.length), clientId } });
+      if (!a) {
+        base = { id: { in: [] } };
+      } else {
+        const w = await audienceWhere(clientId, a.filter as AudienceFilter, new Date(), false);
+        // Strip optedOut/unreachable filters from the top-level AND[0] so exclusions stay visible
+        const andList = Array.isArray(w.AND) ? [...w.AND] : [w];
+        if (andList.length > 0 && typeof andList[0] === "object" && andList[0] !== null) {
+          const first = { ...(andList[0] as Record<string, unknown>) };
+          delete first.optedOut;
+          delete first.unreachable;
+          andList[0] = first as Prisma.CustomerWhereInput;
+        }
+        base = { AND: andList };
+      }
+    } else {
+      const pick = decodeTags(tag);
+      if (!pick?.tags.length) {
+        base = { id: { in: [] } };
+      } else if (pick.tags.length === 1) {
+        base = { clientId, deletedAt: null, tags: { has: pick.tags[0] } };
+      } else {
+        base = {
+          clientId,
+          deletedAt: null,
+          tags: pick.match === "all" ? { hasEvery: pick.tags } : { hasSome: pick.tags },
+        };
+      }
+    }
+  }
+
+  const send: Prisma.CustomerWhereInput = segmentIds ? { AND: [base, { id: { in: segmentIds } }] } : base;
+  if (!include.length && !exclude.length) return send;
+  return {
+    AND: [
+      include.length ? { OR: [send, { id: { in: include }, clientId, deletedAt: null }] } : send,
+      ...(exclude.length ? [{ id: { notIn: exclude } }] : []),
+    ],
+  };
+}
+
+/**
  * Resolves customer IDs belonging to an audience tag or saved audience for engagement segment scoping.
  * - null / "" -> returns null (tenant-wide Everyone mode)
  * - aud:<id> -> resolves saved audience and returns matching customer IDs

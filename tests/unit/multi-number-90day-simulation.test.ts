@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { after, before, describe, test } from "node:test";
 import { db } from "../../src/lib/db";
 import { DAY_MS, HOUR_MS } from "../../src/lib/marketing-frequency-shared";
+import { encodeTags } from "../../src/lib/audience-tags";
+import { partitionAudienceDetailed } from "../../src/lib/campaign-preflight";
 import {
   classifyCanonicalRecipients,
   computeDirectCampaignImpact,
@@ -550,5 +552,93 @@ describe("90-Day Long-Term Multi-Number, Multi-Template & Bypass-Resistance Simu
       d1Direct.canonicalSummary.audienceMatches,
       "Direct Impact canonical summary must be 100% disjoint and sum cleanly",
     );
+  });
+
+  test("5. Cross-Tag Isolation & Multi-Tag (ANY vs ALL): previous campaign on Tag A NEVER leaks foreign-tag contacts into Tag B!", async () => {
+    const tagOnlyB = `only_vip_iso_${TAG}`;
+    const tagShared = `shared_ab_iso_${TAG}`;
+    // Create 6 Tag-B-only customers (5 active + 1 optedOut) + 3 customers carrying BOTH TAG (Tag A) and tagOnlyB
+    const vipOnlyIds: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const c = await db.customer.create({
+        data: { clientId, name: `VIP Only ${i}`, phone: `9197880000${i}`, tags: [tagOnlyB], optInAt: atDay(0), optInSource: "Counter" },
+      });
+      vipOnlyIds.push(c.id);
+    }
+    const vipOptOut = await db.customer.create({
+      data: { clientId, name: "VIP OptOut", phone: "91978800099", tags: [tagOnlyB], optInAt: atDay(0), optInSource: "Counter", optedOut: true },
+    });
+    const sharedIds: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const c = await db.customer.create({
+        data: { clientId, name: `Shared AB ${i}`, phone: `9197880010${i}`, tags: [TAG, tagShared], optInAt: atDay(0), optInSource: "Counter" },
+      });
+      sharedIds.push(c.id);
+    }
+
+    // 1. Selecting tagOnlyB (0 overlap with C1 on TAG!) -> overlap MUST be 0, and ZERO Tag-A contacts may leak into FRESH_AND_UNREACHED or COMBINE_ALL_ELIGIBLE!
+    const sugsB = await getRecentCampaignSuggestions(clientId, {
+      forNewCampaignCard: true,
+      currentSenderId: n2Id,
+      currentAudienceTag: tagOnlyB,
+      now: atDay(1, 6),
+    });
+    const c1SugB = sugsB.find((s) => s.campaignId === c1Id);
+    assert.equal(c1SugB?.overlapWithCurrentAudience, 0, "Tag B with 0 shared contacts must report overlapWithCurrentAudience === 0");
+
+    const prevB = await computeSevenWaySplitPreview(clientId, {
+      sourceCampaignId: c1Id,
+      strategy: "COMBINE_ALL_ELIGIBLE",
+      currentSenderId: n2Id,
+      currentAudienceTag: tagOnlyB,
+      templateId: tplOfferBW2Id,
+      now: atDay(1, 6),
+    });
+    assert.equal(prevB.counts.total, 6, "Tag B total must be EXACTLY 6 (5 active + 1 optedOut), NEVER polluted by C1's Tag A customers!");
+    assert.equal(prevB.counts.freshReady, 5);
+    assert.equal(prevB.counts.permanentlyExcluded, 1, "Tag B optedOut must be truthfully counted in Blocked!");
+    assert.equal(prevB.counts.recoveredUnreached, 0, "Foreign Tag A skips must NOT leak into Tag B recoveredUnreached!");
+    assert.equal(prevB.counts.crossNumberRecent, 0, "Foreign Tag A reached must NOT leak into Tag B crossNumberRecent!");
+    assert.equal(prevB.strategyCounts.combineAllEligible, 5, "Tag B COMBINE_ALL_ELIGIBLE must strictly send to 5 Tag B contacts only!");
+    assert.equal(prevB.strategyCounts.onlyUnreached, grpGapSkip.length, "Explicit ONLY_UNREACHED still knows all C1 soft skips when explicitly chosen!");
+
+    const resolvedB = await resolveRecoveryPlanServerSide(clientId, {
+      sourceCampaignId: c1Id,
+      strategy: "COMBINE_ALL_ELIGIBLE",
+      currentSenderId: n2Id,
+      currentAudienceTag: tagOnlyB,
+      templateId: tplOfferBW2Id,
+      now: atDay(1, 6),
+    });
+    assert.equal(resolvedB.ok, true);
+    if (resolvedB.ok) {
+      assert.equal(resolvedB.primary.includeIds.length, 5);
+      for (const id of resolvedB.primary.includeIds) {
+        assert.ok(vipOnlyIds.includes(id), "Every resolved recipient MUST belong to Tag B!");
+      }
+    }
+
+    // 2. Multi-Tag ANY (OR) vs ALL (AND): tagOnlyB + tagShared
+    const anyTag = encodeTags({ match: "any", tags: [tagOnlyB, tagShared] });
+    const allTag = encodeTags({ match: "all", tags: [TAG, tagShared] });
+    const [directAny, partAny, directAll, partAll] = await Promise.all([
+      computeDirectCampaignImpact(clientId, { currentSenderId: n2Id, currentAudienceTag: anyTag, templateId: tplOfferBW2Id, now: atDay(1, 6) }),
+      partitionAudienceDetailed(clientId, anyTag, { templateId: tplOfferBW2Id, senderId: n2Id }),
+      computeDirectCampaignImpact(clientId, { currentSenderId: n2Id, currentAudienceTag: allTag, templateId: tplOfferBW2Id, now: atDay(1, 6) }),
+      partitionAudienceDetailed(clientId, allTag, { templateId: tplOfferBW2Id, senderId: n2Id }),
+    ]);
+    assert.equal(directAny.canonicalSummary.audienceMatches, 9, "ANY(tagOnlyB, tagShared) = 6 + 3 = 9");
+    assert.equal(directAny.canonicalSummary.eligibleToSendNow, 8, "ANY ready = 5 + 3 = 8");
+    assert.equal(directAny.canonicalSummary.permanentlyExcluded, 1, "ANY excluded = 1 optedOut");
+    assert.equal(partAny.canonicalSummary?.audienceMatches, 9, "Preflight & Direct Impact agree on ANY total = 9");
+    assert.equal(partAny.canonicalSummary?.eligibleToSendNow, 8, "Preflight & Direct Impact agree on ANY ready = 8");
+
+    assert.equal(directAll.canonicalSummary.audienceMatches, 3, "ALL(TAG, tagShared) = exact intersection 3");
+    assert.equal(directAll.canonicalSummary.eligibleToSendNow, 3);
+    assert.equal(partAll.canonicalSummary?.audienceMatches, 3, "Preflight & Direct Impact agree on ALL total = 3");
+    assert.equal(partAll.canonicalSummary?.eligibleToSendNow, 3);
+
+    // Cleanup helper rows
+    await db.customer.deleteMany({ where: { id: { in: [...vipOnlyIds, vipOptOut.id, ...sharedIds] } } });
   });
 });

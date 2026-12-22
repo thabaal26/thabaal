@@ -138,6 +138,8 @@ export function PreviousCampaignCard({
   const [dismissedIds, setDismissedIds] = useState<Record<string, number>>({});
   const [dismissed, setDismissed] = useState(false);
   const [sourceId, setSourceId] = useState<string>(initialFromCampaignId ?? "");
+  // True only when merchant explicitly arrived via `?fromCampaign=...` or manually opted into a non-overlapping recovery.
+  const [manualOverride, setManualOverride] = useState<boolean>(Boolean(initialFromCampaignId));
   // Default strictly to the safest strategy: FRESH_AND_UNREACHED (never pre-checks cross-number sends!).
   const [strategy, setStrategy] = useState<PreviousCampaignStrategy>(initialStrategy ?? "FRESH_AND_UNREACHED");
   const [preview, setPreview] = useState<CombinedSplitPreview | null>(null);
@@ -181,16 +183,34 @@ export function PreviousCampaignCard({
         onPlanChange(null);
         return;
       }
-      if (!sourceId && !dismissed) {
-        const storedDismiss = readDismissed();
-        const nowMs = Date.now();
-        if (initialFromCampaignId && rows.some((r) => r.campaignId === initialFromCampaignId)) {
-          setSourceId(initialFromCampaignId);
-        } else {
-          const firstNonDismissed = rows.find((r) => !(storedDismiss[r.campaignId] && storedDismiss[r.campaignId] > nowMs));
+      const storedDismiss = readDismissed();
+      const nowMs = Date.now();
+      const overlapping = rows.filter((r) => r.overlapWithCurrentAudience > 0);
+      const currentRow = rows.find((r) => r.campaignId === sourceId);
+
+      // Keep explicit manual recovery choice (e.g., `?fromCampaign=` or user clicked "Recover skipped instead")
+      if (manualOverride && currentRow) {
+        return;
+      }
+
+      // Auto-select ONLY when there is real overlap with the merchant's selected Tag / Everyone audience!
+      // Switching to an unrelated Tag (0 overlap) MUST detach `PreviousCampaignCard` so zero cross-tag mixing occurs.
+      if (overlapping.length === 0) {
+        if (sourceId) setSourceId("");
+        setPreview(null);
+        onPlanChange(null);
+        return;
+      }
+
+      if (!currentRow || currentRow.overlapWithCurrentAudience === 0) {
+        if (!dismissed) {
+          const firstNonDismissed = overlapping.find((r) => !(storedDismiss[r.campaignId] && storedDismiss[r.campaignId] > nowMs));
           if (firstNonDismissed) {
             setSourceId(firstNonDismissed.campaignId);
           } else {
+            setSourceId("");
+            setPreview(null);
+            onPlanChange(null);
             setDismissed(true);
           }
         }
@@ -267,6 +287,39 @@ export function PreviousCampaignCard({
   }, [prevKey, dismissed, acceptedFingerprint, acceptedImpactHash, splitSecondRunAt]);
 
   if (!suggestions.length) return null;
+
+  // When no recent campaign overlaps the merchant's chosen Tag(s) and user didn't explicitly pick one,
+  // keep the campaign 100% pure tag-based and show only a quiet optional recovery link.
+  if (!sourceId && !dismissed) {
+    const top = suggestions[0];
+    return (
+      <div
+        data-testid="prev-campaign-no-overlap-note"
+        className="flex flex-wrap items-center justify-between gap-2 rounded-control border border-line bg-sunken/40 px-3 py-2 text-2xs text-muted"
+      >
+        <span>
+          {isTa
+            ? `சமீபத்திய "${top.campaignName}" கேம்பெயினுடன் இந்தப் பார்வையாளர்களுக்கு பொதுவான நபர்கள் இல்லை — தேர்ந்தெடுத்த tag மட்டும் பயன்படுத்தப்படும்.`
+            : `No overlap with recent campaign "${top.campaignName}" — your selected audience stays strictly filtered.`}
+        </span>
+        {top.counts.heldByGap + top.counts.heldBySoftRule > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setManualOverride(true);
+              setStrategy("ONLY_UNREACHED");
+              setSourceId(top.campaignId);
+            }}
+            className="shrink-0 font-semibold text-brand-deep underline-offset-2 hover:underline"
+          >
+            {isTa
+              ? `"${top.campaignName}"-ல் தவறிய ${top.counts.heldByGap + top.counts.heldBySoftRule} பேரை மீட்டெடு`
+              : `Recover ${top.counts.heldByGap + top.counts.heldBySoftRule} skipped from "${top.campaignName}" instead`}
+          </button>
+        )}
+      </div>
+    );
+  }
 
   if (dismissed) {
     return (

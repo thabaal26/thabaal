@@ -277,7 +277,17 @@ export function CampaignForm({
     }
   };
 
+  // When user picked "Tags" tab but hasn't chosen any tag yet (and hasn't hand-added anyone),
+  // NEVER query or display "Everyone" counts!
+  const waitingForTag = sendTo === "tags" && pick.tags.length === 0 && c.includeIds.length === 0;
+
   useEffect(() => {
+    if (waitingForTag) {
+      setCounted({ key: peopleKey, n: 0, unread: 0, testIds: [] });
+      setPartition(null);
+      setRecoveryPlan(null);
+      return;
+    }
     const t = setTimeout(async () => {
       const [rSimple, rDetailed] = await Promise.all([
         countCampaignAudience(id, c.audienceTag, { includeIds: c.includeIds, excludeIds: c.excludeIds, segments: picked, templateId: c.templateId }).catch(() => ({ ok: false, n: 0, unread: 0, testIds: [] })),
@@ -291,7 +301,7 @@ export function CampaignForm({
     return () => clearTimeout(t);
     // peopleKey stands for audienceTag, includeIds, excludeIds, picked groups, templateId, senderId and effectiveSenderId.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [peopleKey, id]);
+  }, [peopleKey, id, waitingForTag]);
   const counting = serverSize && counted?.key !== peopleKey;
   const fresh = counted?.key === peopleKey ? counted : null;
 
@@ -364,7 +374,7 @@ export function CampaignForm({
     isMarketing,
   ]);
   useEffect(() => {
-    if (!isMarketing || recoveryPlan || c.audienceTag === "cohort:frozen") {
+    if (!isMarketing || recoveryPlan || waitingForTag || c.audienceTag === "cohort:frozen") {
       setDirectImpact(null);
       return;
     }
@@ -399,7 +409,9 @@ export function CampaignForm({
   const canonicalTotal = canonical ? canonical.audienceMatches : (partition?.total ?? 0);
 
   const size =
-    recoveryPlan && isMarketing
+    waitingForTag
+      ? 0
+      : recoveryPlan && isMarketing
       ? recoveryPlan.preview.counts.sendableNow
       : partition && isMarketing
         ? cohortStrategy === "DEFER_ALL"
@@ -728,7 +740,7 @@ export function CampaignForm({
                 />
               )}
 
-              {c.audienceTag !== "cohort:frozen" && (
+              {c.audienceTag !== "cohort:frozen" && !waitingForTag && (
                 <SegmentPicker
                   campaignId={id}
                   audienceTag={c.audienceTag}
@@ -772,7 +784,7 @@ export function CampaignForm({
               </p>
 
               {/* Surface 3: Recent Campaign Recovery, 7-Way Split & Risk Modal (non-frozen marketing campaigns) */}
-              {c.audienceTag !== "cohort:frozen" && isMarketing && (
+              {c.audienceTag !== "cohort:frozen" && isMarketing && !waitingForTag && (
                 <PreviousCampaignCard
                   campaignId={id}
                   senderId={c.senderId}
@@ -1048,6 +1060,7 @@ export function CampaignForm({
               </Sheet>
 
               {/* Pre-Flight Audience Health & Safety Card (Canonical Disjoint Decision Counts) */}
+              {!waitingForTag && (
               <div className="space-y-3.5 rounded-panel border border-brand/25 bg-brand-soft/20 p-4 sm:p-5" data-testid="campaign-preflight-card">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -1329,6 +1342,7 @@ export function CampaignForm({
                   </div>
                 )}
               </div>
+              )}
 
               {/* Audience Eligibility & Safety Inspection Detailed Modal Sheet */}
               <Sheet

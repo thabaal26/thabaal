@@ -3,7 +3,7 @@ import { createHmac } from "node:crypto";
 import { formatInTimeZone, fromZonedTime } from "date-fns-tz";
 import { db } from "./db";
 import type { DbClient } from "./meta-payment";
-import { campaignAudienceWhere } from "./audiences";
+import { campaignAudienceRawWhere, campaignAudienceWhere } from "./audiences";
 import { withCampaignEligibleCustomer } from "./chat-archive";
 import { APP_TZ } from "./format";
 import { RETRY_AFTER_HOURS, RETRY_UNTIL_DAYS, SKIP_CODES, SKIP_DAYS } from "./held";
@@ -304,12 +304,11 @@ export async function getRecentCampaignSuggestions(
   const numberById = new Map(numbers.map((n) => [n.id, n]));
   const currentEffectiveSenderId = senderRes.status === "resolved" ? senderRes.number.id : null;
 
-  // Current audience IDs for overlap display (skip query when onlyCampaignId on Surface 2 with no audience filter).
-  const currentAudWhere = await campaignAudienceWhere(
+  // Current audience IDs for overlap display (strictly matches Tags / Multi-Tag ANY|ALL / Saved Audience / Everyone).
+  const currentAudWhere = await campaignAudienceRawWhere(
     clientId,
     opts.currentAudienceTag?.trim() || null,
     { includeIds: opts.includeIds, excludeIds: opts.excludeIds, segments: opts.segments },
-    { requirePositiveConsent: false },
   );
   const currentAudienceIds = new Set(
     (await db.customer.findMany({ where: currentAudWhere, select: { id: true } })).map((c) => c.id),
@@ -551,6 +550,8 @@ type ResolvedBuckets = {
   idsByBucket: {
     freshReady: string[];
     recoveredUnreached: string[];
+    /** Reason-verified soft skips from the source campaign itself (for explicit ONLY_UNREACHED recovery). */
+    sourceOnlyUnreached: string[];
     crossNumberRecent: string[];
     thisNumberCooldown: string[];
     metaProtected: string[];
@@ -927,8 +928,9 @@ async function computeResolvedBuckets(
     }
   }
 
-  // 2. Pull current selected audience IDs.
-  const audWhere = await campaignAudienceWhere(
+  // 2. Pull current selected audience IDs (strictly scoped to chosen Tags / Multi-Tag / Audience / Everyone,
+  //    including optedOut/unreachable/archived so permanentlyExcluded is counted truthfully WITHOUT leaking other tags!).
+  const audWhere = await campaignAudienceRawWhere(
     clientId,
     opts.currentAudienceTag?.trim() || null,
     {
@@ -936,7 +938,6 @@ async function computeResolvedBuckets(
       excludeIds: opts.excludeIds,
       segments: opts.segments,
     },
-    { requirePositiveConsent: false },
   );
   const currentBaseRows = await db.customer.findMany({
     where: audWhere,
@@ -945,8 +946,12 @@ async function computeResolvedBuckets(
   const currentAudSet = new Set(currentBaseRows.map((c) => c.id));
   const excludeSet = new Set(opts.excludeIds ?? []);
 
-  // Union: current audience + every customer touched/skipped in the previous run (so optedOut/unreachable stay truthfully counted!).
-  const unionIds = [...new Set([...currentAudSet, ...prevAllIds])].filter(
+  // STRICT TAG ISOLATION:
+  // - Tag-scoped strategies (FRESH_AND_UNREACHED, COMBINE_ALL_ELIGIBLE, SPLIT_TWO_BATCHES, EXCLUDE_PREV_RECENT)
+  //   evaluate ONLY `currentAudSet` (NEVER injecting customers from another tag's previous run!).
+  // - Extra `prevSoftSkippedIds` outside `currentAudSet` are fetched ONLY to populate the explicit
+  //   `sourceOnlyUnreached` bucket for Option 4 (`ONLY_UNREACHED`, which explicitly ignores current tag).
+  const fetchIds = [...new Set([...currentAudSet, ...prevSoftSkippedIds])].filter(
     (id) => !excludeSet.has(id),
   );
 
@@ -966,8 +971,8 @@ async function computeResolvedBuckets(
     optInSource: string | null;
     tags: string[];
   }> = [];
-  for (let i = 0; i < unionIds.length; i += CHUNK_SIZE) {
-    const slice = unionIds.slice(i, i + CHUNK_SIZE);
+  for (let i = 0; i < fetchIds.length; i += CHUNK_SIZE) {
+    const slice = fetchIds.slice(i, i + CHUNK_SIZE);
     const rows = await db.customer.findMany({
       where: { id: { in: slice }, clientId },
       select: {
@@ -987,9 +992,14 @@ async function computeResolvedBuckets(
   }
 
   // Deduplicate by normalized E.164 phone so 1 phone is always in exactly 1 bucket.
+  // Prioritize customers inside `currentAudSet` first so foreign-tag soft skips never shadow a selected-tag contact.
+  const orderedCustomers = [
+    ...customers.filter((c) => currentAudSet.has(c.id)),
+    ...customers.filter((c) => !currentAudSet.has(c.id)),
+  ];
   const seenPhones = new Set<string>();
   const uniqueCustomers: typeof customers = [];
-  for (const c of customers) {
+  for (const c of orderedCustomers) {
     const norm = normalizePhone(c.phone || "") || c.phone;
     if (norm && seenPhones.has(norm)) continue;
     if (norm) seenPhones.add(norm);
@@ -1056,7 +1066,8 @@ async function computeResolvedBuckets(
     }
   }
 
-  // Classify every customer into EXACTLY ONE of the 7 disjoint buckets.
+  // Classify every customer in `currentAudSet` into EXACTLY ONE of the 7 disjoint buckets,
+  // and independently evaluate `sourceOnlyUnreached` for the explicit `ONLY_UNREACHED` recovery option.
   const idsByBucket = {
     permanentlyExcluded: [] as string[],
     metaProtected: [] as string[],
@@ -1064,6 +1075,7 @@ async function computeResolvedBuckets(
     thisNumberCooldown: [] as string[],
     crossNumberRecent: [] as string[],
     recoveredUnreached: [] as string[],
+    sourceOnlyUnreached: [] as string[],
     freshReady: [] as string[],
   };
   const excludedDetail = { optedOut: 0, unreachable: 0, invalidPhone: 0, archived: 0, consentUnverified: 0 };
@@ -1079,13 +1091,27 @@ async function computeResolvedBuckets(
   const rawWaveEntries: Array<{ ms: number; reason: UnlockWave["reason"] }> = [];
 
   for (const c of uniqueCustomers) {
-    if (c.tags.includes(INACTIVE_TAG)) dormantSegmentCount++;
-
-    // Priority 1: Permanently Excluded (compliance & record health — NEVER bypassed)
+    const inCurrentAudience = currentAudSet.has(c.id);
     const archivedOut = Boolean(c.chatArchivedAt && c.chatArchiveExcludeCampaigns);
     const invalidPhone = !normalizePhone(c.phone || "");
     const noConsent = !hasPositiveMarketingConsent(c);
-    if (c.deletedAt || archivedOut || c.optedOut || c.unreachable || invalidPhone || noConsent) {
+    const isHardBlocked = Boolean(c.deletedAt || archivedOut || c.optedOut || c.unreachable || invalidPhone || noConsent);
+
+    // Track explicit `ONLY_UNREACHED` recovery candidates (ignores current tag ONLY when merchant selects ONLY_UNREACHED)
+    if (prevSoftSkippedIds.has(c.id) && !isHardBlocked && !meta130472Set.has(c.id) && !meta131049Map.has(c.id)) {
+      const fCheck = evaluateCustomerFrequency(touchTsMap.get(c.id) ?? [], now.getTime());
+      if (!fCheck.blocked && !thisNumLatestGap.has(c.id) && !otherNumLatestGap.has(c.id)) {
+        idsByBucket.sourceOnlyUnreached.push(c.id);
+      }
+    }
+
+    // STRICT TAG BOUNDARY: never leak foreign-tag customers into the 7 audience-scoped buckets!
+    if (!inCurrentAudience) continue;
+
+    if (c.tags.includes(INACTIVE_TAG)) dormantSegmentCount++;
+
+    // Priority 1: Permanently Excluded (compliance & record health — NEVER bypassed)
+    if (isHardBlocked) {
       idsByBucket.permanentlyExcluded.push(c.id);
       if (c.optedOut) excludedDetail.optedOut++;
       else if (c.unreachable) excludedDetail.unreachable++;
@@ -1325,7 +1351,7 @@ export async function computeSevenWaySplitPreview(
   const combineAllEligible = freshAndUnreached + (canCombineCross ? d.counts.crossNumberRecent : 0);
   const splitPart1 = freshAndUnreached;
   const splitPart2 = d.counts.crossNumberRecent;
-  const onlyUnreached = d.counts.recoveredUnreached;
+  const onlyUnreached = d.idsByBucket.sourceOnlyUnreached.length;
   const excludePrevRecent = d.counts.freshReady;
 
   let sendableNow = freshAndUnreached;
@@ -1339,7 +1365,7 @@ export async function computeSevenWaySplitPreview(
     part2Count = splitPart2;
   } else if (opts.strategy === "ONLY_UNREACHED") {
     sendableNow = onlyUnreached;
-    intendedIds = [...d.idsByBucket.recoveredUnreached];
+    intendedIds = [...d.idsByBucket.sourceOnlyUnreached];
   } else if (opts.strategy === "EXCLUDE_PREV_RECENT") {
     sendableNow = excludePrevRecent;
     intendedIds = [...d.idsByBucket.freshReady];
@@ -1479,7 +1505,7 @@ export async function resolveRecoveryPlanServerSide(
     primaryIds = [...new Set([...d.idsByBucket.freshReady, ...d.idsByBucket.recoveredUnreached])];
     primaryOrigin = d.sourceInfo.originRootId;
   } else if (opts.strategy === "ONLY_UNREACHED") {
-    primaryIds = [...d.idsByBucket.recoveredUnreached];
+    primaryIds = [...d.idsByBucket.sourceOnlyUnreached];
     primaryOrigin = d.sourceInfo.originRootId;
   } else if (opts.strategy === "EXCLUDE_PREV_RECENT") {
     primaryIds = [...d.idsByBucket.freshReady];
@@ -1739,11 +1765,10 @@ export async function computeDirectCampaignImpact(
       select: { quietFrom: true, quietTo: true, marketingGapHours: true, marketingGapScope: true },
     }),
     resolveEffectiveSender(clientId, opts.currentSenderId || null),
-    campaignAudienceWhere(
+    campaignAudienceRawWhere(
       clientId,
       opts.currentAudienceTag?.trim() || null,
       { includeIds: opts.includeIds, excludeIds: opts.excludeIds, segments: opts.segments },
-      { requirePositiveConsent: false },
     ),
   ]);
   const gapHours = Math.max(0, Math.round(client?.marketingGapHours ?? 72));
