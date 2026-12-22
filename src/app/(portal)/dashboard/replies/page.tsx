@@ -9,7 +9,9 @@ import { otherNumbers } from "@/lib/linked-numbers";
 import { sendableTemplates } from "@/lib/senders";
 import { META_SAMPLES } from "@/lib/template";
 import { getScope } from "@/lib/session";
-import { CHATS_SUB, CHATS_SUB_TA, InboxTabs } from "./inbox-tabs";
+import { InboxTabs, CHATS_SUB, CHATS_SUB_TA } from "./inbox-tabs";
+import { AutoReplyToggle } from "./auto-reply-toggle";
+import { isAutoReplyOff } from "@/lib/engine/buttons";
 import { PortalPage } from "../portal-ui";
 import { ReplyInbox, type ChatProfile } from "./reply-inbox";
 import type { ChatNumberOption, ChatTemplateOption } from "./template-picker-modal";
@@ -67,10 +69,14 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
   const reqSender = (typeof rawSender === "string" ? rawSender : (rawSender[0] ?? "")).trim();
   const scope = await getScope();
 
-  const [numberCounts, deepLinkedInitial] = await Promise.all([
+  const [numberCounts, deepLinkedInitial, clientAuto] = await Promise.all([
     chatNumberCounts(scope.clientId),
     picked ? getChatThreadByPick(scope.clientId, picked, reqSender || null) : Promise.resolve(null),
+    scope.clientId
+      ? db.client.findUnique({ where: { id: scope.clientId }, select: { automationMode: true } })
+      : Promise.resolve(null),
   ]);
+  const autoReplyEnabled = !isAutoReplyOff(clientAuto?.automationMode);
   const senderFilter = reqSender && numberCounts.some((n) => n.id === reqSender) ? reqSender : "";
   const deepLinked =
     deepLinkedInitial ??
@@ -454,7 +460,18 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
     thread.sort((a, b) => b.at.getTime() - a.at.getTime() || b.id.localeCompare(a.id));
   }
   return (
-    <PortalPage title="Chats" titleTa="உரையாடல்கள்" sub={CHATS_SUB} subTa={CHATS_SUB_TA} wide>
+    <PortalPage
+      title="Chats"
+      titleTa="உரையாடல்கள்"
+      sub={CHATS_SUB}
+      subTa={CHATS_SUB_TA}
+      wide
+      actions={
+        scope.clientId ? (
+          <AutoReplyToggle initialEnabled={autoReplyEnabled} canManage={scope.canManage} />
+        ) : undefined
+      }
+    >
       <InboxTabs active="inbox" />
       <ReplyInbox
         replies={replies}

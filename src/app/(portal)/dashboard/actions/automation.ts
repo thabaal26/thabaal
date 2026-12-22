@@ -44,9 +44,9 @@ import {
   normalizeAllowedDomain,
 } from "@/lib/engine/field-registry";
 import { db } from "@/lib/db";
-import { getSettings } from "@/lib/provider";
+import { clearAutomationModeCache, getSettings } from "@/lib/provider";
 import { cleanAction, quickReplies, type ButtonActionInput } from "@/lib/engine/keys";
-import { asMode } from "@/lib/engine/buttons";
+import { asMode, AUTO_REPLY_OFF_MODE } from "@/lib/engine/buttons";
 import { pauseChat, resumeChat, resumeFromBotHandoff } from "@/lib/engine/conversation";
 import { mine, owned, requireAdmin, requireManager, requireOrderAccess, requireUser } from "@/lib/session";
 import type { ActionResult } from "./templates";
@@ -120,7 +120,9 @@ export async function saveAutomationSettings(clientId: string, input: { mode: st
     return { ok: false, message: "Quiet time after a staff reply must be 5 minutes to 24 hours." };
   const r = await db.client.updateMany({ where: { id: clientId }, data: { automationMode: mode, staffPauseMinutes: input.staffPauseMinutes } });
   if (!r.count) return { ok: false, message: "Client not found." };
+  clearAutomationModeCache(clientId);
   revalidatePath(`/admin/clients/${clientId}`);
+  revalidatePath("/dashboard/replies");
   return {
     ok: true,
     message:
@@ -129,6 +131,28 @@ export async function saveAutomationSettings(clientId: string, input: { mode: st
         : mode === "shadow"
           ? "Testing: Thabaal logs what mapped buttons would do; customers still get today's replies."
           : "Automatic actions are off: customers get today's built-in replies.",
+  };
+}
+
+/** Global 1-click Auto-Reply ON/OFF master switch for all WhatsApp numbers of this workspace (managers & admins). */
+export async function setWorkspaceAutoReplyAction(enabled: boolean): Promise<ActionResult> {
+  const s = await requireManager(true);
+  if ("denied" in s) return { ok: false, message: s.denied };
+  const clientId = s.clientId!;
+  let nextMode: string = AUTO_REPLY_OFF_MODE;
+  if (enabled) {
+    const publishedFlows = await db.botFlow.count({ where: { clientId, status: "PUBLISHED" } });
+    nextMode = publishedFlows > 0 ? "engine" : "legacy";
+  }
+  await db.client.update({ where: { id: clientId }, data: { automationMode: nextMode } });
+  clearAutomationModeCache(clientId);
+  safeRevalidatePath("/dashboard/replies");
+  safeRevalidatePath("/dashboard/automations");
+  return {
+    ok: true,
+    message: enabled
+      ? "Auto-reply turned ON for all WhatsApp numbers."
+      : "Auto-reply turned OFF for all WhatsApp numbers. Messages still arrive in Chats for manual replies.",
   };
 }
 

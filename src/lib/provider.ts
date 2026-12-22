@@ -147,6 +147,11 @@ export async function deliver(
 // Businesses whose button taps run their saved actions (Client.automationMode "engine") get our payload on every
 // quick-reply button, so a tap names its button exactly. Read once a minute per business, not once per message.
 const modeCache = new Map<string, { mode: string; at: number }>();
+/** Clears cached automationMode immediately when a workspace toggles Auto-reply ON/OFF. */
+export function clearAutomationModeCache(clientId?: string) {
+  if (clientId) modeCache.delete(clientId);
+  else modeCache.clear();
+}
 async function payloadsFor(clientId: string, buttons: TemplateButton[]) {
   const replies = quickReplies(buttons);
   if (!replies.length) return [];

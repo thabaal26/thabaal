@@ -33,7 +33,7 @@ import { JOIN_RE, joinFromWhatsApp } from "@/lib/optin";
 import { chargeMessage } from "@/lib/wallet";
 import { applyOwnerStatus } from "@/lib/owner-messages";
 import { claimInbound, markProcessed, releaseInbound } from "@/lib/engine/inbound";
-import { handleButtonTap } from "@/lib/engine/buttons";
+import { handleButtonTap, isAutoReplyOff } from "@/lib/engine/buttons";
 import { parseFlowPayload } from "@/lib/engine/flow-engine-core";
 import { runBotEngine } from "@/lib/engine/flow-runner";
 import { normalizePhone } from "@/lib/phone";
@@ -863,6 +863,14 @@ export async function POST(req: NextRequest) {
                 : undefined,
             });
             const clientName = customer?.client?.name || "Thabaal";
+            // Global Chats master toggle: stops ALL automatic chat replies across every WhatsApp number for this business.
+            // Inbound replies and STOP opt-outs are still saved so staff can answer manually and stay compliant.
+            const autoReplyOff = customer
+              ? isAutoReplyOff(
+                  (await db.client.findUnique({ where: { id: customer.clientId }, select: { automationMode: true } }))
+                    ?.automationMode,
+                )
+              : false;
 
             // An answer to our "may we call you?" prompt is saved above (applyCallPermission); it isn't a campaign button,
             // so it gets no catalogue or "please call" reply.
@@ -872,7 +880,7 @@ export async function POST(req: NextRequest) {
             // action answers instead of the built-in replies; in legacy and shadow modes nothing changes here.
             const inboundActionVal = m.button?.payload ?? m.interactive?.button_reply?.id ?? m.interactive?.list_reply?.id ?? null;
             const isFlowBtn = typeof inboundActionVal === "string" && Boolean(parseFlowPayload(inboundActionVal));
-            if (customer && kind === "button" && !handledAsPayment && !isFlowBtn && (await handleButtonTap(customer, m, { inboundId, phoneNumberId, signed }).catch((e) => (console.error("Button action failed", e), false)))) return;
+            if (customer && !autoReplyOff && kind === "button" && !handledAsPayment && !isFlowBtn && (await handleButtonTap(customer, m, { inboundId, phoneNumberId, signed }).catch((e) => (console.error("Button action failed", e), false)))) return;
 
             // The shop takes orders and payments on its main number (Payment settings › How orders work): no carts,
             // payments or order replies here; the customer is told to call it (with the price list when asked) or gets a
@@ -886,7 +894,9 @@ export async function POST(req: NextRequest) {
               await noteSource(customer.id, m, text).catch(() => {});
               const contactName = v.contacts?.find((c: { wa_id?: string }) => c.wa_id === m.from)?.profile?.name;
               pushToGoogleSheet(customer.clientId, "NEW_CHAT", { phone: m.from, name: customer.name || contactName || "", message: text, source: "Inbound WhatsApp", client: clientName });
-              await replyOrdersElsewhere(customer, m, mainNumber, text).catch((e) => console.error("Orders-elsewhere reply failed", e));
+              if (!autoReplyOff) {
+                await replyOrdersElsewhere(customer, m, mainNumber, text).catch((e) => console.error("Orders-elsewhere reply failed", e));
+              }
               return;
             }
 
@@ -1052,11 +1062,11 @@ export async function POST(req: NextRequest) {
             };
 
             // Native WhatsApp address form and non-flow address replies run before fallback prompts.
-            if (!hasActiveFlowSession) await tryHandleAddress();
+            if (!autoReplyOff && !hasActiveFlowSession) await tryHandleAddress();
 
-            // Multi-tenant Chatbot Flow Engine + Tenant Knowledge lookup (respects legacy/shadow/engine mode & locks).
+            // Multi-tenant Chatbot Flow Engine + Tenant Knowledge lookup (respects off/legacy/shadow/engine mode & locks).
             const isSystemOrPayment = handledAsPayment || handledByOrderButton || m.type === "order" || m.type === "errors" || m.type === "unsupported" || m.type === "payment";
-            if (customer && !isSystemOrPayment) {
+            if (customer && !autoReplyOff && !isSystemOrPayment) {
               const inboundMimeType = m.image?.mime_type ?? m.document?.mime_type ?? m.video?.mime_type ?? m.audio?.mime_type ?? undefined;
               const mediaWithMeta = media ? { id: media.id, type: media.type, ...(inboundMimeType ? { mimeType: inboundMimeType } : {}) } : null;
               const flowHandled = await runBotEngine(
@@ -1094,9 +1104,9 @@ export async function POST(req: NextRequest) {
               if (flowHandled) return;
             }
 
-            if (hasActiveFlowSession) await tryHandleAddress();
+            if (!autoReplyOff && hasActiveFlowSession) await tryHandleAddress();
 
-            const skipLegacyAssistant = handledAsPayment || handledByOrderButton || m.type === "order" || m.type === "errors" || m.type === "unsupported" || m.type === "payment";
+            const skipLegacyAssistant = autoReplyOff || handledAsPayment || handledByOrderButton || m.type === "order" || m.type === "errors" || m.type === "unsupported" || m.type === "payment";
             if (customer && !skipLegacyAssistant) {
               // What they asked for: prices, the catalogue, or a hello. An unknown campaign button counts as asking.
               const trigger = catalogueTrigger(text, kind) ?? (kind === "button" ? "asked" : null);
