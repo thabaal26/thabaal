@@ -7,7 +7,7 @@ import { db } from "@/lib/db";
 import { pendingSignupCount } from "@/lib/meta-signup";
 import { getScope, owned, ownedMessages, requireUser } from "@/lib/session";
 import { getSettings, isSimulated } from "@/lib/provider";
-import { senderFor } from "@/lib/senders";
+import { clientNumbers, numberLabel, senderFor } from "@/lib/senders";
 import { themeCss, themeStyle } from "@/lib/theme";
 import { ClientSwitcher, HeaderClientSwitcher } from "./client-switcher";
 import { BottomNav, SettingsLink, SideNav, type NavRole } from "./nav";
@@ -27,6 +27,8 @@ import "./design.css";
 import { PlanDueBar } from "./plan-due-bar";
 import { ViewOnlyBar } from "./view-only-bar";
 import { DemoWorkspaceBanner } from "@/components/demo-workspace-banner";
+import { WhatsAppHealthBar } from "@/components/whatsapp-health-bar";
+import type { WhatsAppHealthItem } from "@/app/api/whatsapp-health/route";
 import { MetaPaymentWatcher } from "./meta-payment-popup";
 import { getActiveMetaPaymentPauses, type ActiveMetaPaymentPause } from "@/lib/meta-payment";
 import { LogOut } from "@/components/icons";
@@ -127,10 +129,11 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
   // Admins work in the admin panel. The business app opens for them only inside one business (Help a client ›
   // Open to make changes, or read-only); the old "All clients" view of every business together doesn't open.
   if (scope.isAdmin && !scope.clientId) redirect("/admin");
-  const [settings, client, sender, clients, rawOpenReplies, rawOrdersToHandle, rawPaymentsToCheck, requestsToCheck, access, plans, metaPaymentPauses] = await Promise.all([
+  const [settings, client, sender, connectedNumbers, clients, rawOpenReplies, rawOrdersToHandle, rawPaymentsToCheck, requestsToCheck, access, plans, metaPaymentPauses] = await Promise.all([
     getSettings(),
     brandedClient(),
     scope.clientId ? senderFor(scope.clientId) : null,
+    scope.clientId ? clientNumbers(scope.clientId).catch(() => []) : Promise.resolve([]),
     scope.isAdmin ? db.client.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }) : [],
     db.reply.groupBy({ by: ["customerId"], where: { handled: false, customer: { ...owned(scope), chatArchivedAt: null } } }).then((g) => g.length),
     // New orders to confirm plus confirmed or paid ones to pack: the same work Home and Orders count.
@@ -200,6 +203,18 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
       : scope.isAdmin
         ? dotLine("warn", `Demo mode · ${via} not set up`)
         : null;
+
+  const nowHealthMs = Date.now();
+  const initialWhatsAppHealth: WhatsAppHealthItem[] = connectedNumbers.map((n) => ({
+    id: n.id,
+    label: n.label?.trim() || numberLabel(n),
+    displayPhone: n.displayPhone || "",
+    isDefault: n.isDefault,
+    qualityRating: n.qualityRating ? n.qualityRating.toUpperCase() : null,
+    messagingTier: n.messagingTier ?? null,
+    statusCheckedAt: n.statusCheckedAt?.toISOString() ?? null,
+    stale: !n.statusCheckedAt || nowHealthMs - n.statusCheckedAt.getTime() > 24 * 60 * 60_000,
+  }));
 
   return (
     <NotificationProvider initialUnreadCount={unreadNotifications}>
@@ -325,6 +340,7 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
               <div className="thabaal-portal">
                 <div className="wrapin">
                   <DemoWorkspaceBanner mode={client?.workspaceMode} clientId={client?.id} clientName={client?.name} />
+                  {initialWhatsAppHealth.length > 0 && <WhatsAppHealthBar initialNumbers={initialWhatsAppHealth} />}
                   {scope.viewOnly && <ViewOnlyBar name={scope.clientName ?? "this business"} />}
                   {/* Unpaid business: pages open, and any change answers with the "Subscribe to continue" popup. */}
                   {scope.planLocked && <PlanLockPopup canPay={scope.manager && !scope.viewOnly} />}

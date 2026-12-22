@@ -322,7 +322,12 @@ export async function freshenNumbers(where: { clientId: string } | { ids: string
     where: {
       ...("clientId" in where ? { clientId: where.clientId } : { id: { in: where.ids } }),
       ...(blockedIds.length > 0 && { id: { notIn: blockedIds } }),
-      OR: [{ statusCheckedAt: null }, { statusCheckedAt: { lt: new Date(now - maxAgeMs) } }],
+      OR: [
+        { statusCheckedAt: null },
+        { statusCheckedAt: { lt: new Date(now - maxAgeMs) } },
+        { qualityRating: null },
+        { qualityRating: "UNKNOWN" },
+      ],
     },
     include: { client: { select: { waToken: true } } },
   });
