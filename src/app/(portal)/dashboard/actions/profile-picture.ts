@@ -2,6 +2,7 @@
 
 import { db } from "@/lib/db";
 import { normalizeGraphVersion } from "@/lib/graph-version";
+import { normalizeNumberName } from "@/lib/number-labels";
 import { resolveImageBytes, validateMediaAsset, validateProfilePictureAsset } from "@/lib/media";
 import { safeRevalidatePath } from "@/lib/safe-revalidate";
 import { getScope, requireManager, requireUser } from "@/lib/session";
@@ -114,7 +115,7 @@ async function loadTenantNumbers(clientId: string): Promise<{
   if (!client) return { client: null, entries: [] };
 
   const defaultAppId = client.metaApps[0]?.appId ?? process.env.META_APP_ID ?? undefined;
-  const entries: ResolvedNumberEntry[] = client.numbers.map((n) => {
+  const entries: ResolvedNumberEntry[] = client.numbers.map((n, index) => {
     const token = n.token ?? n.connection?.token ?? client.waToken ?? null;
     const base = waConfig({
       token,
@@ -124,7 +125,7 @@ async function loadTenantNumbers(clientId: string): Promise<{
     });
     return {
       id: n.id,
-      label: n.label,
+      label: normalizeNumberName(n.label, { index, isDefault: n.isDefault }),
       displayPhone: n.displayPhone,
       verifiedName: n.verifiedName,
       phoneNumberId: n.phoneNumberId,
@@ -147,7 +148,7 @@ async function loadTenantNumbers(clientId: string): Promise<{
     });
     entries.push({
       id: "__legacy__",
-      label: "Main",
+      label: "Main Number",
       displayPhone: null,
       verifiedName: client.name,
       phoneNumberId: client.waPhoneNumberId,

@@ -302,6 +302,7 @@ export async function getRecentCampaignSuggestions(
 
   const chosenRuns = [...latestByCampaign.values()];
   const numberById = new Map(numbers.map((n) => [n.id, n]));
+  const numberIndexById = new Map(numbers.map((n, i) => [n.id, i]));
   const currentEffectiveSenderId = senderRes.status === "resolved" ? senderRes.number.id : null;
 
   // Current audience IDs for overlap display (strictly matches Tags / Multi-Tag ANY|ALL / Saved Audience / Everyone).
@@ -487,7 +488,7 @@ export async function getRecentCampaignSuggestions(
 
     const effSenderId = r.effectiveSenderId ?? r.campaign.senderId ?? null;
     const senderObj = effSenderId ? numberById.get(effSenderId) : null;
-    const senderLabel = senderObj ? numberLabel(senderObj) : effSenderId ? `Number ${effSenderId.slice(-4)}` : "Default number";
+    const senderLabel = senderObj ? numberLabel(senderObj, effSenderId ? numberIndexById.get(effSenderId) : undefined) : effSenderId ? `Number ${effSenderId.slice(-4)}` : "Main Number";
     const isDifferentSender = Boolean(currentEffectiveSenderId && effSenderId && currentEffectiveSenderId !== effSenderId);
     const hoursAgo = Math.max(0, Math.floor(ageMs / HOUR_MS));
     const daysAgo = Math.floor(ageMs / DAY_MS);
@@ -884,12 +885,13 @@ async function computeResolvedBuckets(
   const gapHours = Math.max(0, Math.round(client.marketingGapHours ?? 72));
   const marketingGapScope = normalizeMarketingGapScope(client.marketingGapScope);
   const numberById = new Map(numbers.map((n) => [n.id, n]));
+  const numberIndexById = new Map(numbers.map((n, i) => [n.id, i]));
   const effSender = senderRes.status === "resolved" ? senderRes.number : null;
   const effSenderId = effSender?.id ?? null;
   const effHealth = isHealthyMarketingSender(effSender, now.getTime());
   const prevSenderId = lastRun.effectiveSenderId ?? sourceCampaign.senderId ?? null;
   const prevSenderObj = prevSenderId ? numberById.get(prevSenderId) : null;
-  const prevSenderLabel = prevSenderObj ? numberLabel(prevSenderObj) : prevSenderId ? `Number ${prevSenderId.slice(-4)}` : "Default number";
+  const prevSenderLabel = prevSenderObj ? numberLabel(prevSenderObj, prevSenderId ? numberIndexById.get(prevSenderId) : undefined) : prevSenderId ? `Number ${prevSenderId.slice(-4)}` : "Main Number";
   const isDifferentSender = Boolean(effSenderId && prevSenderId && effSenderId !== prevSenderId);
   const originRootId = await resolveCanonicalRootCampaignId(clientId, sourceCampaign.id);
 
@@ -1273,7 +1275,7 @@ async function computeResolvedBuckets(
       },
       effectiveSender: {
         id: effSenderId,
-        label: effSender ? numberLabel(effSender) : "Default number",
+        label: effSender ? numberLabel(effSender, effSenderId ? numberIndexById.get(effSenderId) : undefined) : "Main Number",
         quality: effSender?.qualityRating ?? null,
         isHealthyForMarketing: effHealth.healthy,
         dailyCapLeft: capSnap.senderDailyCapLeft,
@@ -1647,12 +1649,12 @@ export async function rankSendersByAffinity(
   }
 
   return rankSendersByAffinityPure(
-    numbers.map((n) => {
+    numbers.map((n, index) => {
       const h = isHealthyMarketingSender(n, now.getTime());
       const senderDailyCapLeft = n.dailyCap != null ? Math.max(0, n.dailyCap - (usedBySender.get(n.id) ?? 0)) : null;
       return {
         id: n.id,
-        label: numberLabel(n),
+        label: numberLabel(n, index),
         businessAccountId: n.businessAccountId,
         isDefault: n.isDefault,
         qualityRating: n.qualityRating,

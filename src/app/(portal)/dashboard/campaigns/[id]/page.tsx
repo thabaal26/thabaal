@@ -16,6 +16,7 @@ import { decodeTags, describeTags } from "@/lib/audience-tags";
 import { db } from "@/lib/db";
 import { money } from "@/lib/orders";
 import { APP_TZ, fmtDate, fmtNumber, pct } from "@/lib/format";
+import { normalizeNumberName } from "@/lib/number-labels";
 import { formatInTimeZone } from "date-fns-tz";
 import { describeScheduleSummary, effectiveInterval, TEST_TAG } from "@/lib/schedule";
 import { getScope, owned } from "@/lib/session";
@@ -47,7 +48,7 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
     include: {
       runs: { orderBy: { scheduledFor: "desc" }, take: 20 },
       template: { select: { name: true, status: true, category: true } },
-      sender: { select: { label: true, displayPhone: true } },
+      sender: { select: { id: true, label: true, displayPhone: true, isDefault: true } },
     },
   });
   if (!c) notFound();
@@ -354,7 +355,11 @@ export default async function CampaignPage({ params }: PageProps<"/dashboard/cam
             {numbers.length > 0 && (
               <div>
                 <dt className="text-xs text-muted">Sent from</dt>
-                <dd className="mt-1">{c.sender ? c.sender.label : `${numbers.find((n) => n.isDefault)?.label ?? numbers[0].label} (default)`}</dd>
+                <dd className="mt-1">
+                  {c.sender
+                    ? numbers.find((n) => n.id === c.sender!.id)?.label ?? normalizeNumberName(c.sender.label, { isDefault: c.sender.isDefault })
+                    : `${numbers.find((n) => n.isDefault)?.label ?? numbers[0].label} (default)`}
+                </dd>
               </div>
             )}
             <div>

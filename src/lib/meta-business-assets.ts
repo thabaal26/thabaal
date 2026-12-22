@@ -2,6 +2,7 @@ import "server-only";
 import { createHmac } from "node:crypto";
 import { db } from "./db";
 import { getGraphBaseUrl, normalizeGraphVersion } from "./graph-version";
+import { ordinalNumberLabel } from "./number-labels";
 
 const MAX_GRAPH_PAGES = 10;
 const ID_REGEX = /^\d{5,30}$/;
@@ -654,7 +655,8 @@ export async function linkPortfolioWabaToClient(input: {
     },
   });
 
-  const existingCount = await db.whatsAppNumber.count({ where: { clientId: input.clientId, isDefault: true } });
+  const existingDefaultCount = await db.whatsAppNumber.count({ where: { clientId: input.clientId, isDefault: true } });
+  const existingTotalCount = await db.whatsAppNumber.count({ where: { clientId: input.clientId } });
   for (let i = 0; i < synced.assets.phoneNumbers.length; i++) {
     const p = synced.assets.phoneNumbers[i];
     await db.whatsAppNumber.upsert({
@@ -662,14 +664,14 @@ export async function linkPortfolioWabaToClient(input: {
       create: {
         clientId: input.clientId,
         connectionId: updatedConn.id,
-        label: (p.verifiedName || p.displayPhoneNumber || `WhatsApp ${i + 1}`).slice(0, 40),
+        label: ordinalNumberLabel(existingTotalCount + i),
         phoneNumberId: p.id,
         businessAccountId: targetWaba,
         displayPhone: p.displayPhoneNumber || null,
         verifiedName: p.verifiedName || null,
         qualityRating: p.qualityRating || null,
         messagingTier: p.messagingTier || null,
-        isDefault: existingCount === 0 && i === 0,
+        isDefault: existingDefaultCount === 0 && i === 0,
       },
       update: {
         connectionId: updatedConn.id,

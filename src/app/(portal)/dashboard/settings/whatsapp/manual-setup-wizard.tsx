@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useTransition } from "react";
+import { ordinalNumberLabel } from "@/lib/number-labels";
 import {
   validateMetaAppInput,
   validateWabaAccess,
@@ -73,7 +74,7 @@ export function ManualSetupWizard({ clientId, initialVerifyToken }: Props) {
       }
       setPhoneOptions(numRes.data);
       if (numRes.data.length > 0) {
-        setSelectedNumbers([{ phoneNumberId: numRes.data[0].id, label: numRes.data[0].verifiedName || "Main", isDefault: true }]);
+        setSelectedNumbers([{ phoneNumberId: numRes.data[0].id, label: ordinalNumberLabel(0), isDefault: true }]);
       }
       setStep(3);
     });
@@ -291,7 +292,7 @@ export function ManualSetupWizard({ clientId, initialVerifyToken }: Props) {
                       disabled={Boolean(opt.alreadyAssignedTo)}
                       onChange={(e) => {
                         if (e.target.checked) {
-                          setSelectedNumbers([...selectedNumbers, { phoneNumberId: opt.id, label: opt.verifiedName || "Main" }]);
+                          setSelectedNumbers([...selectedNumbers, { phoneNumberId: opt.id, label: ordinalNumberLabel(selectedNumbers.length) }]);
                         } else {
                           setSelectedNumbers(selectedNumbers.filter((s) => s.phoneNumberId !== opt.id));
                         }
@@ -313,7 +314,7 @@ export function ManualSetupWizard({ clientId, initialVerifyToken }: Props) {
                   {isSelected && (
                     <input
                       type="text"
-                      placeholder="Label (e.g. Main)"
+                      placeholder="Label (e.g. Main Number, Secondary Number)"
                       value={selectedNumbers.find((s) => s.phoneNumberId === opt.id)?.label || ""}
                       onChange={(e) => {
                         const val = e.target.value;

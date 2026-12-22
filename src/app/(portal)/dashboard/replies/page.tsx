@@ -6,7 +6,7 @@ import { readFields, readValues } from "@/lib/custom-fields";
 import { homeCityOf, regionsFor } from "@/lib/regions";
 import { formatPhone } from "@/lib/phone";
 import { otherNumbers } from "@/lib/linked-numbers";
-import { sendableTemplates } from "@/lib/senders";
+import { normalizeNumberName, sendableTemplates } from "@/lib/senders";
 import { META_SAMPLES } from "@/lib/template";
 import { getScope } from "@/lib/session";
 import { InboxTabs, CHATS_SUB, CHATS_SUB_TA } from "./inbox-tabs";
@@ -244,10 +244,15 @@ export default async function RepliesPage({ searchParams }: PageProps<"/dashboar
         db.whatsAppNumber.findMany({
           where: { clientId: info.clientId },
           orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
-          select: { id: true, label: true, displayPhone: true, businessAccountId: true },
+          select: { id: true, label: true, displayPhone: true, businessAccountId: true, isDefault: true },
         }),
       ]);
-      numbers = clientNumbers;
+      numbers = clientNumbers.map((n, index) => ({
+        id: n.id,
+        label: normalizeNumberName(n.label, { index, isDefault: n.isDefault }),
+        displayPhone: n.displayPhone,
+        businessAccountId: n.businessAccountId,
+      }));
       const approved = await db.template.findMany({
         where: {
           clientId: info.clientId,

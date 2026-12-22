@@ -47,9 +47,9 @@ export default async function CataloguePage({ searchParams }: PageProps<"/dashbo
   const [{ catalogId, products, commerceManagerUrl, isLive, readError }, ...otherCatalogs] = await Promise.all([
     getCatalogWithProducts(clientId, selectedSenderId),
     ...(numbers.length > 1
-      ? numbers.map(async (n) => ({
+      ? numbers.map(async (n, index) => ({
           senderId: n.id,
-          label: numberLabel(n),
+          label: numberLabel(n, index),
           ...(await getCatalogWithProducts(clientId, n.id).catch(() => ({ catalogId: null, products: [], isLive: false }))),
         }))
       : []),

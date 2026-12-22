@@ -5,6 +5,7 @@ import { getClientWhatsAppConnection } from "@/app/dashboard/actions/whatsapp-co
 import { BusinessPortfolioCard } from "@/components/settings/business-portfolio-card";
 import { ProfilePictureCard } from "@/components/settings/profile-picture-card";
 import { PortalPage } from "@/app/dashboard/portal-ui";
+import { normalizeNumberName } from "@/lib/number-labels";
 import Link from "@/components/intent-link";
 
 export const dynamic = "force-dynamic";
@@ -122,11 +123,13 @@ export default async function WhatsAppSettingsPage({
             </div>
 
             <div className="space-y-3">
-              {data.phoneNumbers.map((num) => (
+              {data.phoneNumbers.map((num, index) => {
+                const displayLabel = normalizeNumberName(num.label, { index, isDefault: num.isDefault });
+                return (
                 <div key={num.id} className="flex items-center justify-between rounded border p-3">
                   <div>
                     <div className="font-medium text-sm">
-                      {num.displayPhone || "Unknown number"} {num.verifiedName ? `(${num.verifiedName})` : ""}
+                      {displayLabel} · {num.displayPhone || "Unknown number"} {num.verifiedName ? `(${num.verifiedName})` : ""}
                       {num.isDefault && (
                         <span className="ml-2 rounded bg-primary/10 px-1.5 py-0.5 text-xs text-primary font-semibold">
                           Default
@@ -134,14 +137,15 @@ export default async function WhatsAppSettingsPage({
                       )}
                     </div>
                     <div className="text-xs text-muted-foreground">
-                      Phone Number ID: {num.phoneNumberId} · Label: {num.label}
+                      Phone Number ID: {num.phoneNumberId}
                     </div>
                   </div>
                   <span className="rounded bg-emerald-50 px-2 py-0.5 text-xs font-semibold text-emerald-700">
                     Connected
                   </span>
                 </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         )}

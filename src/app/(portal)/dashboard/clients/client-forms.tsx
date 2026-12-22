@@ -19,6 +19,7 @@ import { HEX, themeStyle } from "@/lib/theme";
 import { saveAutomationSettings } from "../actions/automation";
 import { cn } from "@/lib/cn";
 import { BUSINESS_TYPES } from "@/lib/business-types";
+import { ordinalNumberLabel } from "@/lib/number-labels";
 import {
   addClientNumber,
   createClient,
@@ -466,7 +467,7 @@ export function MetaAppForm({
 }
 
 /** Finds a WhatsApp account's numbers on Meta, then adds the one picked. */
-export function AddNumberForm({ clientId, hasToken }: { clientId: string; hasToken: boolean }) {
+export function AddNumberForm({ clientId, hasToken, existingCount = 0 }: { clientId: string; hasToken: boolean; existingCount?: number }) {
   const [waba, setWaba] = useState("");
   const [ownToken, setOwnToken] = useState("");
   const [found, setFound] = useState<FoundNumber[] | null>(null);
@@ -483,7 +484,7 @@ export function AddNumberForm({ clientId, hasToken }: { clientId: string; hasTok
       setFound(r.numbers ?? []);
       const first = r.numbers?.find((n) => !n.addedTo);
       setPick(first?.phoneNumberId ?? "");
-      if (first && !label) setLabel(first.verifiedName === "Test Number" ? "Test number" : "Main");
+      if (first && !label) setLabel(first.verifiedName === "Test Number" ? "Test Number" : ordinalNumberLabel(existingCount));
     });
 
   return (
@@ -538,7 +539,7 @@ export function AddNumberForm({ clientId, hasToken }: { clientId: string; hasTok
               ))}
             </fieldset>
             <Field id={`label-${clientId}`} label="Name for this number" hint="shown when picking who sends">
-              <input {...noFill} className="field" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Main, Madurai, Test…" />
+              <input {...noFill} className="field" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Main Number, Secondary Number, Third Number…" />
             </Field>
             <Field id={`tier-${clientId}`} label="Is this number new to WhatsApp's Cloud API?" hint="the limit then rises by itself from your sends">
               <select id={`tier-${clientId}`} className="field" value={tier} onChange={(e) => setTier(e.target.value)}>
@@ -789,7 +790,7 @@ export function SendingRulesForm({
         </div>
         {gapScope === "PER_NUMBER" && (
           <p className="rounded-control border border-amber-300/80 bg-amber-50/70 px-3 py-2 text-xs text-amber-900 dark:border-amber-800/60 dark:bg-amber-950/30 dark:text-amber-200">
-            <strong>Warning:</strong> Only enable Per-Number cooldown when separate sender numbers represent distinct lines or branches. Meta&apos;s per-user marketing limits (<strong>131049 / 130472</strong>), <strong>STOP opt-outs</strong>, and <strong>unreachable</strong> flags always remain global across all numbers. Sending frequent offers from two numbers to the same person can lower sender quality to YELLOW/RED.
+            <strong>Warning:</strong> Only enable Per-Number cooldown when separate sender numbers (Main Number, Secondary Number, etc.) are intentionally used for separate outreach waves. Meta&apos;s per-user marketing limits (<strong>131049 / 130472</strong>), <strong>STOP opt-outs</strong>, and <strong>unreachable</strong> flags always remain global across all numbers. Sending frequent offers from two numbers to the same person can lower sender quality to YELLOW/RED.
           </p>
         )}
       </div>

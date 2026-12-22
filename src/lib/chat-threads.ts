@@ -3,6 +3,7 @@ import { Prisma } from "@prisma/client";
 import { db } from "@/lib/db";
 import { ENGAGEMENT_GROUPS, engagementRows, groupKey, hasCampaignHistory, SEGMENT_LABEL, type Segment } from "@/lib/engagement-segments";
 import { templateLabel } from "@/lib/plain-error";
+import { normalizeNumberName } from "@/lib/number-labels";
 import {
   buildChatArchiveState,
   DEFAULT_CHAT_ARCHIVE_LABEL,
@@ -157,7 +158,7 @@ export async function chatNumberCounts(clientId: string | null): Promise<ChatNum
   const numbers = await db.whatsAppNumber.findMany({
     where: { clientId },
     orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }],
-    select: { id: true, label: true, displayPhone: true },
+    select: { id: true, label: true, displayPhone: true, isDefault: true },
   });
   if (!numbers.length) return [];
 
@@ -192,11 +193,11 @@ export async function chatNumberCounts(clientId: string | null): Promise<ChatNum
 
   const replyMap = new Map(replyStats.map((r) => [r.sender_id, r]));
   const threadMap = new Map(threadStats.map((t) => [t.sender_id, t.thread_count]));
-  return numbers.map((n) => {
+  return numbers.map((n, index) => {
     const r = replyMap.get(n.id);
     return {
       id: n.id,
-      label: n.label,
+      label: normalizeNumberName(n.label, { index, isDefault: n.isDefault }),
       displayPhone: n.displayPhone,
       openReplies: Number(r?.open_replies ?? 0),
       openThreads: Number(r?.open_threads ?? 0),

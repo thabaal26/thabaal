@@ -7,7 +7,7 @@ import { db } from "@/lib/db";
 import { pendingSignupCount } from "@/lib/meta-signup";
 import { getScope, owned, ownedMessages, requireUser } from "@/lib/session";
 import { getSettings, isSimulated } from "@/lib/provider";
-import { clientNumbers, numberLabel, senderFor } from "@/lib/senders";
+import { clientNumbers, normalizeNumberName, senderFor } from "@/lib/senders";
 import { themeCss, themeStyle } from "@/lib/theme";
 import { ClientSwitcher, HeaderClientSwitcher } from "./client-switcher";
 import { BottomNav, SettingsLink, SideNav, type NavRole } from "./nav";
@@ -205,9 +205,9 @@ export default async function DashboardLayout({ children }: LayoutProps<"/dashbo
         : null;
 
   const nowHealthMs = Date.now();
-  const initialWhatsAppHealth: WhatsAppHealthItem[] = connectedNumbers.map((n) => ({
+  const initialWhatsAppHealth: WhatsAppHealthItem[] = connectedNumbers.map((n, index) => ({
     id: n.id,
-    label: n.label?.trim() || numberLabel(n),
+    label: normalizeNumberName(n.label, { index, isDefault: n.isDefault }),
     displayPhone: n.displayPhone || "",
     isDefault: n.isDefault,
     qualityRating: n.qualityRating ? n.qualityRating.toUpperCase() : null,

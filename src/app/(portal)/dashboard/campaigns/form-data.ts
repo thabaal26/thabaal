@@ -32,12 +32,12 @@ export async function campaignFormData(clientId: string) {
   return {
     templates,
     audience: { all, tags: [...audiences, ...tags.map((t) => ({ tag: t.tag, label: t.tag, hint: undefined as string | undefined, n: Number(t.n) }))] },
-    numbers: numbers.map((n) => {
+    numbers: numbers.map((n, index) => {
       const meta = tierLimit(n.messagingTier);
       // Only an admin's warm-up cap spreads a send over days; Meta's limit isn't enforced by Thabaal.
       void meta;
       const dailyLimit = n.dailyCap ?? null;
-      return { id: n.id, label: numberLabel(n), businessAccountId: n.businessAccountId, isDefault: n.isDefault, dailyLimit, quality: n.qualityRating, capacity: capacity.get(n.id) ?? null };
+      return { id: n.id, label: numberLabel(n, index), businessAccountId: n.businessAccountId, isDefault: n.isDefault, dailyLimit, quality: n.qualityRating, capacity: capacity.get(n.id) ?? null };
     }),
     segments,
   };

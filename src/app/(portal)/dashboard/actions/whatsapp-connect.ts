@@ -3,6 +3,7 @@
 import { db } from "@/lib/db";
 import { getScope, requireManager, requireUser } from "@/lib/session";
 import { normalizeGraphVersion } from "@/lib/graph-version";
+import { ordinalNumberLabel } from "@/lib/number-labels";
 import { maskSecret } from "@/lib/whatsapp-connection-provider";
 import { listPhoneNumbers, type MetaPhoneNumber } from "@/lib/whatsapp";
 import {
@@ -270,17 +271,19 @@ export async function saveManualWhatsAppConnection(
     const phoneRes = await fetchWabaPhoneNumbers(trimmedWaba, trimmedToken, version);
     const availableNumbers = phoneRes.ok && phoneRes.data ? phoneRes.data : [];
 
+    const existingNumberCount = await db.whatsAppNumber.count({ where: { clientId: targetClientId } });
     for (let i = 0; i < input.selectedPhoneNumbers.length; i++) {
       const item = input.selectedPhoneNumbers[i];
       const metaNumber = availableNumbers.find((n) => n.id === item.phoneNumberId);
-      const isDefault = item.isDefault ?? (i === 0);
+      const isDefault = item.isDefault ?? (existingNumberCount === 0 && i === 0);
+      const fallbackLabel = ordinalNumberLabel(existingNumberCount + i);
 
       await db.whatsAppNumber.upsert({
         where: { phoneNumberId: item.phoneNumberId },
         create: {
           clientId: targetClientId,
           connectionId: connection.id,
-          label: item.label.trim() || metaNumber?.verifiedName || `Number ${i + 1}`,
+          label: item.label.trim() || fallbackLabel,
           phoneNumberId: item.phoneNumberId,
           businessAccountId: trimmedWaba,
           displayPhone: metaNumber?.displayPhoneNumber,
@@ -291,7 +294,7 @@ export async function saveManualWhatsAppConnection(
         update: {
           clientId: targetClientId,
           connectionId: connection.id,
-          label: item.label.trim() || metaNumber?.verifiedName || "WhatsApp Number",
+          label: item.label.trim() || fallbackLabel,
           businessAccountId: trimmedWaba,
           displayPhone: metaNumber?.displayPhoneNumber,
           verifiedName: metaNumber?.verifiedName,

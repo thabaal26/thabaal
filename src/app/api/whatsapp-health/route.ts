@@ -2,7 +2,7 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
 import { checkNumberStatus, clearNumberRefusalCache, freshenNumbers, LIMIT_FRESH_MS } from "@/lib/limits";
-import { clientNumbers, numberLabel } from "@/lib/senders";
+import { clientNumbers, normalizeNumberName } from "@/lib/senders";
 import { getScope, readSessionUserId, SESSION_COOKIE } from "@/lib/session";
 
 export const dynamic = "force-dynamic";
@@ -26,12 +26,12 @@ function toHealthItems(
   errors?: Map<string, string | null>,
 ): WhatsAppHealthItem[] {
   const nowMs = Date.now();
-  return rows.map((n) => {
+  return rows.map((n, index) => {
     const checkedMs = n.statusCheckedAt?.getTime() ?? null;
     const stale = !checkedMs || nowMs - checkedMs > STALE_HEALTH_MS;
     return {
       id: n.id,
-      label: n.label?.trim() || numberLabel(n),
+      label: normalizeNumberName(n.label, { index, isDefault: n.isDefault }),
       displayPhone: n.displayPhone || "",
       isDefault: n.isDefault,
       qualityRating: n.qualityRating ? n.qualityRating.toUpperCase() : null,

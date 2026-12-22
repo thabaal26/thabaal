@@ -2,7 +2,10 @@ import "server-only";
 import type { WhatsAppNumber } from "@prisma/client";
 import { db } from "./db";
 import { memo } from "./request-memo";
+import { formatNumberWithPhone, normalizeNumberName, ordinalNumberLabel } from "./number-labels";
 import { waConfig } from "./whatsapp";
+
+export { formatNumberWithPhone, normalizeNumberName, ordinalNumberLabel };
 
 // Which WhatsApp number a client sends from, and the credentials for it.
 
@@ -104,17 +107,19 @@ export async function clientAccounts(clientId: string) {
     string,
     { businessAccountId: string; labels: string[]; phones: string[]; displayLabels: string[]; cfg: ReturnType<typeof waConfig> }
   >();
-  for (const n of numbers) {
-    const disp = numberLabel(n);
+  for (let i = 0; i < numbers.length; i++) {
+    const n = numbers[i];
+    const cleanName = normalizeNumberName(n.label, { index: i, isDefault: n.isDefault });
+    const disp = numberLabel(n, i);
     const acc = seen.get(n.businessAccountId);
     if (acc) {
-      acc.labels.push(n.label);
+      acc.labels.push(cleanName);
       if (n.displayPhone) acc.phones.push(n.displayPhone);
       acc.displayLabels.push(disp);
     } else {
       seen.set(n.businessAccountId, {
         businessAccountId: n.businessAccountId,
-        labels: [n.label],
+        labels: [cleanName],
         phones: n.displayPhone ? [n.displayPhone] : [],
         displayLabels: [disp],
         cfg: numberConfig(n, client?.waToken ?? null),
@@ -135,7 +140,9 @@ export async function sendableTemplates(clientId: string) {
   return { OR: [{ businessAccountId: null }, { businessAccountId: { in: [...new Set(numbers.map((n) => n.businessAccountId))] } }] };
 }
 
-export const numberLabel = (n: { label: string; displayPhone: string | null }) => (n.displayPhone ? `${n.label} · ${n.displayPhone}` : n.label);
+/** How a number appears in lists: "Main Number · +91 98765 43210". */
+export const numberLabel = (n: { label: string; displayPhone: string | null; isDefault?: boolean }, index?: number) =>
+  formatNumberWithPhone(n, index);
 
 export type QualityRating = "GREEN" | "YELLOW" | "RED" | "UNKNOWN" | "NA";
 

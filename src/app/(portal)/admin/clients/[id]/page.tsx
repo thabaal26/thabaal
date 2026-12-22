@@ -12,6 +12,7 @@ import { CLIENT_PLAN_PRESETS, CLIENT_SECTIONS, detectPlanPreset } from "@/lib/cl
 import { db } from "@/lib/db";
 import { APP_TZ } from "@/lib/format";
 import { numberHealth } from "@/lib/limits";
+import { normalizeNumberName } from "@/lib/number-labels";
 import { getSettings } from "@/lib/provider";
 import { requireAdminPage } from "@/lib/session";
 import { razorpayTestOn } from "@/lib/razorpay-billing";
@@ -321,12 +322,14 @@ export default async function ClientPage({ params }: { params: Promise<{ id: str
           <MetaAppForm clientId={c.id} clientName={c.name} apps={c.metaApps} />
           {c.numbers.length ? (
             <ul className="mt-3 divide-y divide-line rounded-card border border-line">
-              {c.numbers.map((n) => (
+              {c.numbers.map((n, i) => {
+                const displayLabel = normalizeNumberName(n.label, { index: i, isDefault: n.isDefault });
+                return (
                 <li key={n.id} className="flex flex-wrap items-center gap-2 px-3 py-2.5">
                   {n.token || c.waToken ? <CheckCircle2 aria-label="Has a token" className="size-4 shrink-0 text-success" /> : <Circle aria-label="No token" className="size-4 shrink-0 text-line-strong" />}
                   <div className="min-w-0 flex-1">
                     <p className="flex flex-wrap items-center gap-1.5 text-sm font-medium text-ink">
-                      {n.label}
+                      {displayLabel}
                       {n.isDefault && <Badge tone="green">Default</Badge>}
                       {n.verifiedName === "Test Number" && <Badge tone="amber">Test</Badge>}
                       <QualityBadge rating={n.qualityRating} />
@@ -343,14 +346,15 @@ export default async function ClientPage({ params }: { params: Promise<{ id: str
                       </p>
                     )}
                   </div>
-                  <NumberActions id={n.id} label={n.label} isDefault={n.isDefault} dailyCap={n.dailyCap} />
+                  <NumberActions id={n.id} label={displayLabel} isDefault={n.isDefault} dailyCap={n.dailyCap} />
                 </li>
-              ))}
+                );
+              })}
             </ul>
           ) : (
             <p className="mt-3 text-xs text-muted">No numbers yet, so this business can&apos;t send until one is connected.</p>
           )}
-          <AddNumberForm clientId={c.id} hasToken={!!c.waToken} />
+          <AddNumberForm clientId={c.id} hasToken={!!c.waToken} existingCount={c.numbers.length} />
         </section>
 
         <section>

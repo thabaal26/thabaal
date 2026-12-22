@@ -6,6 +6,7 @@ import { sendEmail } from "@/lib/email";
 import { closeSignup, fetchCustomerToken, getSignup, recordConnectStart, subscribeToAccount } from "@/lib/meta-signup";
 import { getScope, requireAdmin } from "@/lib/session";
 import { listPhoneNumbers, waConfig } from "@/lib/whatsapp";
+import { ordinalNumberLabel } from "@/lib/number-labels";
 import { addClientNumber } from "./clients";
 import type { ActionResult } from "./templates";
 
@@ -54,8 +55,9 @@ export async function attachMetaSignup(signupId: string, clientId: string): Prom
   await db.client.update({ where: { id: client.id }, data: { waToken: got.token } });
   const added: string[] = [];
   const problems: string[] = [];
-  for (const n of found) {
-    const label = (n.verified_name || n.display_phone_number || "WhatsApp").slice(0, 40);
+  for (let i = 0; i < found.length; i++) {
+    const n = found[i];
+    const label = ordinalNumberLabel(i);
     const r = await addClientNumber(client.id, { businessAccountId: signup.wabaId, phoneNumberId: n.id, label });
     if (r.ok) added.push(n.display_phone_number);
     else problems.push(`${n.display_phone_number}: ${r.message ?? "not added"}`);

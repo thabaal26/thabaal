@@ -160,7 +160,7 @@ export async function addClientNumber(
   if ("denied" in s) return { ok: false, message: s.denied };
   const waba = input.businessAccountId.trim();
   const label = input.label.trim();
-  if (!label) return { ok: false, message: "Give the number a short name, e.g. Main or Madurai." };
+  if (!label) return { ok: false, message: "Give the number a short name, e.g. Main Number, Secondary Number, or Third Number." };
   const planBlock = await planCapacityBlock(clientId, "num");
   if (planBlock) return { ok: false, message: planBlock };
   const ownToken = input.token?.trim() || null;

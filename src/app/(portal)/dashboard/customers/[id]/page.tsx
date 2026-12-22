@@ -23,7 +23,7 @@ import { isInternalLoyaltyTag } from "@/lib/loyalty";
 import { homeCityOf, regionsFor } from "@/lib/regions";
 import { readFields, readValues, showValue } from "@/lib/custom-fields";
 import { getScope, owned } from "@/lib/session";
-import { sendableTemplates } from "@/lib/senders";
+import { normalizeNumberName, sendableTemplates } from "@/lib/senders";
 import { META_SAMPLES } from "@/lib/template";
 import { sendCatalogue } from "../../actions/catalog";
 import { requestCallPermission } from "../../actions/calls";
@@ -62,7 +62,9 @@ export default async function CustomerPage({ params }: PageProps<"/dashboard/cus
     sendableTemplates(c.clientId).then((sendable) =>
       db.template.findMany({ where: { clientId: c.clientId, status: "APPROVED", name: { notIn: META_SAMPLES }, ...sendable }, orderBy: { name: "asc" } }),
     ),
-    db.whatsAppNumber.findMany({ where: { clientId: c.clientId }, orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }], select: { id: true, label: true, businessAccountId: true } }),
+    db.whatsAppNumber
+      .findMany({ where: { clientId: c.clientId }, orderBy: [{ isDefault: "desc" }, { createdAt: "asc" }], select: { id: true, label: true, businessAccountId: true, isDefault: true } })
+      .then((rows) => rows.map((n, index) => ({ id: n.id, label: normalizeNumberName(n.label, { index, isDefault: n.isDefault }), businessAccountId: n.businessAccountId }))),
     marketingPaused([c.id]),
     otherNumbers(c.clientId, c),
     // One person, several numbers: their orders on the other numbers count here too (lib/linked-numbers.ts).
